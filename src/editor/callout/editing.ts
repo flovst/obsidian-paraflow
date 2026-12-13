@@ -4,8 +4,8 @@ import { syntaxTree } from '@codemirror/language';
 import { ChangeSet, EditorSelection, EditorState, findClusterBreak, Transaction, type TransactionSpec } from '@codemirror/state';
 import { buildListContext, buildSelectionContext } from '../structured-list/context.js';
 import { planSelectionIndent } from '../structured-list/selection-indent.js';
-import { createEditScope, validateEditPlan, type EditPlan } from '../structured-list/edit-plan.js';
-import type { ContextRuntime } from '../structured-list/model.js';
+import { listExitGaps, createEditScope, validateEditPlan, type EditPlan } from '../structured-list/edit-plan.js';
+import type { ContextRuntime, ListExitCounts } from '../structured-list/model.js';
 import { executeRegisteredOperation, type StructuralOperationId } from '../structured-list/operations.js';
 import { prefixPolicy } from '../structured-list/prefix.js';
 import { composeEditPlan, createSelectionCutPlan, remapIndentation } from '../structured-list/primitives.js';
@@ -112,9 +112,9 @@ const operations: Readonly<Record<CalloutKey, readonly StructuralOperationId[]>>
 	Delete: ['backspace-delete-inside-content'],
 };
 
-function transaction(changes: TransactionSpec['changes'], selection: EditorSelection): TransactionSpec {
+function transaction(changes: TransactionSpec['changes'], selection: EditorSelection, gaps?: ListExitCounts): TransactionSpec {
 	return { changes, selection, scrollIntoView: true,
-		annotations: [Transaction.userEvent.of('input'), isolateHistory.of('full')] };
+		annotations: [Transaction.userEvent.of('input'), isolateHistory.of('full'), ...(gaps ? [listExitGaps.of(gaps)] : [])] };
 }
 
 export function mapCalloutPlan(source: EditorState, projection: CalloutProjection, plan: EditPlan): TransactionSpec {
@@ -157,7 +157,7 @@ export function mapCalloutPlan(source: EditorState, projection: CalloutProjectio
 	const mappedSelection = selected.empty
 		? EditorSelection.cursor(map(selected.head), selected.assoc, selected.bidiLevel ?? undefined, selected.goalColumn)
 		: EditorSelection.range(map(selected.anchor), map(selected.head), selected.goalColumn, selected.bidiLevel ?? undefined);
-	const result = transaction(changes, EditorSelection.create([mappedSelection]));
+	const result = transaction(changes, EditorSelection.create([mappedSelection]), plan.listExitGaps);
 	// Deleting the last body character leaves an editable paragraph, not a source gap.
 	const originalLine = projection.state.doc.lineAt(projection.state.selection.main.head);
 	const createdBody = emptyBodies(projection.state).some(anchor => originalLine.from <= anchor && anchor <= originalLine.to);

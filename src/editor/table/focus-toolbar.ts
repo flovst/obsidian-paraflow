@@ -1,7 +1,7 @@
 import { createDetachedEl, createDetachedSvg } from '../../dom';
 import {NativeTableTarget} from './native-target';
 import type {EditorView} from '@codemirror/view';
-import {type TableSource} from './edit-session';
+import {assertTableSourceCurrent,type TableSource} from './edit-session';
 import type {TableEditingOptions} from './editing-types';
 import {captureTableActionTarget,type TableActionTarget} from './action-target';
 import {alignMarkdownColumns,markdownColumnAlignments,replaceTableSource,resizeHtmlTable,resizeMarkdownTable} from './toolbar-source';
@@ -126,7 +126,7 @@ export class TableFocusToolbar {
 	}
 	private check(target:TableToolbarTarget):void {
 		if(!this.options.isActive(this.view)||this.options.isActiveView?.(this.view)===false)throw new Error('表格操作目标已变化，请重新选择。');
-		replaceTableSource(this.view.state,target.source,target.source.source);
+		assertTableSourceCurrent(this.view.state,target.source);
 	}
 	private showSourceMenu(target:TableToolbarTarget,button:HTMLButtonElement):void {
 		const doc=this.view.dom.ownerDocument,box=button.getBoundingClientRect(),label=target.source.kind==='markdown'?'转换为 HTML 表格':'转换为 Markdown 格式';

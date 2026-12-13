@@ -4,6 +4,8 @@ import { mathSyntaxTree } from '../math/semantic-tree.js';
 import { handoffRenderedSourceGesture, isRenderedSourceGesture } from '../runtime/rendered-source-click.js';
 import { discoverInlineSemanticConstructs } from './inline-selection-projection.js';
 import { resolvedReferenceLinkAt } from './literal-reference.js';
+import { destinationText, linkDestination } from './link-target.js';
+export { destinationText } from './link-target.js';
 import { inlineHtmlClickPosition } from './inline-html.js';
 import { linkOpenIntent, type LinkOpenIntent } from '../../links/intent.js';
 
@@ -29,7 +31,7 @@ export function editableLinkAt(state: EditorState, position: number): EditableLi
 	for (const item of constructs) {
 		if (position < item.editFrom || position >= item.editTo) continue;
 		const from = item.editFrom, to = item.editTo;
-		if (item.kind === 'wikilink') return { from, to, kind: 'wikilink', destination: state.sliceDoc(from + 2, to - 2).split('|')[0]! };
+		if (item.kind === 'wikilink') return { from, to, kind: 'wikilink', destination: linkDestination(state, item) };
 		if (item.kind === 'inline-html') {
 			const opening = /^<a\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/iu.exec(state.sliceDoc(from, to));
 			const href = opening && /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/iu.exec(opening[0]);
@@ -40,18 +42,7 @@ export function editableLinkAt(state: EditorState, position: number): EditableLi
 			const raw = state.sliceDoc(from + 1, to - 1);
 			return { from, to, kind: 'autolink', destination: raw.includes('@') && !raw.includes(':') ? `mailto:${raw}` : raw };
 		}
-		const range = item.sourceRanges.find(range => range.kind === 'link-destination');
-		let destination = '';
-		if (range) tree.iterate({ from: range.from, to: range.to, enter(ref) {
-			if (ref.from < range.from || ref.to > range.to) return;
-			if (ref.name === 'URL' || ref.name.toLowerCase().split('_').some(token => token === 'url')) {
-				destination += state.sliceDoc(ref.from, ref.to);
-				return false;
-			}
-			return undefined;
-		} });
-		if (destination.startsWith('<') && destination.endsWith('>')) destination = destination.slice(1, -1);
-		return { from, to, kind: 'link', destination };
+		return { from, to, kind: 'link', destination: linkDestination(state, item) };
 	}
 	let result: EditableLink | null = null;
 	tree.iterate({ from: position, to: position, enter(ref) {
@@ -73,11 +64,6 @@ export function editableLinkAt(state: EditorState, position: number): EditableLi
 		return undefined;
 	} });
 	return result;
-}
-
-export function destinationText(source: string, view: EditorView): string {
-	return source.replace(/\\([!-/:-@[-`{-~])|&(?:#[xX][\da-fA-F]+|#\d+|[a-zA-Z][a-zA-Z\d]+);/gu, (token, escaped: string | undefined) =>
-		escaped ?? new view.dom.ownerDocument.defaultView!.DOMParser().parseFromString(token, 'text/html').body.textContent);
 }
 
 interface PendingLinkGesture {

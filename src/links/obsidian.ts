@@ -28,6 +28,17 @@ export function createObsidianLinkNavigation(app: App, preventImplicitCreation: 
 	};
 	return {
 		...navigation,
+		linkStatus: {
+			isMissing: navigation.isMissing,
+			subscribe(refresh: () => void) {
+				const events = [app.vault.on('create', refresh), app.vault.on('delete', refresh), app.vault.on('rename', refresh)];
+				const resolved = app.metadataCache.on('resolved', refresh);
+				return () => {
+					for (const event of events) app.vault.offref(event);
+					app.metadataCache.offref(resolved);
+				};
+			},
+		},
 		fromEditor,
 		openFromEditor: (destination: string, view: EditorView, intent: LinkOpenIntent) => navigation.openAutomatic(destination, fromEditor(view), intent),
 	};

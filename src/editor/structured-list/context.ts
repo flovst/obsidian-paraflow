@@ -172,5 +172,5 @@ export function buildProjectionContexts(
 		syntaxTreeAvailable(state, state.doc.length),
 	);
 	return analysis.items.map((item, index) =>
-		buildProjectionContext(analysis, item, ownedLines[index] ?? []));
+		buildProjectionContext(analysis, item, ownedLines[index]!));
 }

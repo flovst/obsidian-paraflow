@@ -450,6 +450,7 @@ export default class ParaFlowPlugin extends Plugin {
 			registerBlockMoveScope: createBlockMoveScopeRegistration(this.app),
 			mathRendering: { renderMath: mathRenderer.renderMath, getCachedMath: mathRenderer.getCachedMath, isFocused: state => state.field(editorEditorField, false)?.hasFocus === true },
 			openReferenceLink: linkNavigation.openFromEditor,
+			linkStatus: linkNavigation.linkStatus,
 			renderInlineHtml: (source, element, view) => {
 				const component = new Component(); component.load();
 				let disposed = false;

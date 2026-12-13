@@ -10,6 +10,7 @@ import type {
 } from '../model.js';
 import type { ExecutionFor, OperationResult } from '../operations.js';
 import { markdownColumns } from '../prefix.js';
+import { withEmptyExitRhythm } from '../empty-exit-rhythm.js';
 import {
 	composeEditPlan,
 	convertItemToParagraph,
@@ -504,7 +505,7 @@ function emptyOwnedIndentDelta(context: ListContext): number {
 
 function firstChildPrecedingNewlines(context: ListContext): number {
 	if (!context.topology.parent || context.topology.previousSibling) return 1;
-	// The first child's parent is not a previous-block topology anchor.
+	// Code leaves and separate list groups can supply a blank without a previous-block anchor.
 	const previousLineFrom = context.source.text.lastIndexOf('\n', context.current.lineFrom - 2) + 1;
 	return /^[ \t]*\n$/u.test(context.source.slice({ from: previousLineFrom, to: context.current.lineFrom })) ? 2 : 1;
 }
@@ -566,7 +567,8 @@ function emptyPlan(
 		[fragment],
 		emptyExceptionId(nested),
 	);
-	return nested ? withForwardCaretAssociation(plan) : plan;
+	const result = withEmptyExitRhythm(plan, context);
+	return nested ? withForwardCaretAssociation(result) : result;
 }
 
 function handleNonEmpty<K extends BackspaceOperation>(

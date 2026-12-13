@@ -2,6 +2,7 @@ import { EditorSelection } from '@codemirror/state';
 import type { EditPlan, EditPlanFragment, EditRegionId } from '../edit-plan.js';
 import { bodyEnterText } from '../../paragraph/body-enter.js';
 import type { ExceptionId } from '../exception-registry.js';
+import { withEmptyExitRhythm } from '../empty-exit-rhythm.js';
 import type {
 	ListContext,
 	OwnedBlock,
@@ -372,7 +373,7 @@ function convertEmptyPlan(
 		),
 		...removalRenumberFragments(execution),
 	];
-	return composeEditPlan(
+	const plan = composeEditPlan(
 		execution.intent.operation,
 		execution.context.editScope,
 		fragments,
@@ -380,6 +381,7 @@ function convertEmptyPlan(
 			? null
 			: exceptionId,
 	);
+	return execution.context.topology.depth > 0 ? withEmptyExitRhythm(plan, execution.context) : plan;
 }
 
 function duplicateEmptyPlan(execution: ExecutionFor<'enter-empty-top-level'>): EditPlan {

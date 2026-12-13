@@ -1,7 +1,8 @@
 import { createDetachedEl, createOwnedFragment } from '../../dom';
-import {captureTableFocus,requestTableFocus,clearTableFocus,updateTableFocusBookmark,type TableFocusBookmark} from './focus-handoff';
+import {captureTableFocus,requestTableFocus,clearTableFocus,hasTableFocusRequest,updateTableFocusBookmark,type TableFocusBookmark} from './focus-handoff';
 import {tableEdgeAxis} from './edge-hit';
 import {redo,undo} from '@codemirror/commands';
+import {StateEffect} from '@codemirror/state';
 import type {EditorView} from '@codemirror/view';
 import {closeSelection,intersects} from './grid';
 import type {CellPosition,CellRectangle,TableModel} from './model';
@@ -36,6 +37,9 @@ import {mapRenderedTextSelection} from './markdown-selection';
 import {revealTableSource,tableRawSourcePosition} from './source-reveal';
 
 const selectionOwners=new WeakMap<EditorView,Set<HtmlTableController>>();
+// Row insertion replaces the table at its start. Only the bookmark identifies the new cell on Redo.
+export const insertedRowFocus=StateEffect.define<TableFocusBookmark>();
+
 interface CellTextSelection {cell:CellPosition;anchorNode:Node;anchorOffset:number;focusNode:Node;focusOffset:number;}
 
 export class HtmlTableController implements TableActionTarget {
@@ -169,7 +173,7 @@ export class HtmlTableController implements TableActionTarget {
 		this.dom.dataset.pfTableFrom=String(session.target.from);this.current={row:Math.min(this.current.row,session.table.rows-1),column:Math.min(this.current.column,session.table.columns-1)};
 		this.rectangle=closeSelection(session.table,this.current,this.current);this.render();
 		const selection=this.view.state.selection.main;
-		if(focused&&selection.from>=session.target.from&&selection.to<=session.target.to){
+		if(focused&&!hasTableFocusRequest(this.view)&&selection.from>=session.target.from&&selection.to<=session.target.to){
 			if(this.restoreSourceSelection())return;
 			if(!selection.empty)return;
 			this.restoringFocus=true;try{this.placeCellCaret(this.current,bookmark?.from);}finally{this.restoringFocus=false;}
@@ -396,7 +400,8 @@ export class HtmlTableController implements TableActionTarget {
 		const caret=selectedRange&&selectedCell&&selectedCell.contains(selectedRange.endContainer)?bookmarkRange(selectedCell,selectedRange):null;
 		const focused=!!focus||this.dom.contains(this.dom.ownerDocument.activeElement);
 		if(nextSource===this.session.target.source)return;
-		const transaction=this.view.state.update(this.session.replace(this.view.state,nextSource??'',change));
+		const replacement=this.session.replace(this.view.state,nextSource??'',change);
+		const transaction=this.view.state.update(replacement,{effects:change?.kind==='insert'&&focus?insertedRowFocus.of(focus):[]});
 		if(nextSource!==null&&focused){const cell=selectedCell??this.cellElement(this.current)!;requestTableFocus(this.view,transaction,this.session.target.from,focus??{...captureTableFocus(cell,this.current,this.readCellHtml(cell)),rectangle:this.selecting?this.rectangle:undefined});}
 		const previousSession=this.session;
 		const replacementSession=nextSource===null?null:new TableEditSession(findEditableTableSources(transaction.state).find(target=>target.from===previousSession.target.from)!);
@@ -406,7 +411,20 @@ export class HtmlTableController implements TableActionTarget {
 		if(this.destroyed||this.session!==previousSession&&(!replacementSession||this.session.target.from!==replacementSession.target.from||this.session.target.source!==replacementSession.target.source))return;
 		if(replacementSession)this.session=replacementSession;
 		clearTableFocus(this.view);
-		if(nextSource!==null){const table=this.session.table;if(focus)this.current=focus.cell;if(structural){this.current={row:Math.min(this.current.row,table.rows-1),column:Math.min(this.current.column,table.columns-1)};this.rectangle=focus?.rectangle??closeSelection(table,this.current,this.current);this.trackRectangle={...this.rectangle};}this.render();if(focused){const offsets=focus??caret;this.focusCell(this.current,offsets?.to);if(offsets&&offsets.from!==offsets.to)this.restoreTextSelection({cell:this.current,from:offsets.from,to:offsets.to});}}
+		if(nextSource===null)return;
+		const table=this.session.table;
+		if(focus)this.current=focus.cell;
+		if(structural){
+			this.current={row:Math.min(this.current.row,table.rows-1),column:Math.min(this.current.column,table.columns-1)};
+			this.rectangle=focus?.rectangle??closeSelection(table,this.current,this.current);this.trackRectangle={...this.rectangle};
+		}
+		this.render();
+		if(focused){
+			const offsets=focus??caret;
+			if(offsets&&(offsets.afterBreak!==undefined||offsets.from!==offsets.to)){
+				this.claimSelection();this.restoreTextSelection({...offsets,cell:this.current});
+			}else this.focusCell(this.current,offsets?.to);
+		}
 	}
 	async merge():Promise<void> {
 		const session=this.session;const merged=mergeCells(session.table,this.rectangle);
@@ -531,7 +549,7 @@ export class HtmlTableController implements TableActionTarget {
 		const selection=cell.ownerDocument.getSelection();if(!selection?.rangeCount)return;const range=selection.getRangeAt(0);
 		if(!cell.contains(range.commonAncestorContainer))return;
 		range.deleteContents();const fragment=createOwnedFragment(cell.ownerDocument);const lines=event.clipboardData.getData('text/plain').split(/\r?\n/u);
-		lines.forEach((line,index)=>{if(index)fragment.append(createDetachedEl(cell.ownerDocument, 'br'));fragment.append(cell.ownerDocument.createTextNode(line));});
+		lines.forEach((line,index)=>{if(index)fragment.append(createDetachedEl(cell.ownerDocument, 'br'));if(line)fragment.append(cell.ownerDocument.createTextNode(line));});
 		const last=fragment.lastChild;range.insertNode(fragment);if(last){range.setStartAfter(last);range.collapse(true);selection.removeAllRanges();selection.addRange(range);}
 		this.input(event);
 	};

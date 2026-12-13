@@ -8,7 +8,7 @@ import {
 	type EditorSelection,
 } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
-import type { SourceRange } from './model.js';
+import type { ListExitCounts, SourceRange } from './model.js';
 import type {
 	HandledOperationId,
 	OperationResult,
@@ -68,6 +68,7 @@ export interface EditPlan {
 	readonly selection: EditorSelection | null;
 	readonly ownership: EditOwnership;
 	readonly exceptionId: `SLX-${string}` | null;
+	readonly listExitGaps?: ListExitCounts;
 }
 
 export interface EditPlanFragment {
@@ -149,6 +150,7 @@ export const OPERATION_REGION_KINDS = {
 
 export const structuralEditAnnotation = Annotation.define<HandledOperationId>();
 export const structuralExceptionAnnotation = Annotation.define<EditPlan['exceptionId']>();
+export const listExitGaps = Annotation.define<ListExitCounts>();
 
 const enterOperations = new Set<HandledOperationId>([
 	'enter-empty-nested',
@@ -315,23 +317,27 @@ export function validateEditPlan(
 	}
 }
 
-function dispatchValidatedEditPlan(
-	view: EditorView,
-	expectedOperation: HandledOperationId,
-	plan: EditPlan,
-): void {
-	const historyAnnotations = enterOperations.has(expectedOperation)
+function editHistoryAnnotations(expectedOperation: HandledOperationId) {
+	return enterOperations.has(expectedOperation)
 		? [Transaction.userEvent.of('input'), isolateHistory.of(expectedOperation === 'shift-enter' ? 'full' : 'before')]
 		: expectedOperation === 'tab' || expectedOperation === 'shift-tab' ||
 			expectedOperation === 'backspace-empty-top-level' || expectedOperation === 'backspace-empty-nested'
 			? [Transaction.userEvent.of('input'), isolateHistory.of('full')]
 		: [];
+}
+
+function dispatchValidatedEditPlan(
+	view: EditorView,
+	expectedOperation: HandledOperationId,
+	plan: EditPlan,
+): void {
 	view.dispatch({
 		annotations: [
 			selectionModeAnnotation.of('normal'),
 			structuralEditAnnotation.of(expectedOperation),
 			structuralExceptionAnnotation.of(plan.exceptionId),
-			...historyAnnotations,
+			...(plan.listExitGaps ? [listExitGaps.of(plan.listExitGaps)] : []),
+			...editHistoryAnnotations(expectedOperation),
 		],
 		changes: plan.changes,
 		scrollIntoView: true,

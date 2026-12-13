@@ -32,6 +32,7 @@ import { createCodeBlockExtension } from './code-blocks/index.js';
 import { createHeadingEditing } from './paragraph/heading-editing.js';
 import { createInlineSelectionProjection } from './paragraph/inline-selection-projection.js';
 import { createLinkInteraction } from './paragraph/link-interaction.js';
+import type { LinkStatus } from './paragraph/link-target.js';
 import { createMathEditingExtension, createMathTabExtension } from './math/extension.js';
 import { mathSemanticParseCache } from './math/semantic-tree.js';
 import { createFootnoteExtension } from './footnotes/extension.js';
@@ -53,9 +54,10 @@ export interface EditorCompositionDependencies {
 	mathRendering: ParagraphExtensionOptions['mathRendering'];
 	renderInlineHtml: ParagraphExtensionOptions['renderInlineHtml'];
 	openReferenceLink: ParagraphExtensionOptions['openReferenceLink'];
+	linkStatus?: LinkStatus;
 	renderMarkdown: RenderedBlockEditingOptions['renderMarkdown'];
 	subscribeMarkdownChanges?: RenderedBlockEditingOptions['subscribeMarkdownChanges'];
-	sourcePath: RenderedBlockEditingOptions['sourcePath'];
+	sourcePath: (view: EditorView) => string;
 	detailsState?: DetailsEditingState;
 	renderCalloutHeader: CalloutPresentationOptions['renderHeader'];
 	loadPrism?: Parameters<typeof createCodeBlockExtension>[0]['loadPrism'];
@@ -153,7 +155,8 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 			dependencies.mathRendering ? createMathEditingExtension({ ...dependencies.mathRendering, isStateActive: isLivePreview }) : []);
 		if (enhancements.inline) extensions.push(
 			EditorView.editorAttributes.of(view => ({ class: isActive(view) ? 'paraflow-inline-active' : '' })),
-			createInlineSelectionProjection(isLivePreview, isActive, dependencies.renderInlineHtml, () => getSettings().editLinksOnPlainClick),
+			createInlineSelectionProjection(isLivePreview, isActive, dependencies.renderInlineHtml, () => getSettings().editLinksOnPlainClick,
+				dependencies.linkStatus && { ...dependencies.linkStatus, sourcePath: dependencies.sourcePath }),
 			createLinkInteraction({ isActive, editLinksOnPlainClick: () => getSettings().editLinksOnPlainClick, openReferenceLink: dependencies.openReferenceLink }),
 			createCommentExtension({ isActive, getMode: () => getSettings().enhancements.commentDisplay }),
 			createShorthandExtension({ isActive, getSettings: () => getSettings().enhancements }));

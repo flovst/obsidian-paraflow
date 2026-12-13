@@ -307,7 +307,8 @@ function topLevelBoundaryIndexes(context: ListContext): {
 } {
 	const boundaries = context.topology.whitespaceBoundaries;
 	const before = boundaries.findIndex((boundary) =>
-		boundary.toAnchor === 'current-marker-line');
+		boundary.toAnchor === 'current-marker-line' &&
+		(!context.topology.parent || context.topology.previousSibling !== null));
 	const after = boundaries.findIndex((boundary) =>
 		boundary.fromAnchor === (context.topology.ownedBlocks.length === 0
 			? 'current-marker-line'

@@ -53,6 +53,7 @@ function ownedLine(
 ): ProjectionOwnedLine {
 	return {
 		createdBody: line.createdEmptyBody,
+		listExitGaps: line.listExitGaps,
 		depth: owner.depth,
 		kind,
 		ownerKind: owner.block.prefix.kind,

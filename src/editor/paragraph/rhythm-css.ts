@@ -34,7 +34,7 @@ ${gap}[data-paraflow-after="code-block"]{--paraflow-gap-after:var(--paraflow-cod
 /** Theme list rhythm starts at the source view, not a nested editor root. */
 export function listSiblingRhythmCss(scope: string): string {
 	return `
-${scope}>.cm-editor>.cm-scroller>.cm-sizer>.cm-contentContainer>.cm-content>.cm-line[data-paraflow-list-sibling-gap]:is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head,.paraflow-callout-gap:not(.paraflow-callout-gap-tail)){
+${scope}>.cm-editor>.cm-scroller>.cm-sizer>.cm-contentContainer>.cm-content>.cm-line[data-paraflow-list-sibling-gap]:not(.paraflow-list-exit-body + .paraflow-list-blank-folded):is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head,.paraflow-callout-gap:not(.paraflow-callout-gap-tail)){
  height:var(--paraflow-list-sibling-gap,var(--paraflow-block-gap,.8em))!important;
  min-height:var(--paraflow-list-sibling-gap,var(--paraflow-block-gap,.8em))!important;
  line-height:var(--paraflow-list-sibling-gap,var(--paraflow-block-gap,.8em))!important;

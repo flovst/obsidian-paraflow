@@ -22,13 +22,13 @@ export function tableTextActions(target:TableActionTarget,options:TableEditingOp
 	const content=()=>{const element=createDetachedEl(doc, cell.role);element.append(admittedFragment(doc,cell.html));return element;};
 	const selected=bookmark.from!==bookmark.to,readOnly=target.view.state.readOnly;
 	const run=(action:()=>void|Promise<void>,mutates=true)=>()=>{void Promise.resolve().then(()=>{check();if(mutates&&target.view.state.readOnly)return;return action();}).catch(error=>options.notify(error instanceof Error?error.message:String(error)));};
-	const mutate=(edit:(element:HTMLElement,range:Range)=>number|void,keepSelection=false,operationBookmark=bookmark)=>{
+	const mutate=(edit:(element:HTMLElement,range:Range)=>number|Range|void,keepSelection=false,operationBookmark=bookmark)=>{
 		check();if(target.view.state.readOnly)throw new Error('文档只读');const element=content(),range=rangeFromBookmark(element,operationBookmark);const inserted=edit(element,range)??0;
 		if(keepSelection&&element.innerHTML===cell.html)return;
 		const next={...table,cells:table.cells.map(candidate=>candidate===cell?{...cell,html:element.innerHTML}:candidate)};
 		const source=session.target.kind==='markdown'?session.serializeAction(next,false):session.serialize(next,false);
-		const from=keepSelection?bookmark.from:inserted+bookmark.from,to=keepSelection?bookmark.to:from;
-		target.replaceSource(source,undefined,{cell:bookmark.cell,from,to,text:element.textContent??''});
+		const offsets=typeof inserted==='number'?{from:bookmark.from+inserted,to:bookmark.from+inserted}:bookmarkRange(element,inserted);
+		target.replaceSource(source,undefined,{...(keepSelection?bookmark:offsets),cell:bookmark.cell,text:element.textContent??''});
 	};
 	const copy=async()=>{const element=content(),range=rangeFromBookmark(element,bookmark),fragment=createDetachedEl(doc, 'span');fragment.append(range.cloneContents());const value={text:range.toString(),html:fragment.innerHTML};if(options.writeClipboardContent)await options.writeClipboardContent(value);else await options.writeClipboard(value.text);};
 	const paste=async(plain:boolean)=>{
@@ -40,8 +40,8 @@ export function tableTextActions(target:TableActionTarget,options:TableEditingOp
 				const body=new doc.defaultView!.DOMParser().parseFromString(value.html,'text/html').body;
 				const comments=doc.createTreeWalker(body,128);const removed:Node[]=[];for(let node=comments.nextNode();node;node=comments.nextNode())removed.push(node);for(const node of removed)node.parentNode!.removeChild(node);
 				const admitted=htmlToGrid(`<table><tr><td>${body.innerHTML}</td></tr></table>`).table.cells[0]!.html;fragment=admittedFragment(doc,admitted);
-			}else{fragment=createOwnedFragment(doc);value.text.split(/\r\n?|\n/u).forEach((text,index)=>{if(index)fragment.append(createDetachedEl(doc, 'br'));fragment.append(doc.createTextNode(text));});}
-			range.deleteContents();const length=fragment.textContent?.length??0;range.insertNode(fragment);return length;
+			}else{fragment=createOwnedFragment(doc);value.text.split(/\r\n?|\n/u).forEach((text,index)=>{if(index)fragment.append(createDetachedEl(doc, 'br'));if(text)fragment.append(doc.createTextNode(text));});}
+			range.deleteContents();range.insertNode(fragment);range.collapse(false);return range;
 		});
 	};
 	const link=async(wiki=false)=>{

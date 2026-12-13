@@ -24,6 +24,15 @@ export type SiblingPosition = 'first' | 'middle' | 'final' | 'only';
 export type OwnedBlockKind = 'continuation' | 'additional-paragraph' | 'descendant' | 'code-leaf';
 export type ProjectionOwnedLineKind = Exclude<OwnedBlockKind, 'descendant' | 'code-leaf'> | 'blank';
 
+export interface ListExitCounts {
+	readonly before: number;
+	readonly after: number;
+}
+
+export interface ListExitGaps extends ListExitCounts {
+	readonly separators: readonly number[];
+}
+
 export interface ListPrefix {
 	readonly kind: 'unordered' | 'ordered' | 'task';
 	readonly full: SourceRange;
@@ -110,6 +119,7 @@ export interface OrderedSequenceContext {
 
 export interface ProjectionOwnedLine {
 	readonly createdBody?: boolean;
+	readonly listExitGaps?: ListExitGaps;
 	readonly depth: number;
 	readonly kind: ProjectionOwnedLineKind;
 	readonly ownerKind: ListPrefix['kind'];

@@ -1210,6 +1210,9 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
+	.cm-content[contenteditable] > .paraflow-list-marker-line .cm-formatting-list:not(.cm-table-widget *),
+.markdown-source-view.mod-cm6.is-live-preview
+	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
 	.cm-content[contenteditable] .cm-formatting-list[data-paraflow-children~="list-separator"],
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
@@ -2605,6 +2608,21 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 }
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) :is(.HyperMD-list-line,.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line)[data-paraflow-list-rhythm~="blank-before"][data-paraflow-list-rhythm][data-paraflow-list-rhythm]{padding-block-end:0}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) :is(.HyperMD-list-line,.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line) + .paraflow-list-owned-blank-line + :is(.HyperMD-list-line,.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line){padding-block-start:0}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body{
+ line-height:var(--paraflow-list-line-height,var(--paraflow-line-height));
+ padding-block:var(--paraflow-list-row-padding,.3em);
+}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body.paraflow-list-exit-gap-before{padding-block-start:0}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body.paraflow-list-exit-gap-after{padding-block-end:0}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line:is([data-paraflow-list-rhythm~="exit-separator"],.paraflow-list-exit-body + .paraflow-list-owned-blank-line.paraflow-list-blank-folded){
+ height:0;min-height:0;line-height:0;
+}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-marker-line[data-paraflow-list-rhythm~="exit-before"]{
+ padding-block-end:var(--paraflow-list-row-padding,.3em);
+}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .paraflow-list-exit-body + .paraflow-list-blank-folded + .paraflow-list-marker-line{
+ padding-block-start:var(--paraflow-list-row-padding,.3em);
+}
 
 
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-paragraph-editing-active,.paraflow-callout-active) :is(.paraflow-paragraph-gap-head,.paraflow-block-boundary-gap,.paraflow-container-boundary-gap[data-paraflow-before="code-block"],.paraflow-container-boundary-gap[data-paraflow-after="code-block"],.paraflow-callout-gap[data-paraflow-before="code-block"],.paraflow-callout-gap[data-paraflow-after="code-block"],.paraflow-container-boundary-gap[data-paraflow-before="table"],.paraflow-callout-gap[data-paraflow-before="table"],.paraflow-container-boundary-gap[data-paraflow-after="table"],.paraflow-callout-gap[data-paraflow-after="table"]){

@@ -72,6 +72,7 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 	const header = table.createEl('thead').createEl('tr');
 	const drag = themeColumnDrag(header, root, (from, to, side) => insert(from as Column, to as Column, side), () => !busy);
 	const rows = table.createEl('tbody');
+	let matches: ThemeManifest[];
 	const empty = scroller.createEl('p', { text: t('noMatchingThemes') });
 	const rowFor = (key: string | null) => [...rows.querySelectorAll<HTMLTableRowElement>('tr')].find(row => row.dataset.rowKey === key);
 	async function run(action: () => Promise<void>): Promise<void> {
@@ -84,7 +85,8 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 		try { await action(); }
 		catch (reason) { error.textContent = String(reason); }
 		finally {
-			busy = false; root.removeAttribute('aria-busy'); refresh();
+			busy = false; root.removeAttribute('aria-busy');
+			root.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = false; });
 			if (actionKey) tools.querySelector<HTMLButtonElement>(`[data-theme-action="${actionKey}"]`)?.focus();
 			else rowFor(focusId)?.focus({ preventScroll: true });
 		}
@@ -95,9 +97,26 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 		if (icon) { setIcon(control, icon); labelControl(control, control.createSpan({ text: t(key), cls: 'paraflow-theme-sr-only' })); control.classList.add('clickable-icon'); }
 		control.addEventListener('click', () => { void run(action); });
 	}
-	button('refreshThemes', () => host.refresh(), 'refresh-cw');
+	button('refreshThemes', async () => { await host.refresh(); refresh(); }, 'refresh-cw');
 	button('importTheme', async () => { host.import(refresh); });
-	button('followObsidian', () => host.apply(null));
+	button('followObsidian', () => apply(null));
+	async function apply(id: string | null): Promise<void> {
+		await host.apply(id);
+		// Keep the focused rows mounted so the scroll range never collapses.
+		renderActive();
+	}
+	function renderActive(): void {
+		const id = host.activeId();
+		rows.querySelectorAll('.paraflow-theme-badge').forEach(badge => badge.remove());
+		const mark = (key: string) => rowFor(key)?.querySelector<HTMLElement>('.paraflow-theme-name')?.createSpan({ text: t('activeTheme'), cls: 'paraflow-theme-badge' });
+		const active = matches.find(theme => theme.id === id);
+		if (active) {
+			mark(`theme:${active.id}`);
+			const packageId = source(active).packageId;
+			if (packageId) mark(`package:${packageId}`);
+		}
+		status.textContent = t('themeCount').replace('{visible}', String(matches.length)).replace('{total}', String(host.themes().length)) + (id === null ? ` · ${t('followObsidian')}` : '');
+	}
 	search.addEventListener('input', filterChanged);
 	function options(key: string, values: Array<[string, string]>): void {
 		const select = selects.get(key)!; const previous = select.value;
@@ -166,7 +185,7 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 		selectRow(`theme:${theme.id}`);
 		const menu = menuFor();
 		const action = (title: MessageKey, callback: () => Promise<void>, disabled = false) => menu.addItem(item => item.setTitle(t(title)).setDisabled(disabled).onClick(() => run(callback)));
-		action('useTheme', () => host.apply(theme.id), host.activeId() === theme.id);
+		action('useTheme', () => apply(theme.id), host.activeId() === theme.id);
 		action('openThemeFolder', () => host.folder(theme.id), !Platform.isDesktop);
 		action('export', () => host.export(theme.id), theme.id === 'builtin-classic');
 		action('report', () => host.report(theme.id));
@@ -191,7 +210,7 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 	function renderRows(): void {
 		const query = search.value.trim().toLocaleLowerCase(); const value = (key: string) => selects.get(key)!.value;
 		filtered = !!query || [...selects.values()].some(select => !!select.value);
-		const matches = host.themes().filter(theme => {
+		matches = host.themes().filter(theme => {
 			const metadata = source(theme);
 			return (!query || [theme.name, theme.id, metadata.sourceApp, metadata.sourcePackage, metadata.packageId].some(text => text?.toLocaleLowerCase().includes(query)))
 				&& (!value('sourceSoftware') || (metadata.sourceApp || '__unknown') === value('sourceSoftware'))
@@ -232,11 +251,10 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 					if (isPackage) setIcon(icon, isExpanded(entry.packageId!) ? 'chevron-down' : 'chevron-right');
 					name.createSpan({ text: theme ? theme.name : packageName(entry), cls: 'paraflow-theme-name-label' });
 					if (isPackage) name.createSpan({ text: String(entry.themes.length), cls: 'paraflow-theme-package-count' });
-					if (theme ? theme.id === host.activeId() : entry.themes.some(member => member.id === host.activeId())) name.createSpan({ text: t('activeTheme'), cls: 'paraflow-theme-badge' });
 				} else cell.textContent = theme ? themeCell(theme, column) : entryCell(entry, column);
 			}
 			row.addEventListener('click', () => { if (isPackage) togglePackage(entry.packageId!); else selectRow(key); });
-			if (theme) row.addEventListener('dblclick', () => { if (!busy && host.activeId() !== theme.id) void run(() => host.apply(theme.id)); });
+			if (theme) row.addEventListener('dblclick', () => { if (!busy && host.activeId() !== theme.id) void run(() => apply(theme.id)); });
 			const showContext = (event?: MouseEvent) => { if (theme) context(theme, row, event); else packageContext(entry, row, event); };
 			row.addEventListener('contextmenu', event => { event.preventDefault(); showContext(event); });
 			row.addEventListener('keydown', event => {
@@ -252,7 +270,7 @@ export function renderThemeLibrary(root: HTMLElement, host: ThemeLibraryHost, in
 			});
 		}
 		empty.hidden = matches.length > 0;
-		status.textContent = t('themeCount').replace('{visible}', String(matches.length)).replace('{total}', String(host.themes().length)) + (host.activeId() === null ? ` · ${t('followObsidian')}` : '');
+		renderActive();
 	}
 	refresh();
 	return { refresh, destroy: () => drag.destroy(), getState: (): ThemeLibraryState => libraryState(state), setState(value: unknown) { state = libraryState(value); renderHeader(); renderRows(); } };

@@ -30,10 +30,7 @@ export class NativeTableTarget implements TableActionTarget {
 		next=nativeActionSource(next);
 		const bookmark=focus??(cell&&next?NativeTableTarget.captureSourceFocus(cell):undefined);
 		// Host transaction filters can destroy the active native cell editor.
-		const plan=replaceTableSource(view.state,source,next);
-		// A native widget can end before GFM's plain-text continuation. Validate the
-		// complete parser snapshot, but replace only the rendered table's range.
-		if(to!==source.to)plan.changes={from:source.from,to,insert:next};
+		const plan=replaceTableSource(view.state,source,next,to);
 		const transaction=view.state.update(plan);
 		if(bookmark)requestTableFocus(view,transaction,source.from,bookmark);
 		view.dispatch(transaction);

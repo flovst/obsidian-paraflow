@@ -11,13 +11,21 @@ import {projectQuoteContent} from '../callout/projection';
 import {rewriteMarkdownCellContents} from './markdown-serialization';
 import {htmlBlockExtents} from './html-table-range';
 import {containerBodyContext,sameContainerBody} from '../callout/source-context';
+import {preservesListOwnership} from '../structured-list/numbering-intent';
 
 export interface TableSource {
 	readonly from: number;
 	readonly to: number;
 	readonly source: string;
 	readonly kind: 'html' | 'markdown';
-	readonly container?: { readonly kind:'quote'|'list';readonly depth:number;readonly task?:boolean;readonly prefixes:readonly string[];readonly rawSource:string; };
+	readonly container?: {
+		readonly kind: 'quote' | 'list';
+		readonly depth: number;
+		readonly listDepth?: number;
+		readonly task?: boolean;
+		readonly prefixes: readonly string[];
+		readonly rawSource: string;
+	};
 }
 
 const markdownParser = parser.configure(GFM);
@@ -86,11 +94,22 @@ export function findEditableTableSources(state:EditorState):TableSource[] {
 	const tables=[...findTableSources(text,tree),...findListTableSources(state,tree)];
 	for(const card of quoteContainers(state)){
 		const body=projectQuoteContent(state,card.kind==='callout'?card.headerTo+1:card.from,card.to,card.depth);if(!body)continue;
-		for(const table of findTableSources(body.state.doc.toString(),syntaxTree(body.state))){
-			const mappedFrom=body.toSource(table.from),from=state.doc.lineAt(mappedFrom).from,to=body.toSource(table.to);
-			const first=body.state.doc.lineAt(table.from).number,last=body.state.doc.lineAt(table.to).number;
-			const prefixes=body.lines.slice(first-1,last).map(line=>line.prefix);prefixes[0]=state.sliceDoc(from,mappedFrom);
-			tables.push({...table,from,to,container:{kind:'quote',depth:card.depth,prefixes,rawSource:state.sliceDoc(from,to)}});
+		const projectedTree = syntaxTree(body.state);
+		const projectedTables = [
+			...findTableSources(body.state.doc.toString(), projectedTree),
+			...findListTableSources(body.state, projectedTree),
+		];
+		for (const table of projectedTables) {
+			const mappedFrom = body.toSource(table.from);
+			const from = state.doc.lineAt(mappedFrom).from, to = body.toSource(table.to);
+			const first = body.state.doc.lineAt(table.from).number, last = body.state.doc.lineAt(table.to).number;
+			const list = table.container;
+			const prefixes = body.lines.slice(first - 1, last).map((line, index) => line.prefix + (list?.prefixes[index] ?? ''));
+			if (!list) prefixes[0] = state.sliceDoc(from, mappedFrom);
+			tables.push({ ...table, from, to, container: {
+				kind: 'quote', depth: card.depth, listDepth: list?.depth, task: list?.task,
+				prefixes, rawSource: state.sliceDoc(from, to),
+			} });
 		}
 	}
 	tables.sort((a,b)=>a.from-b.from);sourceCache.set(state.doc,{context,tables});stateSources.set(state,tables);return tables;
@@ -115,6 +134,28 @@ export function withTablePrefixes(target:TableSource,source:string,change?:RowSt
 		prefixes.splice(1,0,separator);
 	}
 	return source.split('\n').map((line,index)=>(prefixes[index]??continuation)+line).join('\n');
+}
+
+function completeMarkdownTable(source:string):boolean {
+	const table=markdownParser.parse(source).topNode.firstChild;
+	return table?.name==='Table' && table.from===0 && table.to===source.length;
+}
+
+/** The host can stop rendering before GFM's plain-text continuation. */
+export function replaceTableSource(
+	state:EditorState, target:TableSource, source:string, to=target.to, change?:RowStructureChange,
+):TransactionSpec {
+	assertTableSourceCurrent(state,target);
+	const {from}=target;
+	const insert=withTablePrefixes(target,source,change);
+	const changes={from,to,insert};
+	const opaque=target.kind==='markdown' && !target.container && completeMarkdownTable(insert) &&
+		(to===target.to || (to<target.to && state.doc.lineAt(to).to===to && completeMarkdownTable(state.sliceDoc(from,to))));
+	return {
+		changes, selection:{anchor:from},
+		annotations:[Transaction.userEvent.of('input.table'),isolateHistory.of('full'),
+			...(opaque?[preservesListOwnership.of({from,to,insert})]:[])],
+	};
 }
 
 /** Parsed content has no DOM or source positions; sessions can safely share these values. */
@@ -159,9 +200,6 @@ export class TableEditSession {
 		return this.replace(state,htmlToMarkdown(this.serialize(this.table,false),'native'));
 	}
 	replace(state: EditorState, insert: string,change?:RowStructureChange): TransactionSpec {
-		this.assertCurrent(state);
-		insert=withTablePrefixes(this.target,insert,change);
-		return {changes:{from:this.target.from,to:this.target.to,insert}, selection:{anchor:this.target.from},
-			annotations:[Transaction.userEvent.of('input.table'),isolateHistory.of('full')]};
+		return replaceTableSource(state,this.parsedTarget,insert,this.target.to,change);
 	}
 }

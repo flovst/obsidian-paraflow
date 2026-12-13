@@ -1,3 +1,4 @@
+import { sameExitGaps } from '../structured-list/empty-exit-rhythm.js';
 import { pendingMath, pendingMathAt, pendingMathRanges, type PendingMathRange } from '../math/candidate-ranges.js';
 import { defineLanguageFacet, ensureSyntaxTree, Language, languageDataProp, syntaxTree } from '@codemirror/language';
 import { EditorSelection, EditorState, Facet, StateField, type Text } from '@codemirror/state';
@@ -93,7 +94,8 @@ function sameBodyInputs(a: BodyInputs, b: BodyInputs): boolean {
 		a.created.length === b.created.length && a.created.every((value, index) => {
 			const other = b.created[index]!;
 			return value.lineFrom === other.lineFrom && value.bodyFrom === other.bodyFrom && value.ownerFrom === other.ownerFrom &&
-				value.prefix === other.prefix && value.ownerPrefix === other.ownerPrefix && value.maintenanceFrom === other.maintenanceFrom;
+				value.prefix === other.prefix && value.ownerPrefix === other.ownerPrefix && value.maintenanceFrom === other.maintenanceFrom &&
+				sameExitGaps(value.listExitGaps, other.listExitGaps);
 		});
 }
 
@@ -176,6 +178,7 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
             const owner=body.ownerFrom===null?null:byStart.get(body.ownerFrom);
             return [{...body,lineFrom:line.virtualFrom,bodyFrom:toVirtual(body.bodyFrom),prefix:body.prefix.slice(line.prefix.length),
                 ...(body.maintenanceFrom===undefined?{}:{maintenanceFrom:toVirtual(body.maintenanceFrom)}),
+                ...(body.listExitGaps?{listExitGaps:{...body.listExitGaps,separators:body.listExitGaps.separators.filter(at=>byStart.has(at)).map(toVirtual)}}:{}),
                 ownerFrom:owner?.virtualFrom??null,ownerPrefix:owner?body.ownerPrefix.slice(owner.prefix.length):''}];
         });
 	const inputs: BodyInputs = {source, pending, draft, quotes, tabs: tabMasks.map(mask => mask.from), empty: drafts, created};

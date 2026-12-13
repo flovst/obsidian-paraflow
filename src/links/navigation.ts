@@ -34,6 +34,10 @@ export function createLinkNavigation<Leaf, File>(host: LinkNavigationHost<Leaf, 
 			void host.openInternal(destination, origin, intent, file, subpath);
 	};
 	return {
+		isMissing: (destination: string, sourcePath: string): boolean => {
+			if (!destination || destination.startsWith('#') || isExternalLink(destination)) return false;
+			return !resolve(destination, sourcePath).file;
+		},
 		canOpen,
 		open,
 		openAutomatic(destination: string, origin: LinkOrigin<Leaf>, intent: LinkOpenIntent): void {

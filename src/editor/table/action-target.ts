@@ -4,7 +4,7 @@ import type {TableEditSession} from './edit-session';
 import type {RowStructureChange} from './group-reconciliation';
 import type {TableFocusBookmark} from './focus-handoff';
 
-export interface TextBookmark {readonly cell:CellPosition;readonly from:number;readonly to:number;}
+export interface TextBookmark {readonly cell:CellPosition;readonly from:number;readonly to:number;readonly afterBreak?:number;}
 export interface TableActionTarget {
 	readonly view:EditorView;
 	readonly session:TableEditSession;
@@ -32,13 +32,26 @@ export function captureTableActionTarget(target:TableActionTarget):TableActionTa
 	};
 }
 
-export function bookmarkRange(cell:HTMLElement,range:Range):{from:number;to:number} {
+type TextOffsets=Omit<TextBookmark,'cell'>;
+export function bookmarkRange(cell:HTMLElement,range:Range):TextOffsets {
 	const prefix=range.cloneRange();prefix.selectNodeContents(cell);prefix.setEnd(range.startContainer,range.startOffset);
-	return {from:prefix.toString().length,to:prefix.toString().length+range.toString().length};
+	const from=prefix.toString().length;
+	// Text offsets alone cannot distinguish adjacent lines at a soft break.
+	if(range.collapsed){
+		const node=range.startContainer,offset=range.startOffset;
+		const previous=offset===0?node.previousSibling:node.childNodes[offset-1];
+		if(previous?.nodeName==='BR'&&cell.contains(previous))return {from,to:from,afterBreak:Array.from(cell.querySelectorAll('br')).indexOf(previous as HTMLBRElement)};
+	}
+	return {from,to:from+range.toString().length};
 }
 
-export function rangeFromBookmark(cell:HTMLElement,bookmark:{from:number;to:number}):Range {
+export function rangeFromBookmark(cell:HTMLElement,bookmark:TextOffsets):Range {
 	const range=cell.ownerDocument.createRange();range.selectNodeContents(cell);range.collapse(true);
+	if(bookmark.afterBreak!==undefined){
+		const br=cell.querySelectorAll('br')[bookmark.afterBreak];
+		if(!br)throw new Error('The text selection changed. Please select it again.');
+		range.setStartAfter(br);range.collapse(true);return range;
+	}
 	if(!cell.textContent&&bookmark.from===0&&bookmark.to===0)return range;
 	const walker=cell.ownerDocument.createTreeWalker(cell,4);let offset=0;let start=false;let end=false;
 	for(let node=walker.nextNode();node;node=walker.nextNode()){

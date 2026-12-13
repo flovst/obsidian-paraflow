@@ -1,4 +1,5 @@
-import { createDetachedEl } from '../../dom';
+import { sameExitGaps } from './empty-exit-rhythm.js';
+import { createListContentCaret } from './content-caret.js';
 import { syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import {
 	Facet,
@@ -476,6 +477,7 @@ function mapAuthority(
 			marker: item.marker,
 			ownedLines: item.ownedLines.map((line) => ({
 				...line,
+				...(line.listExitGaps ? {listExitGaps:{...line.listExitGaps,separators:line.listExitGaps.separators.map(at=>transaction.changes.mapPos(at,1))}} : {}),
 				prefix: mapRange(transaction, line.prefix),
 				range: mapRange(transaction, line.range),
 			})),
@@ -519,6 +521,14 @@ function sameBlankRuns(left: readonly ListBlankRun[] = [], right: readonly ListB
 		pairwiseEqual(a.transparentRanges,b.transparentRanges,sameRange));
 }
 
+function sameOwnedLine(left: ProjectionOwnedLine, right: ProjectionOwnedLine): boolean {
+	const leftFacts = [left.depth, left.kind, left.ownerKind, left.rendering];
+	const rightFacts = [right.depth, right.kind, right.ownerKind, right.rendering];
+	return leftFacts.every((value, index) => value === rightFacts[index]) &&
+		sameExitGaps(left.listExitGaps, right.listExitGaps) &&
+		sameRange(left.prefix, right.prefix) && sameRange(left.range, right.range);
+}
+
 function sameAuthorityItem(
 	left: ProjectionAuthorityItem,
 	right: ProjectionAuthorityItem,
@@ -530,13 +540,7 @@ function sameAuthorityItem(
 		(left.taskToken === null
 			? right.taskToken === null
 			: right.taskToken !== null && sameRange(left.taskToken, right.taskToken)) &&
-		pairwiseEqual(left.ownedLines, right.ownedLines, (leftLine, rightLine) =>
-			leftLine.depth === rightLine.depth &&
-			leftLine.kind === rightLine.kind &&
-			leftLine.ownerKind === rightLine.ownerKind &&
-			leftLine.rendering === rightLine.rendering &&
-			sameRange(leftLine.prefix, rightLine.prefix) &&
-			sameRange(leftLine.range, rightLine.range));
+		pairwiseEqual(left.ownedLines, right.ownedLines, sameOwnedLine);
 }
 
 function mapOnlyAuthorityAgrees(
@@ -858,10 +862,34 @@ function bodySeparatorClass(line: ProjectionOwnedLine): string {
 		? ' paraflow-list-paragraph-separator paraflow-list-owned-blank-line' : '');
 }
 
+function exitBodyClasses(line: ProjectionOwnedLine): string {
+	return (line.listExitGaps ? ' paraflow-list-exit-body' : '') +
+		(line.listExitGaps?.before ? ' paraflow-list-exit-gap-before' : '') +
+		(line.listExitGaps?.after ? ' paraflow-list-exit-gap-after' : '');
+}
+
+function blankRowClasses(line: ProjectionOwnedLine, blankRows: ReadonlyMap<number, string>): string {
+	if ((line.kind !== 'blank' && line.createdBody) || !blankRows.has(line.range.from)) return '';
+	return `${line.kind === 'blank' ? '' : ' paraflow-list-owned-blank-line'} paraflow-list-blank-${blankRows.get(line.range.from)!}`;
+}
+
+function ownedLineDecorationClass(
+	entry: ProjectionEntry,
+	line: ProjectionOwnedLine,
+	bodySeparators: ReadonlySet<number>,
+	blankRows: ReadonlyMap<number, string>,
+): string {
+	if (bodySeparators.has(line.range.from)) return bodySeparatorClass(line);
+	const emptyBody = emptyBodyLine(entry, line);
+	return ownedLineClass(line, emptyBody, entry.marker.kind === 'task' && entry.marker.label !== null) +
+		exitBodyClasses(line) + (emptyBody ? ' paraflow-list-empty-body-line' : '') +
+		blankRowClasses(line, blankRows);
+}
+
 export function decorationsFor(entries: readonly ProjectionEntry[]): DecorationSet {
 	const blankRows = new Map(listBlankRuns(entries).flatMap(run => run.rows.map(row => [row.at, row.kind] as const)));
 	const ownedLines = entries.flatMap(entry => entry.ownedLines);
-	const bodySeparators = new Set(ownedLines.filter(line => line.createdBody).flatMap(body =>
+	const bodySeparators = new Set(ownedLines.filter(line => line.createdBody && !line.listExitGaps?.before).flatMap(body =>
 		ownedLines.filter(line => line.range.to + 1 === body.range.from && line.prefix.to === line.range.to && !line.createdBody)
 			.map(line => line.range.from)));
 	const ownedStarts = new Set(entries.flatMap(entry=>entry.ownedLines.map(line=>line.range.from)));
@@ -885,9 +913,7 @@ export function decorationsFor(entries: readonly ProjectionEntry[]): DecorationS
 			)]
 			: []),
 		...entry.ownedLines.map((line) =>
-			Decoration.line({ attributes: { class: bodySeparators.has(line.range.from) ? bodySeparatorClass(line) : ownedLineClass(line, emptyBodyLine(entry, line), entry.marker.kind === 'task' && entry.marker.label !== null) +
-				(emptyBodyLine(entry, line) ? ' paraflow-list-empty-body-line' : '') +
-				((line.kind === 'blank' || !line.createdBody) && blankRows.has(line.range.from) ? `${line.kind === 'blank' ? '' : ' paraflow-list-owned-blank-line'} paraflow-list-blank-${blankRows.get(line.range.from)!}` : '') } }).range(line.range.from)),
+			Decoration.line({ attributes: { class: ownedLineDecorationClass(entry, line, bodySeparators, blankRows) } }).range(line.range.from)),
 		...entry.ownedLines.filter(line => emptyBodyLine(entry, line) && !bodySeparators.has(line.range.from)).map(line =>
 			Decoration.replace({ widget: new StructuredListEmptyBodyWidget() }).range(line.prefix.from, line.prefix.to)),
 		...entry.ownedLines.flatMap((line) => line.rendering === 'projected' && !emptyBodyLine(entry, line) && line.prefix.from < line.prefix.to
@@ -951,63 +977,6 @@ function createTaskPrefixProjection(isActive: (view: EditorView) => boolean): Ex
 	}, {
 		decorations: (value) => value.decorations,
 	}));
-}
-
-function createTaskContentCaret(isActive: (view: EditorView) => boolean): Extension {
-	return ViewPlugin.fromClass(class {
-		private readonly caret: HTMLElement;
-		private readonly onScroll = (): void => this.schedule();
-
-		constructor(readonly view: EditorView) {
-			this.caret = createDetachedEl(view.dom.ownerDocument, 'span');
-			this.caret.className = 'paraflow-task-content-caret';
-			this.caret.setAttribute('aria-hidden', 'true');
-			view.dom.append(this.caret);
-			view.scrollDOM.addEventListener('scroll', this.onScroll);
-			this.schedule();
-		}
-
-		update(update: ViewUpdate): void {
-			if (update.selectionSet || update.docChanged || update.focusChanged ||
-				update.viewportChanged || update.geometryChanged) this.schedule();
-		}
-
-		private schedule(): void {
-			this.view.requestMeasure({
-				read: () => {
-					const selection = this.view.state.selection;
-					const head = selection.main.head;
-					if (!isActive(this.view) || !this.view.hasFocus ||
-						selection.ranges.length !== 1 || !selection.main.empty ||
-						!getStructuredListTaskTokens(this.view.state).some((token) => token.to === head)) {
-						return null;
-					}
-					const position = this.view.coordsAtPos(head);
-					if (!position) return null;
-					const editor = this.view.dom.getBoundingClientRect();
-					return {
-						height: position.bottom - position.top,
-						left: position.left - editor.left,
-						top: position.top - editor.top,
-					};
-				},
-				write: (position) => {
-					const visible = position !== null && position.height > 0;
-					this.view.dom.classList.toggle('paraflow-task-content-caret-active', visible);
-					if (!visible) return;
-					this.caret.style.height = `${position.height}px`;
-					this.caret.style.left = `${position.left}px`;
-					this.caret.style.top = `${position.top}px`;
-				},
-			});
-		}
-
-		destroy(): void {
-			this.view.scrollDOM.removeEventListener('scroll', this.onScroll);
-			this.view.dom.classList.remove('paraflow-task-content-caret-active');
-			this.caret.remove();
-		}
-	});
 }
 
 function rangeIndexFor(entries: readonly ProjectionEntry[]): StructuredListRangeIndex {
@@ -1075,6 +1044,7 @@ function mapEntry(transaction: Transaction, entry: ProjectionEntry): ProjectionE
 		marker: entry.marker,
 		ownedLines: entry.ownedLines.map((line) => ({
 			...line,
+			...(line.listExitGaps ? {listExitGaps:{...line.listExitGaps,separators:line.listExitGaps.separators.map(at=>transaction.changes.mapPos(at,1))}} : {}),
 			prefix: mapRange(transaction, line.prefix),
 			range: mapRange(transaction, line.range),
 		})),
@@ -1273,9 +1243,10 @@ export function createStructuredListProjection(
 		emptyVisualLineAnchor.of((state, position) => {
 			if (!options.isLivePreview(state)) return null;
 			const line = state.doc.lineAt(position);
-			const entry = combinedProjection(state)?.entries.find(entry =>
-				entry.prefix.from === line.from && entry.prefix.to === line.to);
-			return entry ? line.to : null;
+			const editable = combinedProjection(state)?.entries.some(entry =>
+				(entry.prefix.from === line.from && entry.prefix.to === line.to) ||
+				entry.ownedLines.some(body => body.range.from === line.from && body.createdBody && emptyBodyLine(entry, body)));
+			return editable ? line.to : null;
 		}),
 		EditorView.decorations.of((view) => isActive(view)
 			? view.state.field(structuredListProjectionField).decorations
@@ -1284,6 +1255,9 @@ export function createStructuredListProjection(
 			? view.state.field(structuredListProjectionField).atomicRanges
 			: RangeSet.empty),
 		createTaskPrefixProjection(isActive),
-		createTaskContentCaret(isActive),
+		createListContentCaret(isActive, (state, head) => {
+			const projection = combinedProjection(state);
+			return !!projection?.active && projection.entries.some((entry) => entry.prefix.to === head);
+		}),
 	];
 }

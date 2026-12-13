@@ -35,7 +35,8 @@ function entriesForCard(state: EditorState, card: CalloutCard, context: ListCont
 		replacement: mapRange(entry.replacement),
 		collapsedSeparator: entry.collapsedSeparator ? mapRange(entry.collapsedSeparator) : null,
 		taskToken: entry.taskToken ? mapRange(entry.taskToken) : null,
-		ownedLines: entry.ownedLines.map(line => ({ ...line, range: physicalRange(line.range), prefix: physicalRange(line.prefix) }))
+		ownedLines: entry.ownedLines.map(line => ({ ...line, range: physicalRange(line.range), prefix: physicalRange(line.prefix),
+			...(line.listExitGaps ? {listExitGaps:{...line.listExitGaps,separators:line.listExitGaps.separators.map(at=>state.doc.lineAt(content.toSource(at)).from)}} : {}) }))
 			.filter(line => !mathLine(line.range.from)),
 	}));
 }

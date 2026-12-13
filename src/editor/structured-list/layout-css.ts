@@ -438,6 +438,9 @@ export const LIST_LAYOUT_CSS = `
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
+	.cm-content[contenteditable] > .paraflow-list-marker-line .cm-formatting-list:not(.cm-table-widget *),
+.markdown-source-view.mod-cm6.is-live-preview
+	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
 	.cm-content[contenteditable] .cm-formatting-list[data-paraflow-children~="list-separator"],
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)

@@ -10,6 +10,7 @@ import { quoteContainers } from './presentation-model.js';
 import { enumerateListItems } from '../structured-list/syntax.js';
 import { mathCandidatesActive } from '../math/candidate-ranges.js';
 import { mathDraftRanges } from '../math/native-ownership.js';
+import { discoverMath } from '../math/syntax.js';
 import { deleteAdjacentMath } from '../math/operations.js';
 import { deleteAdjacentCode } from '../code-blocks/operations.js';
 import { discoverCodeBlocks } from '../code-blocks/model.js';
@@ -42,9 +43,11 @@ export function createCalloutExtension(isActive: (view: EditorView) => boolean, 
 		const position = mapped.virtualFrom+range.head-mapped.from-mapped.prefix.length;
 		const line = projection.state.doc.lineAt(position);
 		const paragraph = discoverParagraphAuthority(projection.state).paragraphs.find(block => block.from <= position && position <= block.to);
-		// Indented source still shares the container's hidden quote prefix.
-		const indented = !paragraph && discoverCodeBlocks(projection.state).some(block => block.indented && block.from <= line.to && line.from <= block.to);
-		if (!paragraph && !indented) return false;
+		// Native Home retries the physical line start at the first glyph. Entering
+		// the hidden quote prefix there can be interpreted as leaving the block.
+		if (!paragraph && !discoverCodeBlocks(projection.state).some(block =>
+			block.lines.some(row => row.from <= position && position <= row.to)) &&
+			!discoverMath(view.state).some(math => math.display && math.contentFrom <= range.head && range.head <= math.contentTo)) return false;
 		const body = projection.toSource(line.from + (bodyTabDelimiterOffset(line.text)===0 ? 1 : 0));
 		const head = Math.max(body, view.moveToLineBoundary(range, false, true).head);
 		view.dispatch({selection: extend ? EditorSelection.range(range.anchor, head) : EditorSelection.cursor(head, 1),

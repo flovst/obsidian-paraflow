@@ -1,13 +1,13 @@
 import { createDetachedEl } from '../../dom';
 import { blockWidgetShell, blockWidgetContent } from '../runtime/block-widget-shell.js';
-import {clearTableActivationResume,clearTableFocus,hasTableActivationRequest,hasTableFocusRequest,resumeHtmlActivationFocus,restoreTableFocus,tableFocusOwner,type TableFocusBookmark} from './focus-handoff';
+import {clearTableActivationResume,clearTableFocus,hasTableActivationRequest,hasTableFocusRequest,requestTableFocus,resumeHtmlActivationFocus,restoreTableFocus,tableFocusOwner,type TableFocusBookmark} from './focus-handoff';
 import {Prec,StateEffect,StateField,type EditorState,type Extension,type Range} from '@codemirror/state';
 import {Decoration,EditorView,ViewPlugin,WidgetType} from '@codemirror/view';
 import {findEditableTableSources,TableEditSession,type TableSource} from './edit-session';
 import type {TableEditingOptions} from './editing-types';
-import {HtmlTableController} from './html-editor';
+import {HtmlTableController,insertedRowFocus} from './html-editor';
 import {createTable,gridToHtml,TableSerializationError,type HtmlTable} from './serialization';
-import {isolateHistory} from '@codemirror/commands';
+import {invertedEffects,isolateHistory} from '@codemirror/commands';
 import {NativeTableTarget} from './native-target';
 import {clearTableActions,showTableActions} from './table-actions';
 import {isTableMenuTarget} from './native-menu';
@@ -64,27 +64,40 @@ function toolbarTarget(view:EditorView,context:HTMLElement|null):TableToolbarTar
 
 class TableWidget extends WidgetType {
 	constructor(readonly session:TableEditSession,readonly options:TableEditingOptions,readonly frame:ContainerFrame|null){super();}
-	eq(other:TableWidget):boolean{return this.session.target.from===other.session.target.from&&this.session.target.source===other.session.target.source&&this.session.target.container?.rawSource===other.session.target.container?.rawSource&&this.session.target.container?.kind===other.session.target.container?.kind&&this.session.target.container?.depth===other.session.target.container?.depth&&this.session.target.container?.task===other.session.target.container?.task&&this.frame?.key===other.frame?.key;}
-	private listStyle(root:HTMLElement):void {
-		const container=this.session.target.container;if(container?.kind!=='list')return;
-		root.style.setProperty('--paraflow-table-list-depth',String(container.depth-1));
-		root.style.setProperty('--paraflow-table-list-hanging',container.task?'0px':'.625em');
+	eq(other:TableWidget):boolean {
+		const target = this.session.target, previous = other.session.target;
+		return target.from === previous.from && target.source === previous.source &&
+			target.container?.rawSource === previous.container?.rawSource &&
+			target.container?.kind === previous.container?.kind && target.container?.depth === previous.container?.depth &&
+			this.listDepth === other.listDepth &&
+			target.container?.task === previous.container?.task && this.frame?.key === other.frame?.key;
+	}
+	private get listDepth(): number | undefined {
+		const container = this.session.target.container;
+		return container?.kind === 'list' ? container.depth : container?.listDepth;
+	}
+	private listStyle(root:HTMLElement, depth:number):void {
+		root.style.setProperty('--paraflow-table-list-depth', String(depth - 1));
+		root.style.setProperty('--paraflow-table-list-hanging', this.session.target.container?.task ? '0px' : '.625em');
 	}
 	toDOM(view:EditorView):HTMLElement {
 		const controller=new HtmlTableController(view,this.session,this.options);let set=controllers.get(view);if(!set){set=new Set();controllers.set(view,set);}set.add(controller);
-		let root=wrapContainerBlock(view,controller.dom,this.frame);
-		const container=this.session.target.container;
-		if(container?.kind==='list'){
+		let root = controller.dom;
+		const depth = this.listDepth;
+		if (depth !== undefined) {
 			root=createDetachedEl(view.dom.ownerDocument, 'div');root.className='paraflow-list-table-container';root.contentEditable='false';
-			this.listStyle(root);root.append(controller.dom);
+			this.listStyle(root, depth);root.append(controller.dom);
 		}
-		root=blockWidgetShell(root);domControllers.set(root,controller);return root;
+		root = blockWidgetShell(wrapContainerBlock(view, root, this.frame));
+		domControllers.set(root, controller);
+		return root;
 	}
 	updateDOM(dom:HTMLElement,view:EditorView):boolean {
 		const content=blockWidgetContent(dom);
 		if(content.dataset.paraflowContainerFrame!==this.frame?.key)return false;
-		if(content.classList.contains('paraflow-list-table-container')!==(this.session.target.container?.kind==='list'))return false;
-		this.listStyle(content);
+		const body = this.frame ? content.lastElementChild as HTMLElement : content, depth = this.listDepth;
+		if (body.classList.contains('paraflow-list-table-container') !== (depth !== undefined)) return false;
+		if (depth !== undefined) this.listStyle(body, depth);
 		const controller=domControllers.get(dom);if(!controller||controller.view!==view)return false;controller.update(this.session);return true;
 	}
 	destroy(dom:HTMLElement):void {
@@ -119,9 +132,10 @@ export function createTableEditingExtension(options:TableEditingOptions):Extensi
 			return {tables,active:enabled,containers,...build(tr.state,tables,enabled,containers,value.models)};
 		},provide:field=>Prec.highest(EditorView.decorations.from(field,value=>value.decorations)),
 	});
-	return [tableSourceRevealState,tableFocusOwner.of(view=>options.isActive(view)&&options.isActiveView?.(view)!==false),EditorView.editorAttributes.of(view=>({class:hasTableActivationRequest(view)?'paraflow-table-focus-pending':''})),EditorView.baseTheme({'&.paraflow-table-focus-pending > .cm-scroller .cm-cursorLayer':{visibility:'hidden'},'&.paraflow-table-focus-pending > .cm-scroller .cm-content':{caretColor:'transparent'},'.paraflow-block-widget-shell > .paraflow-list-table-container':{boxSizing:'border-box',
+	return [tableSourceRevealState,tableFocusOwner.of(view=>options.isActive(view)&&options.isActiveView?.(view)!==false),EditorView.editorAttributes.of(view=>({class:hasTableActivationRequest(view)?'paraflow-table-focus-pending':''})),EditorView.baseTheme({'&.paraflow-table-focus-pending > .cm-scroller .cm-cursorLayer':{visibility:'hidden'},'&.paraflow-table-focus-pending > .cm-scroller .cm-content':{caretColor:'transparent'},':is(.paraflow-block-widget-shell, .paraflow-container-block) > .paraflow-list-table-container':{boxSizing:'border-box',
 		paddingInlineStart:'calc(var(--paraflow-live-list-base-indent, .5em) + var(--paraflow-table-list-depth) * var(--paraflow-live-list-indent, 30px) + var(--paraflow-live-list-content-offset, .75em) + var(--paraflow-table-list-hanging))'},
 		'.paraflow-list-table-container > .paraflow-html-table-editor':{marginBlock:'0'}}),
+		invertedEffects.of(transaction=>transaction.effects.filter(effect=>effect.is(insertedRowFocus))),
 		createNativeTableTailOwner(options),createNativeTableKeyboardExit(options),createTableKeyboardBoundaries(options,(view,cell)=>{
 			const controller=Array.from(controllers.get(view)??[]).find(candidate=>candidate.dom.contains(cell));
 			if(controller){const removed=controller.session.table.rows===1;controller.deleteCurrent('row',true);if(removed)view.focus();return true;}
@@ -212,7 +226,11 @@ export function createTableEditingExtension(options:TableEditingOptions):Extensi
 			const active=options.isActive(view);
 			if(!active)actionLifecycles.set(view,lifecycle=Symbol());
 			if(update.docChanged||!active){clearTableActions(view);nativeContexts.delete(view);toolbar.hide();for(const controller of controllers.get(view)??[])controller.clearPreview();}toolbar.schedule();refresh();
-			if(update.transactions.some(transaction=>transaction.docChanged&&(transaction.isUserEvent('undo')||transaction.isUserEvent('redo')))){
+			const redo=update.transactions.find(transaction=>transaction.isUserEvent('redo'));
+			const destination=redo?.effects.find(effect=>effect.is(insertedRowFocus));
+			if(redo&&destination){
+				requestTableFocus(view,redo,redo.newSelection.main.head,destination.value);
+			}else if(update.transactions.some(transaction=>transaction.docChanged&&(transaction.isUserEvent('undo')||transaction.isUserEvent('redo')))){
 				const state=view.state;
 				// Host display effects may create another state before the restored widget receives focus.
 				queueMicrotask(()=>{if(!destroyed&&view.state.doc===state.doc&&view.state.selection.eq(state.selection)&&options.isActive(view)&&options.isActiveView?.(view)!==false&&!sourceGesture())restoreSourceSelection();});

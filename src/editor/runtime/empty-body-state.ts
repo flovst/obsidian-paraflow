@@ -1,9 +1,12 @@
 import { markdownColumns } from '../structured-list/prefix.js';
 import { invertedEffects } from '@codemirror/commands';
-import { MapMode, StateEffect, StateField, type ChangeDesc, type EditorState, type Extension } from '@codemirror/state';
+import { MapMode, StateEffect, StateField, type ChangeDesc, type EditorState, type Extension, type Text } from '@codemirror/state';
 import { paragraphEditAnnotation } from '../paragraph/edit-plan.js';
-import { structuralEditAnnotation } from '../structured-list/edit-plan.js';
+import { listExitGaps, structuralEditAnnotation } from '../structured-list/edit-plan.js';
+import type { ListExitGaps } from '../structured-list/model.js';
 import type { Transaction } from '@codemirror/state';
+import { sourceMarkdownTree } from './source-markdown.js';
+import type { SyntaxNode } from '@lezer/common';
 
 function externallyReplacesBody(transaction: Transaction, position: number): boolean {
 	if (!transaction.docChanged || transaction.isUserEvent('input') || transaction.isUserEvent('delete') ||
@@ -82,6 +85,7 @@ export interface CreatedBodyOwnership {
  readonly prefix:string;
  readonly ownerPrefix:string;
  readonly maintenanceFrom?:number;
+ readonly listExitGaps?:ListExitGaps;
 }
 function mapOwnership(record:CreatedBodyOwnership,changes:ChangeDesc):CreatedBodyOwnership|null {
  const lineFrom=changes.mapPos(record.lineFrom,-1,MapMode.TrackDel);
@@ -95,7 +99,32 @@ function mapOwnership(record:CreatedBodyOwnership,changes:ChangeDesc):CreatedBod
  });
  const maintenanceFrom=originalMarker===undefined||markerDeleted?null:changes.mapPos(originalMarker,1,MapMode.TrackDel);
  return {lineFrom,bodyFrom,ownerFrom,prefix:record.prefix,ownerPrefix:record.ownerPrefix,
-  ...(maintenanceFrom===null?{}:{maintenanceFrom})};
+  ...(maintenanceFrom===null?{}:{maintenanceFrom}),
+  ...(record.listExitGaps?{listExitGaps:{...record.listExitGaps,separators:record.listExitGaps.separators.flatMap(from=>{
+   const mapped=changes.mapPos(from,1,MapMode.TrackDel);return mapped===null?[]:[mapped];
+  })}}:{})};
+}
+
+function blankQuoteDepth(text:string):number|null {
+ return /^[ \t]*(?:>[ \t]*)*$/u.test(text)?text.split('>').length-1:null;
+}
+
+function refreshExitGaps(record:CreatedBodyOwnership,doc:Text,bodies:ReadonlySet<number>,separators:ReadonlySet<number>):CreatedBodyOwnership {
+ const gaps=record.listExitGaps;
+ if(!gaps)return record;
+ const body=doc.lineAt(record.lineFrom),retained:number[]=[];
+ const depth=record.prefix.split('>').length-1;
+ const count=(direction:-1|1):number=>{
+  let authored=0;
+  for(let number=body.number+direction;number>=1&&number<=doc.lines;number+=direction){
+   const line=doc.line(number);
+   if(bodies.has(line.from)||blankQuoteDepth(line.text)!==depth)break;
+   if(separators.has(line.from))retained.push(line.from);else authored++;
+  }
+  return authored;
+ };
+ const before=count(-1),after=count(1);
+ return {...record,listExitGaps:{before,after,separators:retained.sort((a,b)=>a-b)}};
 }
 
 const ownerMarker = /^([ \t]*(?:>[ \t]*)*)(?:[-+*]|\d+[.)])[ \t]+/u;
@@ -123,13 +152,12 @@ export const createdBodyOwnershipState = StateField.define<readonly CreatedBodyO
    const positions=mapOwnership(record,tr.changes);
    if(!positions)return [];
    const mapped=mapSplitOwner(record,positions,tr);
-   const {lineFrom,bodyFrom,ownerFrom}=mapped;
-   const marker=mapped.maintenanceFrom;
+   const {maintenanceFrom:marker,...body}=mapped;
+   const {lineFrom,bodyFrom,ownerFrom}=body;
    const maintenanceFrom=marker!==undefined&&tr.newDoc.sliceString(marker,marker+1)==='\u200b'?marker:undefined;
    const line=tr.newDoc.lineAt(lineFrom),owner=ownerFrom===null?null:tr.newDoc.lineAt(ownerFrom);
    return line.from===lineFrom&&tr.newDoc.sliceString(lineFrom,bodyFrom)===mapped.prefix&&(owner===null||(owner.from===ownerFrom&&owner.text.startsWith(mapped.ownerPrefix)))
-    ? [{lineFrom,bodyFrom,ownerFrom,prefix:mapped.prefix,ownerPrefix:mapped.ownerPrefix,
-       ...(maintenanceFrom===undefined?{}:{maintenanceFrom})}] : [];
+    ? [maintenanceFrom===undefined?body:{...body,maintenanceFrom}] : [];
   });
   for(const effect of tr.effects)if(effect.is(restoreOwnership))records=[...effect.value];
 
@@ -145,12 +173,34 @@ export const createdBodyOwnershipState = StateField.define<readonly CreatedBodyO
    const line=tr.newDoc.lineAt(anchor);
    if(records.some(record=>record.lineFrom===line.from))continue;
    const prefix=line.text;
+   const tree=sourceMarkdownTree(tr.newDoc.toString());
    let owner:CreatedBodyOwnership={lineFrom:line.from,bodyFrom:line.to,ownerFrom:null,prefix,ownerPrefix:''};
    for(let number=line.number-1;number>=1;number--) {
     const candidate=tr.newDoc.line(number);
+    let paragraph=false,codeFrom:number|null=null,listOwnedCode=false;
+    for(let node:SyntaxNode|null=tree.resolveInner(candidate.to,-1);node;node=node.parent){
+     if(node.name==='Paragraph')paragraph=true;
+     if(node.name==='FencedCode'||node.name==='CodeBlock')codeFrom=node.from;
+     if(codeFrom!==null&&node.name==='ListItem')listOwnedCode=true;
+    }
+    if(codeFrom!==null){
+     if(!listOwnedCode)break;
+     number=tr.newDoc.lineAt(codeFrom).number;
+     continue;
+    }
     const marker=ownerMarker.exec(candidate.text);
     if(!marker) {
-     if(candidate.text.trim() && markdownColumns(/^[ \t]*(?:>[ \t]*)*/u.exec(candidate.text)![0]) <= markdownColumns(prefix))break;
+     const blankDepth=blankQuoteDepth(candidate.text);
+     if(blankDepth!==null){
+      if(blankDepth!==(prefix.match(/>/gu)?.length??0))break;
+      continue;
+     }
+     const candidatePrefix=/^[ \t]*(?:>[ \t]*)*/u.exec(candidate.text)![0];
+     if((candidatePrefix.match(/>/gu)?.length??0)!==(prefix.match(/>/gu)?.length??0))break;
+     const column=markdownColumns(candidatePrefix),bodyColumn=markdownColumns(prefix);
+     const containerColumn=markdownColumns(/^[ \t]*(?:>[ \t]?)+/u.exec(candidatePrefix)?.[0]??'');
+     // Equal-indent continuation paragraphs belong to the same list body; ordinary container text is a boundary.
+     if(column<bodyColumn||(column===bodyColumn&&(!paragraph||column===containerColumn)))break;
      continue;
     }
     if ((marker[1]!.match(/>/gu)?.length ?? 0) !== (prefix.match(/>/gu)?.length ?? 0)) break;
@@ -158,9 +208,16 @@ export const createdBodyOwnershipState = StateField.define<readonly CreatedBodyO
     owner={lineFrom:line.from,bodyFrom:line.to,ownerFrom:candidate.from,prefix,ownerPrefix:marker[0]};
     break;
    }
-   records.push(owner);
+   const gaps=tr.annotation(listExitGaps);
+   const separators=gaps?[
+    ...(gaps.before===0&&line.number>1?[tr.newDoc.line(line.number-1).from]:[]),
+    ...(gaps.after===0&&line.number<tr.newDoc.lines?[tr.newDoc.line(line.number+1).from]:[]),
+   ]:[];
+   records.push({...owner,...(gaps?{listExitGaps:{...gaps,separators}}:{})});
   }
-  return records;
+  const bodies=new Set(records.map(body=>body.lineFrom));
+  const separators=new Set(records.flatMap(body=>body.listExitGaps?.separators??[]));
+  return records.map(record=>refreshExitGaps(record,tr.newDoc,bodies,separators));
  }
 });
 export function createdBodyOwnership(state:EditorState):readonly CreatedBodyOwnership[] {

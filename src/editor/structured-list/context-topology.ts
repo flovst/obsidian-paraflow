@@ -241,17 +241,51 @@ function externalFollowing(
 	};
 }
 
+function parentPrecedingAnchor(
+	analysis: SourceAnalysis,
+	item: AnalyzedItem,
+	parent: AnalyzedItem,
+): AnchorPoint | null {
+	// The first child follows the parent's last physical body, not its marker content.
+	const previous = ownedBlocks(analysis, parent).filter(block => block.range.to < item.line.from).at(-1);
+	if (!previous) return {
+		anchor: 'previous-block', following: null, from: parent.line.from, to: parent.block.content.to,
+	};
+	if (previous.relativeDepth !== 0 ||
+		!['continuation', 'additional-paragraph'].includes(previous.kind)) return null;
+	return {
+		anchor: 'previous-block', following: null,
+		from: previous.range.from, to: previous.range.to,
+	};
+}
+
+function precedingAnchor(
+	analysis: SourceAnalysis,
+	item: AnalyzedItem,
+	previousSibling: AnalyzedItem | null,
+	parent: AnalyzedItem | null,
+): AnchorPoint | null {
+	if (previousSibling) return {
+		anchor: 'previous-block', following: null,
+		from: previousSibling.line.from, to: previousSibling.block.item.to,
+	};
+	// Only empty-marker exit consumes the gap to the parent paragraph.
+	return parent && item.block.content.from === item.block.content.to
+		? parentPrecedingAnchor(analysis, item, parent)
+		: null;
+}
+
 function anchorPoints(
 	analysis: SourceAnalysis,
 	item: AnalyzedItem,
 	previousSibling: AnalyzedItem | null,
+	parent: AnalyzedItem | null,
 	owned: readonly OwnedBlock[],
 	external: ReturnType<typeof externalFollowing>,
 ): readonly AnchorPoint[] {
 	const points: AnchorPoint[] = [];
-	if (previousSibling) {
-		points.push({ anchor: 'previous-block', following: null, from: previousSibling.line.from, to: previousSibling.block.item.to });
-	}
+	const previous = precedingAnchor(analysis, item, previousSibling, parent);
+	if (previous) points.push(previous);
 	points.push({
 		anchor: 'current-marker-line',
 		following: { block: item.block, kind: 'list-item' },
@@ -358,7 +392,7 @@ export function buildListTopology(
 	const owned = ownedBlocks(analysis, item);
 	const external = externalFollowing(analysis, item, relations.nextSibling);
 	// Physical paragraph boundaries survive even when two empty rows end sibling membership.
-	const points = anchorPoints(analysis, item, relations.previousSibling ?? physicalPrecedingItem(analysis,item), owned, external);
+	const points = anchorPoints(analysis, item, relations.previousSibling ?? physicalPrecedingItem(analysis,item), relations.parent, owned, external);
 	const whitespace = buildWhitespaceFacts(analysis, points);
 	const structural = buildNormalizedBoundaries(analysis, points, whitespace);
 	const following = firstFollowing(analysis, item, owned, external);

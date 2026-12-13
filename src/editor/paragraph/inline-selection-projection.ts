@@ -3,6 +3,7 @@ import { mathSyntaxTree as syntaxTree } from '../math/semantic-tree.js';
 import {
 	EditorSelection,
 	Prec,
+	StateEffect,
 	type ChangeDesc,
 	type EditorState,
 	type Extension,
@@ -20,6 +21,7 @@ import type { SyntaxNode, Tree } from '@lezer/common';
 import { inlineHtmlConstruct, InlineHtmlWidget, type InlineHtmlRenderer } from './inline-html.js';
 import { LiteralStrikeWidget, malformedNativeStrikeRanges } from './malformed-native-strike.js';
 import { unresolvedShortcutReferences } from './literal-reference.js';
+import { destinationText, linkDestination, type LinkStatus } from './link-target.js';
 import { ownsTildeRun, shorthandSettings } from '../shorthand/tilde-run.js';
 import { contentSyntaxTree } from '../callout/projection.js';
 import { pendingMathAt, pendingMathRanges, type PendingMathRange } from '../math/candidate-ranges.js';
@@ -1086,6 +1088,7 @@ function projectionDecorations(
 	previousActive: readonly InlineSemanticConstruct[],
 	frozenActive: readonly InlineSemanticConstruct[] | undefined,
 	isOwnerActive: () => boolean,
+	missingLink: (item: InlineSemanticConstruct) => boolean,
 	renderInlineHtml?: InlineHtmlRenderer,
 	editLinksOnPlainClick?: () => boolean,
 ): { readonly decorations: DecorationSet; readonly nativeOwners: DecorationSet; readonly active: readonly InlineSemanticConstruct[] } {
@@ -1124,7 +1127,8 @@ function projectionDecorations(
 	const nativeOwners: ReturnType<Decoration['range']>[] = [];
 	const ranges = constructs.flatMap((item) => {
 		const revealed = active.includes(item);
-		nativeOwners.push(Decoration.mark({ class: `paraflow-inline-owner--${item.kind}` }).range(item.editFrom, item.editTo));
+		const status = (item.kind === 'link' || item.kind === 'wikilink') && missingLink(item) ? ' is-unresolved' : '';
+		nativeOwners.push(Decoration.mark({ class: `paraflow-inline-owner--${item.kind}${status}` }).range(item.editFrom, item.editTo));
 		if (item.kind === 'literal-strike' && !revealed) {
 			return [Decoration.replace({ widget: new LiteralStrikeWidget(item.editFrom,
 				state.sliceDoc(item.editFrom, item.editTo), isOwnerActive) }).range(item.editFrom, item.editTo)];
@@ -1220,7 +1224,9 @@ export function createInlineSelectionProjection(
 	isViewActive: (view: EditorView) => boolean = () => true,
 	renderInlineHtml?: InlineHtmlRenderer,
 	editLinksOnPlainClick?: () => boolean,
+	linkStatus?: LinkStatus & { sourcePath: (view: EditorView) => string },
 ): Extension {
+	const refreshLinks = StateEffect.define<null>();
 	const literalMarkerOwner = (state: EditorState, view: EditorView) => {
 		if (!isStateActive(state) || !isViewActive(view)) return null;
 		const literals = literalFormattingMarkers(state, view.visibleRanges);
@@ -1243,11 +1249,37 @@ export function createInlineSelectionProjection(
 		private pointerPressed: boolean;
 		private destroyed = false;
 		private readonly isOwnerActive = (): boolean => !this.destroyed && this.isActive();
+		private readonly linkTargets = new Map<string, boolean>();
+		private readonly unsubscribe?: () => void;
+		private refreshPending = false;
+
+		private readonly missingLink = (item: InlineSemanticConstruct): boolean => {
+			if (!linkStatus) return false;
+			const target = destinationText(linkDestination(this.view.state, item), this.view);
+			if (!target) return false;
+			const missing = this.linkTargets.get(target) ?? linkStatus.isMissing(target, linkStatus.sourcePath(this.view));
+			this.linkTargets.set(target, missing);
+			return missing;
+		};
 
 		constructor(private readonly view: EditorView) {
 			this.active = this.isActive();
 			this.pointerPressed = inlineRevealPointerHeld(view.state);
 			this.decorations = this.build(this.active);
+			this.unsubscribe = linkStatus?.subscribe(() => {
+				if (this.refreshPending || !this.linkTargets.size) return;
+				this.refreshPending = true;
+				queueMicrotask(() => {
+					this.refreshPending = false;
+					if (this.destroyed) return;
+					const path = linkStatus.sourcePath(this.view);
+					for (const [target, missing] of this.linkTargets) {
+						if (linkStatus.isMissing(target, path) === missing) continue;
+						this.view.dispatch({ effects: refreshLinks.of(null) });
+						break;
+					}
+				});
+			});
 		}
 
 		update(update: ViewUpdate): void {
@@ -1255,6 +1287,7 @@ export function createInlineSelectionProjection(
 			const pointerPressed = inlineRevealPointerHeld(update.state);
 			const reconfigured = update.transactions.some((transaction) => transaction.reconfigured);
 			if (!update.docChanged && !update.selectionSet && !update.viewportChanged && !reconfigured &&
+				!update.transactions.some(tr => tr.effects.some(effect => effect.is(refreshLinks))) &&
 				active === this.active &&
 				pointerPressed === this.pointerPressed &&
 				pendingMathRanges(update.startState) === pendingMathRanges(update.state) &&
@@ -1275,9 +1308,10 @@ export function createInlineSelectionProjection(
 			return isStateActive(this.view.state) && isViewActive(this.view);
 		}
 
-		destroy(): void { this.destroyed = true; }
+		destroy(): void { this.destroyed = true; this.unsubscribe?.(); }
 
 		private build(active: boolean): DecorationSet {
+			this.linkTargets.clear();
 			if (!active) {
 				this.nativeOwners = Decoration.none;
 				this.activeConstructs = [];
@@ -1290,6 +1324,7 @@ export function createInlineSelectionProjection(
 				this.activeConstructs,
 				this.pointerPressed ? this.frozenConstructs : undefined,
 				this.isOwnerActive,
+				this.missingLink,
 				renderInlineHtml,
 				editLinksOnPlainClick,
 			);

@@ -1,4 +1,4 @@
-import { createdBodyOwnership, emptyBodies } from '../runtime/empty-body-state.js';
+import { createdBodyOwnership, emptyBodies, type CreatedBodyOwnership } from '../runtime/empty-body-state.js';
 import type { EditorState } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
 import { discoverCodeBlocks } from '../code-blocks/model.js';
@@ -7,6 +7,7 @@ import { blockExitAnchors } from '../block-exit.js';
 import type {
 	ListBlockRef,
 	ListItemSyntax,
+	ListExitGaps,
 	SourceRange,
 	SourceSnapshot,
 	WhitespaceLineFact,
@@ -24,6 +25,7 @@ export interface SourceLine {
 	readonly mathLeaf: boolean;
 	readonly blockExitAnchor: boolean;
 	readonly createdEmptyBody: boolean;
+	readonly listExitGaps?: ListExitGaps;
 	readonly whitespaceKind: WhitespaceLineFact['kind'] | null;
 }
 
@@ -96,6 +98,10 @@ export function classifyWhitespaceLine(text: string): WhitespaceLineFact['kind']
 	return /^[ \t\u200b]+$/u.test(text) ? 'mixed-whitespace' : null;
 }
 
+function bodyLineFacts(body: CreatedBodyOwnership | undefined, empty: boolean) {
+	return {createdEmptyBody: body !== undefined || empty, listExitGaps: body?.listExitGaps};
+}
+
 function analyzeLines(state: EditorState, source: SourceSnapshot): readonly SourceLine[] {
 	const lines: SourceLine[] = [];
 	const exits = blockExitAnchors(state);
@@ -110,9 +116,9 @@ function analyzeLines(state: EditorState, source: SourceSnapshot): readonly Sour
 	} });
 	code.sort((left, right) => left.from - right.from);
 	math.sort((left, right) => left.from - right.from);
-	const bodies = new Map<number, string>();
+	const bodies = new Map<number, ReturnType<typeof createdBodyOwnership>[number]>();
 	createdBodyOwnership(state).forEach(body => {
-		if (!bodies.has(body.lineFrom)) bodies.set(body.lineFrom, body.prefix);
+		if (!bodies.has(body.lineFrom)) bodies.set(body.lineFrom, body);
 	});
 	const empty = new Set(emptyBodies(state));
 	let codeIndex = 0, codeTo = -1, mathIndex = 0, mathTo = -1;
@@ -127,11 +133,12 @@ function analyzeLines(state: EditorState, source: SourceSnapshot): readonly Sour
 	for (let number = 1; number <= state.doc.lines; number += 1) {
 		const documentLine = state.doc.line(number);
 		const text = source.text.slice(documentLine.from, documentLine.to);
-		const indentText = bodies.get(documentLine.from) ?? /^[ \t]*/u.exec(text)?.[0] ?? '';
+		const body = bodies.get(documentLine.from);
+		const indentText = body?.prefix ?? /^[ \t]*/u.exec(text)![0];
 		const nextFrom = number < state.doc.lines ? state.doc.line(number + 1).from : documentLine.to;
 		lines.push({
 			blockExitAnchor: exits.has(documentLine.to),
-			createdEmptyBody: bodies.has(documentLine.from) || empty.has(documentLine.to),
+			...bodyLineFacts(body,empty.has(documentLine.to)),
 			codeLeaf: codeLeafAt(documentLine.from),
 			mathLeaf: mathLeafAt(documentLine.from, documentLine.to),
 			from: documentLine.from,

@@ -16,16 +16,49 @@ export interface ListBlankRun {
 	readonly transparentRanges: readonly SourceRange[];
 }
 
-function runFor(lines: readonly ProjectionOwnedLine[], created: ReadonlySet<number> = new Set()): ListBlankRun {
+function staticRowKind(count: number, index: number): ParagraphPhysicalRow['kind'] {
+	return count % 2 === 0 && index === count - 1 ? 'folded' : index % 2 === 0 ? 'gap-head' : 'editable';
+}
+
+function exitSideRows(lines: readonly ProjectionOwnedLine[], rows: ParagraphPhysicalRow[], from: number, to: number, separators: ReadonlySet<number>, count: number): void {
+	let authored = 0;
+	for (let at = from; at < to; at++) {
+		const position = lines[at]!.range.from;
+		rows[at] = {at:position,kind:separators.has(position) ? 'folded' : staticRowKind(count,authored++)};
+	}
+}
+
+function projectExitRows(
+	lines: readonly ProjectionOwnedLine[], rows: ParagraphPhysicalRow[],
+	created: ReadonlySet<number>, separators: ReadonlySet<number>,
+): void {
+	for (let index = 0; index < lines.length; index++) {
+		const gaps = lines[index]!.listExitGaps;
+		if (!gaps) continue;
+		// Each authored side keeps its own gap/body alternation. Inserted separators fold.
+		let from = index;
+		while (from > 0 && !created.has(lines[from - 1]!.range.from)) from--;
+		exitSideRows(lines,rows,from,index,separators,gaps.before);
+		let to = index + 1;
+		while (to < lines.length && !created.has(lines[to]!.range.from)) to++;
+		exitSideRows(lines,rows,index+1,to,separators,gaps.after);
+	}
+}
+
+function runFor(
+	lines: readonly ProjectionOwnedLine[],
+	created: ReadonlySet<number> = new Set(),
+	separators: ReadonlySet<number> = new Set(),
+): ListBlankRun {
 	const first = lines[0]!, last = lines.at(-1)!;
-	const staticCount = lines.filter(line=>!created.has(line.range.from)).length;
+	const staticCount = lines.filter(({range}) => !created.has(range.from) && !separators.has(range.from)).length;
 	let staticIndex = 0;
-	const rows = lines.map(line => {
-		if (created.has(line.range.from)) return {at:line.range.from,kind:'editable' as const};
-		const index = staticIndex++;
-		return {at:line.range.from,kind:staticCount % 2 === 0 && index === staticCount-1 ? 'folded' as const :
-			index % 2 === 0 ? 'gap-head' as const : 'editable' as const};
+	const rows = lines.map(({range: {from: at}}): ParagraphPhysicalRow => {
+		if (created.has(at)) return {at, kind: 'editable'};
+		if (separators.has(at)) return {at, kind: 'folded'};
+		return {at, kind: staticRowKind(staticCount, staticIndex++)};
 	});
+	projectExitRows(lines, rows, created, separators);
 	const editableBodies = lines.filter((_,index)=>rows[index]!.kind==='editable')
 		.map(line=>({from:line.prefix.to,to:line.range.to}));
 	const transparentRanges: SourceRange[] = [];
@@ -112,12 +145,19 @@ function blankOwnerIndex(items: readonly AnalyzedItem[]) {
 	return { markerStarts, ownerFor };
 }
 
+function isBlankRow(line: SourceLine): boolean {
+	return line.whitespaceKind !== null && !line.codeLeaf && !line.mathLeaf && !line.text.includes('\u200b');
+}
+
 /** Complete physical runs may end one bare row beyond the syntax item's last token. */
 export function sourceListBlankRuns(analysis: Pick<SourceAnalysis, 'items' | 'lines' | 'source'>): readonly { ownerFrom: number; run: ListBlankRun }[] {
 	const { markerStarts, ownerFor } = blankOwnerIndex(analysis.items);
 	const groups: (typeof analysis.lines[number])[][] = [];
+	const separators = new Set<number>();
 	for (const line of analysis.lines) {
-		if (line.whitespaceKind === null || line.codeLeaf || line.mathLeaf || line.text.includes('\u200b')) continue;
+		// Typing can take the owning body out of the blank run while its separators remain.
+		if (line.listExitGaps) for (const at of line.listExitGaps.separators) separators.add(at);
+		if (!isBlankRow(line)) continue;
 		const group = groups.at(-1);
 		if (group?.at(-1)!.to === line.from - 1) group.push(line);
 		else groups.push([line]);
@@ -131,10 +171,11 @@ export function sourceListBlankRuns(analysis: Pick<SourceAnalysis, 'items' | 'li
 		if (!(selected.to > last.to || markerStarts.has(last.to + 1) || externalSeparator)) return [];
 		const owner = selected.item;
 		return [{ownerFrom:owner.line.from,run:runFor(lines.map(line => ({
+			listExitGaps:line.listExitGaps,
 			depth:owner.depth,kind:'blank',ownerKind:owner.block.prefix.kind,
 			prefix:{from:line.from,to:line.from+line.indentText.length},
 			range:{from:line.from,to:line.to},rendering:owner.depth<6?'projected':'native-depth',
-		})),new Set(lines.filter(line=>line.createdEmptyBody).map(line=>line.from)))}];
+		})), new Set(lines.filter(line => line.createdEmptyBody).map(line => line.from)), separators)}];
 	});
 }
 

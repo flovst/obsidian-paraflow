@@ -1,11 +1,8 @@
 import {GFM,parser} from '@lezer/markdown';
 import type {SyntaxNode} from '@lezer/common';
-import {Transaction,type EditorState,type TransactionSpec} from '@codemirror/state';
-import {isolateHistory} from '@codemirror/commands';
-import {assertTableSourceCurrent,withTablePrefixes,type TableSource} from './edit-session';
+export {replaceTableSource} from './edit-session';
 import type {TableModel} from './model';
 import {deleteTrack,insertTrack} from './operations';
-import {preservesListOwnership} from '../structured-list/numbering-intent';
 
 const markdownParser=parser.configure(GFM);
 
@@ -115,10 +112,4 @@ export function resizeHtmlTable(table:TableModel,rows:number,columns:number):Tab
 	while(next.rows<rows)next=insertTrack(next,'row',next.rows);
 	while(next.columns<columns)next=insertTrack(next,'column',next.columns);
 	return next;
-}
-export function replaceTableSource(state:EditorState,target:TableSource,insert:string):TransactionSpec {
-	assertTableSourceCurrent(state,target);insert=withTablePrefixes(target,insert);
-	const table=target.kind==='markdown'&&!target.container?markdownParser.parse(insert).topNode.firstChild:null;
-	const opaque=table?.name==='Table'&&!table.nextSibling;
-	return {changes:{from:target.from,to:target.to,insert},selection:{anchor:target.from},annotations:[Transaction.userEvent.of('input.table'),isolateHistory.of('full'),...(opaque?[preservesListOwnership.of({from:target.from,to:target.to,insert})]:[])]};
 }

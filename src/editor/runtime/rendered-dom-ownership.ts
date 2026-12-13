@@ -104,6 +104,8 @@ class RenderedDOMOwnership {
 				['data-paraflow-table-carrier', empty && !!next?.classList.contains('cm-table-widget')],
 			] as const) if (value) attributes[name] = '';
 			const relations = [
+				row.classList.contains('paraflow-list-body-separator') && next?.classList.contains('paraflow-list-exit-body') ? 'exit-separator' : '',
+				row.classList.contains('paraflow-list-marker-line') && next?.classList.contains('paraflow-list-body-separator') && next.nextElementSibling?.classList.contains('paraflow-list-exit-body') ? 'exit-before' : '',
 				item(row) && continuation(next) ? 'continuation-before' : '',
 				row.classList.contains('paraflow-list-continuation-line') && !continuation(next) ? 'continuation-end' : '',
 				blank(row) && item(previous) && item(next) ? 'blank-between' : '',
