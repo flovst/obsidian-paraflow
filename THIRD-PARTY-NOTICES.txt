@@ -324,13 +324,13 @@ SOFTWARE.
 
 
 ========================================================================
-dompurify 3.4.17 — Apache-2.0
+dompurify 3.5.1 — Apache-2.0
 ========================================================================
 
 Copyright (c) Cure53 and other contributors
 
 Source: https://github.com/cure53/DOMPurify
-Upstream license: https://github.com/cure53/DOMPurify/blob/3.4.17/LICENSE
+Upstream license: https://github.com/cure53/DOMPurify/blob/3.5.1/LICENSE
 
 DOMPurify is available under MPL-2.0 OR Apache-2.0. ParaFlow distributes
 this component under Apache-2.0. The full Apache License, Version 2.0
