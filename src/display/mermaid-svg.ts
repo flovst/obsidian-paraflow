@@ -49,8 +49,8 @@ export function sanitizeMermaidSvg(svg: string, owner: Document): DocumentFragme
 		HTML_INTEGRATION_POINTS: { foreignobject: true },
 		FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'audio', 'video'],
 	});
-	const root = content.firstElementChild;
-	if (content.children.length !== 1 || root?.localName !== 'svg' || root.namespaceURI !== 'http://www.w3.org/2000/svg' || !root.id) {
+	const root = content?.firstElementChild;
+	if (content?.children.length !== 1 || root?.localName !== 'svg' || root.namespaceURI !== 'http://www.w3.org/2000/svg' || !root.id) {
 		throw new Error('Mermaid renderer returned an invalid SVG document');
 	}
 	for (const style of root.querySelectorAll('style')) style.textContent = scopedStyles(style.textContent ?? '', root.id);
