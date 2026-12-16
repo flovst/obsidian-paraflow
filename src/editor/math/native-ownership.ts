@@ -6,7 +6,7 @@ import { codeDraft } from '../code-blocks/draft-state.js';
 import { discoverCodeBlocks } from '../code-blocks/model.js';
 import { isNativeReplacement } from '../runtime/native-decoration-ownership.js';
 import { mathCandidatesActive, pendingMathRanges } from './candidate-ranges.js';
-import { acceptedMath, discoverMath, isLiteralDollarRun, type MathExpression } from './syntax.js';
+import { acceptedMath, discoverMath, type MathExpression } from './syntax.js';
 import { createRangeQuery } from './range-query.js';
 
 type Range = { from: number; to: number };
@@ -37,12 +37,12 @@ function discoverDrafts(state: EditorState, expressions: readonly MathExpression
 	const drafts: Range[] = [];
 	const owned = createRangeQuery(expressions);
 	let code: ReturnType<typeof createRangeQuery> | undefined;
-	for (let number = 1; number <= state.doc.lines; number += 1) {
-		const line = state.doc.line(number), prefix = /^[ \t]*(?:>[ \t]*)*/u.exec(line.text)![0];
-		const from = line.from + prefix.length;
-		if (!isLiteralDollarRun(line.text.slice(prefix.length)) || owned.overlapsClosed(line.from, line.to) || !mathDraftContext(state, from, line.to) ||
-			(code ??= createRangeQuery(discoverCodeBlocks(state))).overlapsClosed(line.from, line.to)) continue;
-		drafts.push({ from, to: line.to });
+	// Only a dollar-only line can be a draft. Avoid materializing other lines.
+	for (const match of state.doc.toString().matchAll(/(?:^|\n)([ \t>]*)(\$+)(?=\n|$)/gu)) {
+		const to = match.index + match[0].length, from = to - match[2]!.length, start = from - match[1]!.length;
+		if (owned.overlapsClosed(start, to) || !mathDraftContext(state, from, to) ||
+			(code ??= createRangeQuery(discoverCodeBlocks(state))).overlapsClosed(start, to)) continue;
+		drafts.push({ from, to });
 	}
 	return drafts;
 }

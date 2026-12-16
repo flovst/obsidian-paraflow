@@ -26,6 +26,7 @@ import { standaloneBreakGrammar } from '../markdown-grammar.js';
 import { detailsContainers, detailsMarkdownSource } from '../rendered-blocks/details-source.js';
 import { middleBlankRows as middleRows } from './blank-rows.js';
 import { documentBodyStart } from '../runtime/document-body-start.js';
+import { nodeNameTokens } from '../runtime/node-name-tokens.js';
 
 const newlineRunPattern = /^\n{2,}$/u;
 
@@ -50,13 +51,6 @@ function confirmedBlocks(state: EditorState, blocks: readonly TopLevelBlockBound
 		// only because parsing stopped (paragraph/list/quote/code continuation).
 		return last.number < state.doc.lines && state.doc.line(last.number + 1).to <= end;
 	});
-}
-
-const tokenNames = new Map<string, readonly string[]>();
-function nodeNameTokens(name: string): readonly string[] {
-	let tokens = tokenNames.get(name);
-	if (!tokens) tokenNames.set(name, tokens = name.split(/[\s_]+/u));
-	return tokens;
 }
 
 /** Facets belong to the state; parser coverage may still advance within that state. */

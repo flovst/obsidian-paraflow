@@ -15,7 +15,7 @@ ${readFileSync('THIRD-PARTY-NOTICES.txt', 'utf8')}
 
 const prod = process.argv[2] === 'production';
 
-const bundledThemes = loadThemeBundles();
+const bundledThemes = loadThemeBundles('.', true);
 
 const context = await esbuild.context({
 	plugins: [pluginStylesPlugin()],
@@ -45,6 +45,7 @@ const context = await esbuild.context({
 		...builtinModules,
 	],
 	format: 'cjs',
+	charset: 'utf8',
 	target: 'es2021',
 	logLevel: 'info',
 	sourcemap: prod ? false : 'inline',

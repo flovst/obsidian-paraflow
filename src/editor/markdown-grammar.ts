@@ -13,10 +13,11 @@ export const standaloneBreakGrammar: MarkdownConfig = {
 	} }],
 };
 
-/** Obsidian admits an ordered list at any starting number after a paragraph. */
+/** Empty bullets outside a quote end its lazy continuation. Ordered lists can start at any number. */
 export const containerListGrammar: MarkdownConfig = {
-	parseBlock: [{ name: 'ContainerOrderedListBoundary', parse: () => false,
-		endLeaf: (_context, line) => /^\d{1,9}[.)][ \t]+/u.test(line.text.slice(line.pos)) }],
+	parseBlock: [{ name: 'ContainerListBoundary', parse: () => false,
+		endLeaf: (context, line) => /^\d{1,9}[.)][ \t]+/u.test(line.text.slice(line.pos)) ||
+			(context.parentType().name === 'Blockquote' && /^[ \t]*[-+*][ \t]+$/u.test(line.text)) }],
 };
 
 function closingToken(text: string, start: number, token: string): number {

@@ -26,7 +26,8 @@ import { ownsTildeRun, shorthandSettings } from '../shorthand/tilde-run.js';
 import { contentSyntaxTree } from '../callout/projection.js';
 import { pendingMathAt, pendingMathRanges, type PendingMathRange } from '../math/candidate-ranges.js';
 export type { InlineHtmlRenderer } from './inline-html.js';
-import { classifyCurrentSelectionMode } from '../runtime/input-state.js';
+import { classifyCurrentSelectionMode, compositionStateField } from '../runtime/input-state.js';
+import { nodeNameTokens } from '../runtime/node-name-tokens.js';
 import { createRenderedSourceClickExtension } from '../runtime/rendered-source-click.js';
 import { createInlineRevealPointerExtension, inlineEndpointOwners, inlineRevealPointerHeld } from '../runtime/inline-reveal.js';
 import { createNativeDecorationOwnership, nativeBlockOwnership, nativeInlineOwnership, isNativeReplacement } from '../runtime/native-decoration-ownership.js';
@@ -122,7 +123,7 @@ class SourceSpanIndex {
 }
 
 function nameTokens(name: string): readonly string[] {
-	return name.toLowerCase().split(/[\s_]+/u);
+	return nodeNameTokens(name.toLowerCase());
 }
 
 function directChildren(node: SyntaxNode): readonly SyntaxNode[] {
@@ -1252,6 +1253,7 @@ export function createInlineSelectionProjection(
 		private readonly linkTargets = new Map<string, boolean>();
 		private readonly unsubscribe?: () => void;
 		private refreshPending = false;
+		private deferred = false;
 
 		private readonly missingLink = (item: InlineSemanticConstruct): boolean => {
 			if (!linkStatus) return false;
@@ -1286,7 +1288,8 @@ export function createInlineSelectionProjection(
 			const active = this.isActive();
 			const pointerPressed = inlineRevealPointerHeld(update.state);
 			const reconfigured = update.transactions.some((transaction) => transaction.reconfigured);
-			if (!update.docChanged && !update.selectionSet && !update.viewportChanged && !reconfigured &&
+			const composing = update.state.field(compositionStateField, false);
+			if (!this.deferred && !update.docChanged && !update.selectionSet && !update.viewportChanged && !reconfigured &&
 				!update.transactions.some(tr => tr.effects.some(effect => effect.is(refreshLinks))) &&
 				active === this.active &&
 				pointerPressed === this.pointerPressed &&
@@ -1298,6 +1301,13 @@ export function createInlineSelectionProjection(
 			} else if (pointerPressed && !this.pointerPressed) {
 				// Keep the geometry used by the native mouse-selection anchor until release.
 				this.frozenConstructs = this.activeConstructs;
+			}
+			// Keep the preedit DOM stable. The composition-end transaction also runs on cancellation.
+			this.deferred = !!composing && active && this.active && !reconfigured && !pointerPressed && !this.pointerPressed;
+			if (this.deferred) {
+				this.decorations = this.decorations.map(update.changes);
+				this.nativeOwners = this.nativeOwners.map(update.changes);
+				return;
 			}
 			this.pointerPressed = pointerPressed;
 			this.active = active;

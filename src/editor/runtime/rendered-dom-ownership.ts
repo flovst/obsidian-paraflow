@@ -12,6 +12,7 @@ const lineAttributes = StateField.define<DecorationSet>({
 });
 
 const attribute = 'data-paraflow-list-rhythm';
+const lineKeys = [attribute, 'data-paraflow-empty-line', 'data-paraflow-table-carrier', 'data-paraflow-children'];
 const item = (element: Element | null): boolean => !!element &&
 	element.matches(':is(.HyperMD-list-line,.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line)');
 const owned = (element: Element | null): boolean => !!element &&
@@ -35,6 +36,7 @@ class RenderedDOMOwnership {
 	private readonly wrappers = new Set<Element>();
 	private readonly rows = new WeakMap<Element, Record<string, string>>();
 	private scheduled = false;
+	private split = false;
 	private destroyed = false;
 
 	constructor(private readonly view: EditorView) {
@@ -51,10 +53,13 @@ class RenderedDOMOwnership {
 	private nearby(element: Element | null): void {
 		if (!element) return;
 		this.pending.add(element);
-		this.pending.add(element.previousElementSibling ?? element);
-		this.pending.add(element.previousElementSibling?.previousElementSibling ?? element);
-		this.pending.add(element.nextElementSibling ?? element);
-		this.pending.add(element.nextElementSibling?.nextElementSibling ?? element);
+		for (const key of ['previousElementSibling', 'nextElementSibling'] as const) {
+			const sibling = element[key];
+			if (sibling) {
+				this.pending.add(sibling);
+				if (sibling[key]) this.pending.add(sibling[key]);
+			}
+		}
 	}
 
 	private wrapperAncestors(element: Element): void {
@@ -65,6 +70,8 @@ class RenderedDOMOwnership {
 	}
 
 	flush(records = this.observer.takeRecords(), committed = false): void {
+		// A redraw may strip attributes applied directly to split fragments.
+		let reconcile = this.split && this.view.inView;
 		for (const record of records) {
 			this.wrapperAncestors(record.target as Element);
 			if (record.type === 'attributes') {
@@ -77,6 +84,7 @@ class RenderedDOMOwnership {
 					: record.oldValue !== current) this.nearby(target);
 			} else {
 				if (record.target === this.view.contentDOM) {
+					reconcile = true;
 					if (record.previousSibling?.nodeType === 1) this.nearby(record.previousSibling as Element);
 					if (record.nextSibling?.nodeType === 1) this.nearby(record.nextSibling as Element);
 				} else if (record.target.parentElement === this.view.contentDOM) this.pending.add(record.target as Element);
@@ -99,10 +107,10 @@ class RenderedDOMOwnership {
 				? 'data-paraflow-empty-line' in previousAttributes
 				: row.children.length === 1 && row.firstElementChild!.tagName === 'BR';
 			const attributes: Record<string, string> = {};
-			for (const [name, value] of [
-				['data-paraflow-empty-line', empty],
-				['data-paraflow-table-carrier', empty && !!next?.classList.contains('cm-table-widget')],
-			] as const) if (value) attributes[name] = '';
+			if (empty) {
+				attributes['data-paraflow-empty-line'] = '';
+				if (next?.classList.contains('cm-table-widget')) attributes['data-paraflow-table-carrier'] = '';
+			}
 			const relations = [
 				row.classList.contains('paraflow-list-body-separator') && next?.classList.contains('paraflow-list-exit-body') ? 'exit-separator' : '',
 				row.classList.contains('paraflow-list-marker-line') && next?.classList.contains('paraflow-list-body-separator') && next.nextElementSibling?.classList.contains('paraflow-list-exit-body') ? 'exit-before' : '',
@@ -117,6 +125,7 @@ class RenderedDOMOwnership {
 			if (relations) attributes[attribute] = relations;
 			const children = row.matches(wrapperSelector) ? this.rows.get(row)?.['data-paraflow-children'] : undefined;
 			if (children) attributes['data-paraflow-children'] = children;
+			if (!reconcile && lineKeys.some(key => attributes[key] !== previousAttributes?.[key])) reconcile = true;
 			this.rows.set(row, attributes);
 		}
 		this.pending.clear();
@@ -129,7 +138,10 @@ class RenderedDOMOwnership {
 				wrapper.tagName === 'LI' && [...wrapper.children].some(child => child.matches('ul,ol')) ? 'nested-list' : '',
 			].filter(Boolean).join(' ');
 			if (wrapper.parentElement === this.view.contentDOM && wrapper.classList.contains('cm-line')) {
-				const attributes = { ...this.rows.get(wrapper) };
+				const previous = this.rows.get(wrapper);
+				if ((previous?.['data-paraflow-children'] ?? '') === relations) continue;
+				const attributes = { ...previous };
+				reconcile = true;
 				if (relations) attributes['data-paraflow-children'] = relations;
 				else delete attributes['data-paraflow-children'];
 				this.rows.set(wrapper, attributes);
@@ -142,7 +154,7 @@ class RenderedDOMOwnership {
 			}
 		}
 		this.wrappers.clear();
-		this.scheduleLineAttributes();
+		if (reconcile) this.scheduleLineAttributes();
 		if (changed) this.view.requestMeasure();
 	}
 
@@ -154,33 +166,35 @@ class RenderedDOMOwnership {
 			this.scheduled = false;
 			if (this.destroyed) return;
 			const ranges: ReturnType<Decoration['range']>[] = [];
-			const groups = new Map<number, Element[]>();
+			const groups = new Map<number, Element | null>();
+			const fragments: Element[] = [];
 			for (const row of this.view.contentDOM.children) {
 				if (!row.classList.contains('cm-line')) continue;
-				const from = this.view.state.doc.lineAt(this.view.posAtDOM(row, 0)).from;
-				const group = groups.get(from) ?? [];
-				group.push(row);
-				groups.set(from, group);
-			}
-			const fragments: Element[] = [];
-			for (const [from, group] of groups) {
+				const pos = this.view.posAtDOM(row, 0);
+				const from = this.view.state.doc.lineAt(pos).from;
+				const first = groups.get(from);
 				// A block widget can split one source line into distinct DOM fragments.
 				// Line decorations cannot express different attributes on those fragments.
-				if (group.length > 1 || this.view.posAtDOM(group[0]!, 0) !== from) {
-					fragments.push(...group);
-					continue;
-				}
-				const attributes = this.rows.get(group[0]!);
+				if (first !== undefined || pos !== from) {
+					if (first) fragments.push(first);
+					fragments.push(row);
+					groups.set(from, null);
+				} else groups.set(from, row);
+			}
+			for (const [from, row] of groups) {
+				if (!row) continue;
+				const attributes = this.rows.get(row);
 				if (attributes && Object.keys(attributes).length) ranges.push(Decoration.line({ attributes }).range(from));
 			}
 			const decorations = Decoration.set(ranges, true);
+			this.split = fragments.length > 0;
 			if (!RangeSet.eq([this.view.state.field(lineAttributes)], [decorations])) {
 				this.view.dispatch({ effects: setLineAttributes.of(decorations) });
 			}
 			for (const row of fragments) {
 				if (row.parentElement !== this.view.contentDOM) continue;
 				const attributes = this.rows.get(row) ?? {};
-				for (const name of [attribute, 'data-paraflow-empty-line', 'data-paraflow-table-carrier', 'data-paraflow-children']) {
+				for (const name of lineKeys) {
 					const value = attributes[name];
 					if (row.getAttribute(name) === (value ?? null)) continue;
 					if (value === undefined) row.removeAttribute(name);
@@ -196,7 +210,7 @@ class RenderedDOMOwnership {
 		this.observer.disconnect();
 		for (const row of this.view.contentDOM.children) {
 			if (!this.rows.has(row)) continue;
-			for (const name of [attribute, 'data-paraflow-empty-line', 'data-paraflow-table-carrier', 'data-paraflow-children']) row.removeAttribute(name);
+			for (const name of lineKeys) row.removeAttribute(name);
 		}
 		for (const node of this.view.contentDOM.querySelectorAll('[data-paraflow-children]')) {
 			if (node.closest('.cm-content') !== this.view.contentDOM || node.parentElement === this.view.contentDOM) continue;

@@ -1,4 +1,4 @@
-import { GFM, parser } from '@lezer/markdown';
+import { sourceGfmTree } from '../runtime/source-markdown.js';
 import type { Text } from '@codemirror/state';
 import type { Tree } from '@lezer/common';
 
@@ -10,7 +10,6 @@ export interface TildePart {
 }
 export interface TildeRun { readonly from: number; readonly to: number; readonly parts: readonly TildePart[] }
 
-const markdown = parser.configure(GFM);
 const opaqueNodes = new Set(['InlineCode', 'FencedCode', 'CodeBlock', 'HTMLBlock', 'Comment',
 	'Strikethrough', 'URL', 'Autolink', 'LinkTitle', 'Image']);
 
@@ -66,7 +65,7 @@ function sourceMask(source: string, includeStrike: boolean, tree: Tree): Uint8Ar
 /** A nonempty two-marker pair wins over a one-marker pair; consumed markers are never reused. */
 export function discoverTildeRuns(source: string): readonly TildeRun[] {
 	if (!source.includes('~')) return [];
-	return scanTildeRuns(source, sourceMask(source, false, markdown.parse(source)));
+	return scanTildeRuns(source, sourceMask(source, false, sourceGfmTree(source)));
 }
 
 function scanTildeRuns(source: string, blocked: Uint8Array): readonly TildeRun[] {
@@ -120,7 +119,7 @@ export function shorthandAnalysis(doc: Text): ShorthandAnalysis {
 
 function analyzeSource(source: string): ShorthandAnalysis {
 	if (!source.includes('~') && !source.includes('^')) return { shorthand: [], tildeRuns: [] };
-	const tree = markdown.parse(source);
+	const tree = sourceGfmTree(source);
 	const tildeRuns = source.includes('~') ? scanTildeRuns(source, sourceMask(source, false, tree)) : [];
 	// Strike ownership stops traversal in one mask; the other must still visit its children.
 	const blocked = sourceMask(source, true, tree);

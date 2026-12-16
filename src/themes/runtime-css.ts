@@ -3,7 +3,7 @@ import { validateRelativePath, validateThemeId } from './store.js';
 import { themeRoots } from './appearance.js';
 import type { ThemeOverrides } from './appearance.js';
 import type { ThemeManifest } from './model.js';
-import { semanticBlockRhythmCss, listSiblingRhythmCss, readingBlockRhythmCss } from '../editor/paragraph/rhythm-css.js';
+import { explicitListGap, semanticBlockRhythmCss, listSiblingRhythmCss, readingBlockRhythmCss } from '../editor/paragraph/rhythm-css.js';
 import { projectHeadingThemeSelectors } from './heading-selectors.js';
 import { projectSourceThemeTokens } from './width-selectors.js';
 import { isolateDiagramParagraphs, projectContentThemeSelectors, projectLinkAccentOverride, projectLinkThemeTokens } from './content-selectors.js';
@@ -142,7 +142,7 @@ ${reading} p${exclude}{
 ${reading} blockquote.paraflow-display-quote > *:not(.markdown-embed){margin-block:0}
 ${reading} blockquote.paraflow-display-quote > * + *:not(.markdown-embed,.paraflow-reading-blank-paragraphs){margin-block-start:var(--paraflow-callout-gap,calc(.8 * var(--font-text-size,1rem)))}
 ${reading} :is(ul,ol)>li:has(+li):not(.markdown-embed *)>p:last-child{
- margin-block-end:var(--paraflow-list-sibling-gap,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em)));
+ margin-block-end:${explicitListGap};
 }
 ${reading} .paraflow-code-display-frame > pre.paraflow-code-display{margin-inline:0}
 ${live} :where(a),${reading} :where(a){font-weight:inherit}

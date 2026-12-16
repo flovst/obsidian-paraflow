@@ -3,6 +3,7 @@ import type { ThemeStore } from './store.js';
 import { readPackagedTheme, readThemePackage } from './packaged-theme.js';
 import { resolveThemeUrls } from './runtime-css.js';
 import catalogue from '../../themes/bundled.json';
+import { inflateSync } from 'fflate';
 import { bundleRevision, readBundleState, updateBundledTheme } from './bundled-update.js';
 
 export interface BundledThemeEntry {
@@ -10,6 +11,7 @@ export interface BundledThemeEntry {
  themes: ThemeManifest[];
  files: Array<[string, string]>;
  revision?: string;
+ compressed?: boolean;
 }
 declare const __PARAFLOW_CLASSIC_CSS__: string;
 declare const __PARAFLOW_BUNDLED_THEMES__: BundledThemeEntry[];
@@ -36,7 +38,10 @@ export async function installBundledThemes(store: ThemeStore): Promise<void> {
   const revision = bundle.revision ?? await bundleRevision(bundle.files);
   const states = new Map(await Promise.all(bundle.themes.map(async theme => [theme.id, await readBundleState(store, theme.id)] as const)));
   if (!missing.length && bundle.themes.every(theme => states.get(theme.id)?.revision === revision)) continue;
-  const files = new Map(bundle.files.map(([path, base64]) => [path, Uint8Array.from(atob(base64), character => character.charCodeAt(0))]));
+  const files = new Map(bundle.files.map(([path, base64]) => {
+   const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
+   return [path, bundle.compressed ? inflateSync(bytes) : bytes];
+  }));
   if (missing.length && 'type' in bundle.manifest && bundle.manifest.type === 'package') {
    if (missing.length === bundle.themes.length && !await store.storage.exists(store.root + '/' + bundle.manifest.id)) {
     await store.installPackage(files);

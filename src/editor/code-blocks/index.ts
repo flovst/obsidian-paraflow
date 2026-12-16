@@ -1,5 +1,5 @@
 import { createDetachedEl } from '../../dom';
-import { Prec, StateEffect, StateField, type EditorState, type Extension, type Range } from '@codemirror/state';
+import { Prec, RangeSet, StateEffect, StateField, type EditorState, type Extension, type Range } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { discoverCodeBlocks, type CodeBlockOptions } from './model.js';
@@ -30,14 +30,24 @@ function scrollBlock(view: EditorView, id: number, offset: number, lines?: reado
 	for(const line of lines ?? view.contentDOM.querySelectorAll<HTMLElement>(`.paraflow-code-line[data-paraflow-code-block="${id}"]`)) {
 		line.scrollLeft=offset;
 		// Keep the inset container frame at the viewport edge while code scrolls beneath it.
-		line.style.setProperty('--paraflow-code-scroll-offset', `${line.scrollLeft}px`);
+		const actual=offset ? `${line.scrollLeft}px` : '';
+		if(line.style.getPropertyValue('--paraflow-code-scroll-offset')!==actual)
+			line.style.setProperty('--paraflow-code-scroll-offset',actual);
 	}
 }
 
 class CodeScrollWidget extends WidgetType {
-	private listeners=new WeakMap<HTMLElement,()=>void>();
+	private static mounted=new WeakMap<HTMLElement,{bar:HTMLElement;widget:CodeScrollWidget;release:()=>void}>();
 	constructor(readonly id: number, readonly frame: ContainerFrame | null, readonly listDepth = 0, readonly listInset?: string) {super();}
-	eq(other: CodeScrollWidget): boolean {return this.id===other.id && this.frame?.key===other.frame?.key && this.listDepth===other.listDepth && this.listInset===other.listInset;}
+	private sameLayout(other: CodeScrollWidget):boolean {return this.frame?.key===other.frame?.key && this.listDepth===other.listDepth && this.listInset===other.listInset;}
+	eq(other: CodeScrollWidget): boolean {return this.id===other.id && this.sameLayout(other);}
+	updateDOM(dom:HTMLElement):boolean {
+		const mounted=CodeScrollWidget.mounted.get(dom);
+		if(!mounted || !this.sameLayout(mounted.widget))return false;
+		mounted.bar.dataset.paraflowCodeBlock=String(this.id);
+		mounted.widget=this;
+		return true;
+	}
 	toDOM(view: EditorView): HTMLElement {
 		const bar=createDetachedEl(view.dom.ownerDocument, 'div');
 		bar.className='paraflow-code-scroll';bar.setAttribute('data-paraflow-code-block',String(this.id));
@@ -46,16 +56,16 @@ class CodeScrollWidget extends WidgetType {
 		bar.hidden=true;
 		bar.setAttribute('aria-label','横向滚动代码');bar.setAttribute('role','region');bar.tabIndex=0;
 		const track=createDetachedEl(view.dom.ownerDocument, 'div');track.className='paraflow-code-scroll-track';bar.append(track);
-		const scroll=()=>scrollBlock(view,this.id,bar.scrollLeft);
+		const scroll=()=>scrollBlock(view,Number(bar.dataset.paraflowCodeBlock),bar.scrollLeft);
 		bar.addEventListener('scroll',scroll);
 		const dom=blockWidgetShell(wrapContainerBlock(view,bar,this.frame));dom.hidden=true;
 		if(dom!==bar)dom.classList.add('paraflow-code-scroll-container');
-		this.listeners.set(dom,()=>bar.removeEventListener('scroll',scroll));
+		CodeScrollWidget.mounted.set(dom,{bar,widget:this,release:()=>bar.removeEventListener('scroll',scroll)});
 		return dom;
 	}
 	destroy(dom: HTMLElement): void {
-		this.listeners.get(dom)?.();
-		this.listeners.delete(dom);
+		CodeScrollWidget.mounted.get(dom)?.release();
+		CodeScrollWidget.mounted.delete(dom);
 	}
 	ignoreEvent(): boolean {return true;}
 }
@@ -116,6 +126,19 @@ function hasCodeCaret(blocks: readonly CodeBlock[], position: number): boolean {
 	return !!block && !!codeLineAt(block,position);
 }
 
+// Called only for untouched source. The surrounding list or quote can still change.
+function sameCodeLayout(block:CodeBlock,next:CodeBlock):boolean {
+	if(next.to-next.from!==block.to-block.from || next.lines.length!==block.lines.length ||
+		next.indented!==block.indented || next.listDepth!==block.listDepth ||
+		next.listTask!==block.listTask || next.listOrderedTask!==block.listOrderedTask ||
+		next.closed!==block.closed || next.barAt-next.from!==block.barAt-block.from)return false;
+	if(!block.indented && !block.listDepth)return true;
+	return next.lines.every((line,index)=>{
+		const previous=block.lines[index]!;
+		return (line.contentFrom??line.from)-line.from===(previous.contentFrom??previous.from)-previous.from;
+	});
+}
+
 export function createCodeBlockExtension(config: {
 	isActive: (view: EditorView)=>boolean;
 	getOptions: ()=>CodeBlockOptions;
@@ -157,32 +180,90 @@ export function createCodeBlockExtension(config: {
 		private contextDocument: Document | null=null;
 		private contextAncestors: Element[]=[];
 		private contextObserver: MutationObserver | null=null;
+		private visibility: IntersectionObserver | null=null;
+		private visibilityDocument:Document | null=null;
+		private visible=true;
 		private contextChanged=():void=>this.schedule();
 		private fontsChanged=():void=>{this.naturalWidths.clear();this.schedule();};
 		constructor(readonly view: EditorView) {
-			this.rendered=createRenderedContainerCodeBlocks(view.contentDOM,{isActive:()=>config.isActive(view),getOptions:config.getOptions});
-			this.bindContext();
+			this.rendered=createRenderedContainerCodeBlocks(view.contentDOM,{isActive:()=>this.visible && config.isActive(view),getOptions:config.getOptions});
+			this.observeVisibility();
 			this.syncActivation();
+		}
+		private observeVisibility():void {
+			this.visibility?.disconnect();
+			this.visibilityDocument=this.view.dom.ownerDocument;
+			this.visible=true;
+			const win=this.visibilityDocument.defaultView!;
+			if(win.IntersectionObserver) {
+				const observer=new win.IntersectionObserver(entries=>{
+					const visible=entries.at(-1)!.isIntersecting;
+					if(this.destroyed || this.visibility!==observer || this.visible===visible)return;
+					this.visible=visible;
+					this.rendered.refresh();
+					if(visible)this.schedule();
+				});
+				this.visibility=observer;
+				observer.observe(this.view.dom);
+			}
 		}
 		update(update: ViewUpdate): void {
-			if(update.docChanged) {offsets.delete(this.view);this.naturalWidths.clear();}
-			if(update.startState.field(field).options.codeLineNumbers!==update.state.field(field).options.codeLineNumbers)this.naturalWidths.clear();
-			this.rendered.refresh();
-			this.bindContext();
-			this.syncActivation();
+			if(this.visibilityDocument!==this.view.dom.ownerDocument)this.observeVisibility();
 			const before=update.startState.field(field),after=update.state.field(field);
+			let mapped=update.docChanged && before.blocks.length===after.blocks.length &&
+				before.active===after.active && before.options.codeWordWrap===after.options.codeWordWrap &&
+				before.options.codeLineNumbers===after.options.codeLineNumbers &&
+				update.startState.facet(codeDraftStart)===null && update.state.facet(codeDraftStart)===null;
+			if(update.docChanged && before.blocks.length) {
+				const scroll=offsets.get(this.view);
+				const widths=new Map<number,{width:number; typography:string}>(),positions=new Map<number,number>();
+				for(const block of before.blocks) {
+					if(update.changes.touchesRange(block.from,block.to)) {mapped=false;continue;}
+					const from=update.changes.mapPos(block.from), next=after.byId.get(from);
+					if(!next || !sameCodeLayout(block,next)) {
+						mapped=false;
+						continue;
+					}
+					if(mapped && this.visible && next.to>=this.view.viewport.from && from<=this.view.viewport.to &&
+						containerBlockFrame(update.startState,block.from,update.startState.doc.lineAt(block.from).to)?.key!==
+						containerBlockFrame(update.state,from,update.state.doc.lineAt(from).to)?.key)mapped=false;
+					const width=this.naturalWidths.get(block.from),offset=scroll?.get(block.from);
+					if(width)widths.set(from,width);
+					if(offset!==undefined)positions.set(from,offset);
+				}
+				this.naturalWidths=widths;offsets.set(this.view,positions);
+			}
+			if(before.options.codeLineNumbers!==after.options.codeLineNumbers)this.naturalWidths.clear();
+			this.rendered.refresh();
+			this.syncActivation();
+			if(!after.active || !after.decorations.size) {
+				if(this.contextDocument)this.releaseContext();
+				return;
+			}
+			if(this.bindContext() || !this.visible)return;
+			const {from,to}=this.view.viewport;
+			const rowsChanged=!mapped && before!==after && (!RangeSet.eq([before.decorations],[after.decorations],from,to) ||
+				before.blocks.some(block=>block.to>=from && block.from<=to && update.changes.touchesRange(block.from,block.to)));
 			const movedHead=update.startState.selection.main.head!==update.state.selection.main.head;
-			if(before!==after || update.viewportChanged || update.geometryChanged || update.focusChanged || update.transactions.some(tr=>tr.reconfigured) ||
+			// CM reports geometryChanged for every document edit, including IME preedit.
+			if(rowsChanged || update.viewportMoved || (!update.docChanged && (update.viewportChanged || update.geometryChanged)) || update.focusChanged || update.transactions.some(tr=>tr.reconfigured) ||
 				(movedHead && after.active && !after.options.codeWordWrap && this.view.hasFocus && hasCodeCaret(after.blocks,update.state.selection.main.head)))this.schedule();
 		}
-		private bindContext(): void {
+		private bindContext(): boolean {
 			const owner=this.view.dom.ownerDocument,ancestors:Element[]=[];
 			for(let node:Element|null=this.view.dom;node;node=node.parentElement)ancestors.push(node);
-			if(owner===this.contextDocument && ancestors.length===this.contextAncestors.length && ancestors.every((node,index)=>node===this.contextAncestors[index]))return;
+			if(owner===this.contextDocument && ancestors.length===this.contextAncestors.length && ancestors.every((node,index)=>node===this.contextAncestors[index]))return false;
 			this.releaseContext();this.contextDocument=owner;this.contextAncestors=ancestors;
 			const win=owner.defaultView!;
+			// CM temporarily locks content height during redraw. Only the settled style matters.
+			let contentStyle=this.view.contentDOM.style.cssText;
 			this.contextObserver=new win.MutationObserver(records=>{
-				if(records.some(record=>record.type!=='attributes' || record.oldValue!==(record.target as Element).getAttribute(record.attributeName!)))this.schedule();
+				const current=this.view.contentDOM.style.cssText;
+				const changed=current!==contentStyle;
+				contentStyle=current;
+				if(changed || records.some(record=>record.type!=='attributes' ||
+					!(record.target===this.view.contentDOM && record.attributeName==='style') &&
+					record.oldValue!==(record.target as Element).getAttribute(record.attributeName!)))this.schedule();
 			});
 			this.contextObserver.observe(owner.head,{childList:true,subtree:true,characterData:true,attributes:true,attributeOldValue:true});
 			for(const node of ancestors)this.contextObserver.observe(node,{attributes:true,attributeFilter:['class','style'],attributeOldValue:true});
@@ -191,6 +272,7 @@ export function createCodeBlockExtension(config: {
 			win.visualViewport?.addEventListener('resize',this.contextChanged);
 			owner.fonts?.addEventListener('loadingdone',this.fontsChanged);
 			this.schedule();
+			return true;
 		}
 		private releaseContext(): void {
 			this.contextObserver?.disconnect();
@@ -198,6 +280,7 @@ export function createCodeBlockExtension(config: {
 			win?.removeEventListener('resize',this.contextChanged);
 			win?.visualViewport?.removeEventListener('resize',this.contextChanged);
 			this.contextDocument?.fonts?.removeEventListener('loadingdone',this.fontsChanged);
+			this.contextDocument=null;this.contextAncestors=[];this.contextObserver=null;
 		}
 		private syncActivation(): void {
 			if(!this.activationPending) {
@@ -211,7 +294,9 @@ export function createCodeBlockExtension(config: {
 			}
 		}
 		private schedule(): void {
-			if(this.destroyed)return;
+			if(this.destroyed || !this.visible || !this.contextDocument)return;
+			const {from,to}=this.view.viewport;
+			if(!this.view.state.field(field).blocks.some(block=>block.lines.length && block.to>=from && block.from<=to))return;
 			this.view.requestMeasure({key:this,read:view=>this.measure(view),write:measurements=>{
 				if(this.destroyed)return;
 				let insetChanged=false;
@@ -223,14 +308,17 @@ export function createCodeBlockExtension(config: {
 							insetChanged=true;
 						}
 					}
-					for(const extent of entry.extents)extent.element.style.width=`${extent.width}px`;
+					for(const extent of entry.extents) {
+						const width=`${extent.width}px`;
+						if(extent.element.style.width!==width)extent.element.style.width=width;
+					}
 					if(entry.bar) {
-						entry.bar.hidden=!entry.overflowing;
-						entry.bar.closest<HTMLElement>('.paraflow-block-widget-shell')!.hidden=!entry.overflowing;
+						const shell=entry.bar.closest<HTMLElement>('.paraflow-block-widget-shell')!;
 						const frame=entry.bar.closest<HTMLElement>('.paraflow-container-block');
-						if(frame)frame.hidden=!entry.overflowing;
+						for(const element of [entry.bar,shell,frame])if(element && element.hidden===entry.overflowing)element.hidden=!entry.overflowing;
 						const track=entry.bar.firstElementChild as HTMLElement;
-						track.style.width=`${entry.width}px`;
+						const width=`${entry.width}px`;
+						if(track.style.width!==width)track.style.width=width;
 						entry.bar.scrollLeft=entry.offset;
 					}
 					scrollBlock(this.view,entry.id,entry.offset,entry.lines);
@@ -240,9 +328,9 @@ export function createCodeBlockExtension(config: {
 		}
 		private measure(view: EditorView): BlockMeasure[] {
 			// CodeMirror may flush this queued request after reconfiguration removes us.
-			if(this.destroyed)return [];
+			if(this.destroyed || !this.visible)return [];
 			const state=view.state.field(field);
-			if(!state.active)return [];
+			if(!state.active || !state.decorations.size)return [];
 			const result: BlockMeasure[]=[];
 			const mounted=new Map<number,HTMLElement[]>();
 			for(const line of view.contentDOM.querySelectorAll<HTMLElement>('.paraflow-code-line[data-paraflow-code-block]')) {
@@ -299,6 +387,6 @@ export function createCodeBlockExtension(config: {
 			}
 			return result;
 		}
-		destroy(): void {this.destroyed=true;this.releaseContext();this.rendered.destroy();offsets.delete(this.view);this.naturalWidths.clear();}
+		destroy(): void {this.destroyed=true;this.visibility?.disconnect();this.releaseContext();this.rendered.destroy();offsets.delete(this.view);this.naturalWidths.clear();}
 	})];
 }

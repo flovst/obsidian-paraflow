@@ -10,7 +10,7 @@ import type {
 } from '../model.js';
 import type { ExecutionFor, OperationResult } from '../operations.js';
 import { markdownColumns } from '../prefix.js';
-import { withEmptyExitRhythm } from '../empty-exit-rhythm.js';
+import { emptyParagraphBeforeList, exitsFirstTopLevelItem, withEmptyExitRhythm } from '../empty-exit-rhythm.js';
 import {
 	composeEditPlan,
 	convertItemToParagraph,
@@ -537,6 +537,7 @@ function emptyItemFragment(
 		context.topology.ownedBlocks.every((block) => block.kind === 'descendant')) {
 		return removeEmptyItemAndPromoteOwnedBlocks(context, currentItemId, delta);
 	}
+	if (exitsFirstTopLevelItem(context)) return emptyParagraphBeforeList(context, currentItemId);
 	const replacement = reuseEmptySeparators(context, nested
 		? emptyNestedReplacement(context)
 		: emptyTopLevelReplacement(context));

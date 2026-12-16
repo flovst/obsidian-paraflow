@@ -11,7 +11,7 @@ const sources = new Map<string, readonly DetailsContainer[]>();
 
 /** Balanced structural tags keep Markdown body offsets in the primary document. */
 export function detailsContainers(source: string): readonly DetailsContainer[] {
-	if (!/<details(?:\s|>)/iu.test(source)) return [];
+	if (!source.includes('<') || !/<details(?:\s|>)/iu.test(source)) return [];
 	const cached = sources.get(source);
 	if (cached) {
 		sources.delete(source); sources.set(source, cached);
@@ -68,7 +68,9 @@ export function detailsContainers(source: string): readonly DetailsContainer[] {
 
 /** Structure is projected separately; spaces preserve every body source coordinate. */
 export function detailsMarkdownSource(source: string): string {
-	const ranges = detailsContainers(source).flatMap(block => [
+	const blocks = detailsContainers(source);
+	if (!blocks.length) return source;
+	const ranges = blocks.flatMap(block => [
 		{ from: block.from, to: block.headerTo }, { from: block.closingFrom, to: block.to },
 	]).sort((a, b) => a.from - b.from);
 	let result = '', cursor = 0;

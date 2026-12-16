@@ -2,6 +2,7 @@ import { syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import type { EditorState, Text } from '@codemirror/state';
 import type { Tree } from '@lezer/common';
 import { sourceGfmTree } from '../runtime/source-markdown.js';
+import { nodeNameTokens } from '../runtime/node-name-tokens.js';
 import { classifyWhitespaceLine } from './context-analysis.js';
 import { listGroupBoundary } from './group-boundary.js';
 import { emptyBodies, createdBodyOwnership } from '../runtime/empty-body-state.js';
@@ -132,10 +133,6 @@ function syntaxForItem(
 		}
 		: parsed;
 	return { itemNode: normalizedItemNode, markerLine, prefix };
-}
-
-function nodeNameTokens(name: string): readonly string[] {
-	return name.split(/[\s_]+/u);
 }
 
 export function isObsidianListLineName(name: string): boolean {

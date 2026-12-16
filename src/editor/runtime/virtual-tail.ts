@@ -48,7 +48,12 @@ export const virtualTailState = StateField.define<VirtualTail|null>({
 export function isVirtualEdgeActive(state:EditorState):boolean {return !!state.field(virtualTailState,false);}
 export function isVirtualTailActive(state:EditorState):boolean {return state.selection.main.empty&&isVirtualEdgeActive(state);}
 
-function terminalNewlineStart(state:EditorState):number {return state.doc.length-state.sliceDoc().match(/\n*$/u)![0].length;}
+function terminalNewlineStart(state:EditorState):number {
+	let end=state.doc.length;
+	const cursor=state.doc.iter(-1);
+	while(cursor.next().lineBreak)end--;
+	return end;
+}
 
 /** A parsed trailing paragraph is source content, independent of virtual-edge settings. */
 function existingTrailingParagraph(state:EditorState):boolean {

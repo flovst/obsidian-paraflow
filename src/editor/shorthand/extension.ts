@@ -1,15 +1,18 @@
 import { EditorSelection, EditorState, Prec, StateField, type Extension, type Range } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
-import { classifyCurrentSelectionMode, createInputStateExtension, recognizedNormalSelectionTransaction, requireCompositionState } from '../runtime/input-state.js';
+import { classifyCurrentSelectionMode, compositionEnded, createInputStateExtension, recognizedNormalSelectionTransaction, requireCompositionState } from '../runtime/input-state.js';
 import { createInlineRevealPointerExtension, inlineEndpointOwners, inlineRevealPointerHeld, type InlineBodyOwner } from '../runtime/inline-reveal.js';
 import { shorthandAnalysis, type ShorthandRange, type ShorthandSettings } from './syntax.js';
-import { shorthandSettings, tildeRuns } from './tilde-run.js';
+import { deferShorthand, mapRange, shorthandSettings, tildeRuns } from './tilde-run.js';
 import { bindRenderedSourceClick, createRenderedSourceClickExtension } from '../runtime/rendered-source-click.js';
 import { createNativeDecorationOwnership, nativeInlineOwnership, isNativeReplacement } from '../runtime/native-decoration-ownership.js';
 
 const shorthandRanges = StateField.define<readonly ShorthandRange[]>({
 	create: state => shorthandAnalysis(state.doc).shorthand,
-	update: (value, transaction) => transaction.docChanged ? shorthandAnalysis(transaction.newDoc).shorthand : value,
+	update(value, tr) {
+		if (deferShorthand(tr, value)) return value.length ? value.map(range => mapRange(range, tr)) : value;
+		return tr.docChanged || tr.effects.some(effect => effect.is(compositionEnded)) ? shorthandAnalysis(tr.newDoc).shorthand : value;
+	},
 });
 
 const escapedBodyCharacter = /[ \t!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/u;

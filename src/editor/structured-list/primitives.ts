@@ -514,6 +514,7 @@ export function composeEditPlan(
 	const regionIds = unionRegionIds(fragments);
 	return {
 		changes: fragments.flatMap((item) => item.changes),
+		...(fragments.some(item => item.emptyParagraph) ? { emptyParagraph: true } : {}),
 		exceptionId,
 		ownership: { regionIds },
 		selection: selections[0] ?? null,

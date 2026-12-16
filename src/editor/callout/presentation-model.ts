@@ -1,14 +1,7 @@
 import { EditorState, type Text } from '@codemirror/state';
 import type { SyntaxNode } from '@lezer/common';
-import { GFM, parser } from '@lezer/markdown';
-import { quotePrefix } from './projection.js';
-import { metadataGrammar, nativeInlineGrammarFor } from '../markdown-grammar.js';
-import { mathRangeIndex } from '../math/syntax.js';
-import {quoteDraftMasks,maskQuoteDraftSource} from './quote-draft.js';
-import {codeDraft} from '../code-blocks/draft-state.js';
-import {codeDraftMask,maskCodeSource} from '../code-blocks/parser-source.js';
+import { documentContentTree, hasQuoteMarker, quotePrefix } from './projection.js';
 import { containerSourceContext, sameContainerSource } from './source-context.js';
-import { detailsMarkdownSource } from '../rendered-blocks/details-source.js';
 
 export interface CalloutTextBlock {
 	readonly tag: string;
@@ -31,11 +24,9 @@ export interface CalloutCard {
 	readonly header: string;
 	readonly blocks: readonly CalloutTextBlock[];
 }
-const grammar = parser.configure([GFM, metadataGrammar]);
 const cache = new WeakMap<EditorState, readonly CalloutCard[]>();
 // Only the latest semantic variant is retained per Text; exact-state results remain independent.
 const sourceCache = new WeakMap<Text, { context: ReturnType<typeof containerSourceContext>; cards: readonly CalloutCard[] }>();
-const noQuoteDocuments = new WeakSet<Text>();
 const noCards: readonly CalloutCard[] = [];
 
 function visibleBlock(state: EditorState, node: SyntaxNode, card: Pick<CalloutCard, 'headerTo' | 'depth'>): CalloutTextBlock | null {
@@ -82,7 +73,7 @@ export function calloutTitleBlock(state: EditorState, card: CalloutCard): Callou
 	const from = calloutTitleFrom(card);
 	if (from === card.headerTo) return null;
 	const title = EditorState.create({ doc: state.sliceDoc(from, card.headerTo) });
-	const block = visibleBlock(title, grammar.configure(nativeInlineGrammarFor(mathRangeIndex(title).expressions)).parse(title.doc.toString()).topNode, { headerTo: -1, depth: 0 })!;
+	const block = visibleBlock(title, documentContentTree(title).topNode, { headerTo: -1, depth: 0 })!;
 	return { ...block, positions: block.positions.map(position => position + from),
 		entities: block.entities.map(entity => ({ from: entity.from + from, to: entity.to + from })) };
 }
@@ -111,21 +102,15 @@ export function decodeCalloutBlock(block: CalloutTextBlock, decode: (entity: str
 export function quoteContainers(state: EditorState): readonly CalloutCard[] {
 	const previous = cache.get(state);
 	if (previous) return previous;
-	if (noQuoteDocuments.has(state.doc)) { cache.set(state, noCards); return noCards; }
+	if (!hasQuoteMarker(state.doc)) return noCards;
 	const shared = sourceCache.get(state.doc);
-	let source: string | undefined;
-	if (!shared) {
-		source = state.doc.toString();
-		if (!source.includes('>')) { noQuoteDocuments.add(state.doc); cache.set(state, noCards); return noCards; }
-	}
 	const context = containerSourceContext(state);
 	if (shared && sameContainerSource(shared.context, context)) {
 		cache.set(state, shared.cards);
 		return shared.cards;
 	}
-	source ??= state.doc.toString();
 	const cards: CalloutCard[] = [];
-	const tree = grammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions)).parse(detailsMarkdownSource(maskQuoteDraftSource(maskCodeSource(source,codeDraftMask(source,state.facet(codeDraft))),state.facet(quoteDraftMasks))));
+	const tree = documentContentTree(state);
 	tree.iterate({ enter(ref) {
 		if (ref.name !== 'Blockquote') return;
 		let depth = 0, listDepth = 0, listTask = false, listOrderedTask = false;

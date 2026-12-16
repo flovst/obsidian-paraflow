@@ -8,6 +8,7 @@ import { pendingMath, type PendingMathRange } from '../math/candidate-ranges.js'
 import { createRangeQuery } from '../math/range-query.js';
 import { maskMathSource } from '../math/source-mask.js';
 import { codeBlocksIn, type CodeBlock } from './source-scan.js';
+import { nodeNameTokens } from '../runtime/node-name-tokens.js';
 
 export type CodeBlockOptions = Pick<EnhancementSettings, 'codeWordWrap' | 'codeLineNumbers'> & Partial<Pick<EnhancementSettings, 'codeLanguagePosition'>>;
 export const codeBlockEdit = Annotation.define<boolean>();
@@ -34,13 +35,24 @@ export function discoverCodeBlocks(state: EditorState): CodeBlock[] {
 	const expressions=discoverMath(state), math=createRangeQuery(expressions);
 	const definitions=discoverFootnoteDefinitionBoundaries(state);
 	const hostMarkerLines = new Set<number>();
-	const hostCodeLines = new Set<number>();
+	const hostCodeLines = new Map<number, { from: number; to: number; contentFrom: number; listDepth: number }>();
 	tree.iterate({ enter(node) {
-		const tokens = node.name.split(/[\s_]+/u);
+		const tokens = nodeNameTokens(node.name);
+		const code = tokens.includes('hmd-indented-code') && !tokens.includes('hmd-list-indent');
+		const marker = tokens.includes('HyperMD-list-line') && !tokens.includes('HyperMD-list-line-nobullet');
+		if (!code && !marker) return;
 		const line = state.doc.lineAt(node.from);
-		if (tokens.includes('hmd-indented-code') && !tokens.includes('hmd-list-indent')) hostCodeLines.add(line.from);
-		if (tokens.includes('HyperMD-list-line') && !tokens.includes('HyperMD-list-line-nobullet') &&
-			/^[ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+/u.test(line.text)) hostMarkerLines.add(line.from);
+		if (marker && /^[ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+/u.test(line.text)) hostMarkerLines.add(line.from);
+		if (!code) return;
+		let listDepth = 0;
+		for (let ancestor = node.node.parent; ancestor; ancestor = ancestor.parent) {
+			const level = /(?:^|[\s_])HyperMD-list-line-(\d+)(?:$|[\s_])/u.exec(ancestor.name);
+			if (level) { listDepth = Number(level[1]); break; }
+		}
+		// Only the first tab is a code prefix. Later tabs are content.
+		const tabPrefix = /^[ ]*\t/u.exec(line.text);
+		hostCodeLines.set(line.from, { from: line.from, to: line.to,
+			contentFrom: tabPrefix ? line.from + tabPrefix[0].length : node.from, listDepth });
 	} });
 	// Only the pending opener is literal; existing suffix blocks retain their own grammar.
 	const source=draft?state.doc.replace(draft.from,draft.to,Text.of([' '.repeat(draft.to-draft.from)])):state.doc;
@@ -93,36 +105,19 @@ export function discoverCodeBlocks(state: EditorState): CodeBlock[] {
 	}
 	// HyperMD's imported indented-code classification can differ from Lezer inside lists.
 	// Its explicit code token establishes code ownership; a bare Tab alone does not.
-	const hostLines = new Map<number, { from: number; to: number; contentFrom: number; listDepth: number }>();
-	tree.iterate({ enter(node) {
-		const tokens = node.name.split(/[\s_]+/u);
-		if (!tokens.includes('hmd-indented-code') || tokens.includes('hmd-list-indent')) return;
-		const line = state.doc.lineAt(node.from);
-		if (math.overlaps(line.from, line.to)) return;
-		if(draft&&line.from>=draft.from&&line.from<=draft.end)return;
-		if (blocks.some(block => block.from <= line.from && line.from < block.to)) return;
-		if (definitions.some(definition => definition.from <= line.to && line.from <= definition.to)) return;
-		let listDepth = 0;
-		for (let ancestor = node.node.parent; ancestor; ancestor = ancestor.parent) {
-			const level = /(?:^|[\s_])HyperMD-list-line-(\d+)(?:$|[\s_])/u.exec(ancestor.name);
-			if (level) { listDepth = Number(level[1]); break; }
-		}
-		// Imported host code uses the first bare Tab as its code prefix. Later Tabs are code.
-		const tabPrefix = /^[ ]*\t/u.exec(line.text);
-		hostLines.set(line.number, { from: line.from, to: line.to,
-			contentFrom: tabPrefix ? line.from + tabPrefix[0].length : node.from, listDepth });
-	} });
 	let hostBlock: CodeBlock | null = null;
-	let previousNumber = -1;
-	for (const [number, line] of [...hostLines].sort(([left], [right]) => left - right)) {
-		if (!hostBlock || number !== previousNumber + 1 || hostBlock.listDepth !== line.listDepth) {
+	for (const line of hostCodeLines.values()) {
+		if (math.overlaps(line.from, line.to)) continue;
+		if (draft && line.from >= draft.from && line.from <= draft.end) continue;
+		if (blocks.some(block => block.from <= line.from && line.from < block.to)) continue;
+		if (definitions.some(definition => definition.from <= line.to && line.from <= definition.to)) continue;
+		if (!hostBlock || line.from !== hostBlock.to + 1 || hostBlock.listDepth !== line.listDepth) {
 			hostBlock = { from: line.from, to: line.to, barAt: line.to, closed: false, indented: true, listDepth: line.listDepth, lines: [] };
 			blocks.push(hostBlock);
 		}
 		hostBlock.lines.push({ from: line.from, to: line.to, contentFrom: line.contentFrom, number: hostBlock.lines.length + 1 });
 		hostBlock.to = line.to;
 		hostBlock.barAt = line.to;
-		previousNumber = number;
 	}
 	const result=blocks.filter(block=>!math.overlaps(block.from,block.to)).sort((left,right)=>left.from-right.from);
 	owned.set(state.doc,{tree,draft:draft?.from??null,draftTo:draft?.to??null,accepted,pending,blocks:result});

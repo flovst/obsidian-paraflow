@@ -3,6 +3,7 @@ import {syntaxTree} from '@codemirror/language';
 import {Transaction, type EditorState, type Text, type TransactionSpec} from '@codemirror/state';
 import type {Tree} from '@lezer/common';
 import {GFM, parser} from '@lezer/markdown';
+import {sourceGfmTree} from '../runtime/source-markdown.js';
 import type {TableModel} from './model';
 import {gridToHtml, htmlToGrid, htmlToMarkdown, markdownToHtml, TableSerializationError, type HtmlTable} from './serialization';
 import {reconcileRowGroups,type RowStructureChange} from './group-reconciliation';
@@ -90,7 +91,7 @@ export function findEditableTableSources(state:EditorState):TableSource[] {
 	}
 	const context=source!==undefined&&!source.includes('>')?null:containerBodyContext(state);
 	if(shared&&context&&sameContainerBody(shared.context,context)){stateSources.set(state,shared.tables);return shared.tables;}
-	const text=source??state.doc.toString(),tree=markdownParser.parse(text);
+	const text=source??state.doc.toString(),tree=sourceGfmTree(text);
 	const tables=[...findTableSources(text,tree),...findListTableSources(state,tree)];
 	for(const card of quoteContainers(state)){
 		const body=projectQuoteContent(state,card.kind==='callout'?card.headerTo+1:card.from,card.to,card.depth);if(!body)continue;

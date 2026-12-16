@@ -7,12 +7,41 @@ import { maskMathSource } from './source-mask.js';
 import { baseMathLanguage, mathParserMasks, acceptedParserMath, projectMathTree } from './semantic-tree.js';
 import { codeParserSource, maskCodeSource, type CodeParserSource } from '../code-blocks/parser-source.js';
 import { quoteDraftMasks, maskQuoteDraftSource } from '../callout/quote-draft.js';
-import { acceptedMath, discoverMath, type MathExpression } from './syntax.js';
+import { acceptedMath, discoverMath, mathProseEdit, mathRangeIndex, type MathExpression } from './syntax.js';
 import { detailsMarkdownSource } from '../rendered-blocks/details-source.js';
 import { detailsParsingActive } from '../rendered-blocks/details-state.js';
 
 function sameMasks(left: readonly PendingMathRange[], right: readonly PendingMathRange[]): boolean {
 	return left.length === right.length && left.every((range, index) => range.from === right[index]!.from && range.to === right[index]!.to);
+}
+
+interface ParserMath {
+	state: EditorState;
+	expressions: readonly MathExpression[];
+	masks: readonly PendingMathRange[];
+	source?: string;
+}
+
+function parserMath(state: EditorState, previous?: ParserMath): ParserMath {
+	if (previous?.state === state) return previous;
+	const pending = state.facet(mathCandidatesActive) ? state.facet(pendingMath) : [];
+	const expressions = acceptedParserMath(state, pending);
+	const edit = state.field(mathProseEdit);
+	// Check accepted ownership again. Confirming a draft can change masks far from the edit.
+	if (edit && previous && previous.state.doc === edit.before &&
+		edit.index === mathRangeIndex(state) && expressions.length === previous.expressions.length &&
+		previous.expressions.every((item, i) => {
+			const shift = item.from > edit.to ? edit.delta : 0;
+			const next = expressions[i]!;
+			return item.from + shift === next.from && item.to + shift === next.to && item.display === next.display;
+		}) && previous.masks.every(mask => mask.to <= edit.from || mask.from >= edit.to)) {
+		const masks = !edit.delta ? previous.masks : previous.masks.map(mask =>
+			mask.to <= edit.from ? mask : { from: mask.from + edit.delta, to: mask.to + edit.delta });
+		const source = previous.source === undefined ? undefined :
+			previous.source.slice(0, edit.from) + edit.insert + previous.source.slice(edit.to);
+		return { state, expressions, masks, source };
+	}
+	return { state, expressions, masks: mathParserMasks(state, pending, expressions) };
 }
 
 /** Obsidian's custom highlighter need not recognize standard Lezer math tags. */
@@ -46,19 +75,19 @@ function sharedParser(): Extension {
 		private install(): void {
 			const native = this.view.state.facet(language);
 			if (!native) return;
-			let previous: { state: EditorState; masks: readonly PendingMathRange[]; expressions: readonly MathExpression[]; code: CodeParserSource; quotes: readonly PendingMathRange[]; details: boolean; language: Language } | null = null;
+			let previous: ParserMath & { code: CodeParserSource; quotes: readonly PendingMathRange[]; details: boolean; language: Language } | undefined;
 			this.view.dispatch({ effects: compartment.reconfigure([
 				baseMathLanguage.of(native),
 				Prec.highest(language.computeN(['doc', pendingMath, acceptedMath, mathCandidatesActive, codeParserSource, quoteDraftMasks, detailsParsingActive], state => {
 					// Only draft acceptance differs between editor modes; dollar grammar is shared.
-					const pending = state.facet(mathCandidatesActive) ? state.facet(pendingMath) : [];
-					const expressions = acceptedParserMath(state, pending), masks = mathParserMasks(state, pending, expressions), code = state.facet(codeParserSource), quotes = state.facet(quoteDraftMasks);
+					const math = parserMath(state, previous);
+					const { expressions, masks } = math, code = state.facet(codeParserSource), quotes = state.facet(quoteDraftMasks);
 					const details = state.facet(detailsParsingActive);
 					// Document transactions carry native fragments forward. A mode-only change
 					// needs a new language because CM otherwise does not restart its parser.
 					if (previous && previous.details === details && (previous.state.doc !== state.doc || (sameMasks(previous.quotes, quotes) && sameMasks(previous.code.masks, code.masks) && sameMasks(previous.code.opaque, code.opaque) && sameMasks(previous.masks, masks) && sameMasks(previous.expressions, expressions) &&
 						previous.expressions.every((math, index) => math.display === expressions[index]!.display)))) {
-						previous = { state, masks, expressions, code, quotes, details, language: previous.language };
+						previous = { ...math, code, quotes, details, language: previous.language };
 						return [previous.language];
 					}
 					const parser = new class extends Parser {
@@ -67,10 +96,11 @@ function sharedParser(): Extension {
 							const context = ParseContext.get();
 							if (!context) throw new Error('Shared editor parser requires a ParseContext');
 							const parseState = context.state;
-							const pending = parseState.facet(mathCandidatesActive) ? parseState.facet(pendingMath) : [];
-							const expressions = acceptedParserMath(parseState, pending), masks = mathParserMasks(parseState, pending, expressions);
+							const math = parserMath(parseState, previous);
+							const { expressions, masks } = math;
 							const code = parseState.facet(codeParserSource), quotes = parseState.facet(quoteDraftMasks);
-							const normalized = maskQuoteDraftSource(maskCodeSource(maskMathSource(input.read(0, input.length), masks), code.masks), quotes);
+							const masked = math.source ??= maskMathSource(input.read(0, input.length), masks);
+							const normalized = maskQuoteDraftSource(maskCodeSource(masked, code.masks), quotes);
 							const source = parseState.facet(detailsParsingActive) ? detailsMarkdownSource(normalized) : normalized;
 							const nativeTrees = this.nativeTrees;
 							const nativeFragments = fragments.flatMap(fragment => {
@@ -79,6 +109,7 @@ function sharedParser(): Extension {
 								const nativeFragment = new TreeFragment(fragment.from, fragment.to, saved.tree, fragment.offset, fragment.openStart, fragment.openEnd);
 								// Acceptance can change masked bytes outside the literal document edit.
 								let from = fragment.from, to = fragment.to;
+								if (source.slice(from, to) === saved.source.slice(from + fragment.offset, to + fragment.offset)) return [nativeFragment];
 								while (from < to && source.charCodeAt(from) === saved.source.charCodeAt(from + fragment.offset)) from++;
 								while (to > from && source.charCodeAt(to - 1) === saved.source.charCodeAt(to - 1 + fragment.offset)) to--;
 								return from === to ? [nativeFragment] : TreeFragment.applyChanges([nativeFragment], [{ fromA: from, toA: to, fromB: from, toB: to }]);
@@ -118,14 +149,14 @@ function sharedParser(): Extension {
 						}
 					}();
 					const adapted = new class extends Language { get allowsNesting(): boolean { return native.allowsNesting; } }(native.data, parser, [], native.name);
-					previous = { state, masks, expressions, code, quotes, details, language: adapted };
+					previous = { ...math, code, quotes, details, language: adapted };
 					return [adapted];
 				})),
 			]) });
 		}
 		destroy(): void { this.disposed = true; }
 	});
-	return [compartment.of([]), plugin, sourceStyles];
+	return [mathProseEdit, compartment.of([]), plugin, sourceStyles];
 }
 
 

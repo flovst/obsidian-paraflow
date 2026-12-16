@@ -44,6 +44,7 @@ export function adjacentBlock<Block extends BlockBodyLine>(state: EditorState, b
 /** The fence's proven container owns this prefix; further indentation is body text. */
 export function blockContinuationPrefix(state: EditorState, fenceFrom: number): string {
 	const line = state.doc.lineAt(fenceFrom), prefix = state.sliceDoc(line.from, fenceFrom);
+	if (!prefix) return '';
 	let list = false, depth = 0;
 	for (let node: SyntaxNode | null = contentSyntaxTree(state).resolveInner(fenceFrom, 1); node; node = node.parent) {
 		if (node.name === 'ListItem') list = true;

@@ -45,6 +45,7 @@ import { createSelectionProtection, normalizeStructuredListCaretEndpoint } from 
 import { discoverListItem } from './syntax.js';
 import { createListBodyPrefixMaintenance } from './body-prefix.js';
 import { createNumberingOwnership } from './numbering-ownership.js';
+import { createCreationHistory } from '../runtime/creation-history.js';
 
 export { exceptionSinkStateField } from './edit-plan.js';
 
@@ -448,6 +449,7 @@ export function createStructuredListExtension(
 			isLivePreview: options.isLivePreview,
 		}),
 		createStructuredListKeymap(options),
+		createCreationHistory('list', (_state, view) => isActive(view, options)),
 		createMouseComposition(options),
 		createClipboardExtension(options),
 		createSelectionProtection({ isLivePreview: isActiveState }),

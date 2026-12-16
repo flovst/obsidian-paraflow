@@ -7,6 +7,7 @@ import { markdownColumns } from '../prefix.js';
 import { indentBoundaryChanges } from '../indent-boundaries.js';
 import { indentOwnedParagraph } from '../paragraph-indent.js';
 import { ChangeSet } from '@codemirror/state';
+import { emptyParagraphBeforeList, precedingBlank } from '../empty-exit-rhythm.js';
 import {
 	composeEditPlan,
 	convertItemToParagraph,
@@ -319,13 +320,10 @@ function topLevelBoundaryIndexes(context: ListContext): {
 
 function topLevelMovementFragments(
 	execution: ExecutionFor<'shift-tab'>,
+	conversion: EditPlanFragment,
 ): readonly EditPlanFragment[] {
 	const { context } = execution;
 	const ids = ownedIds(context);
-	const conversion = convertItemToParagraph(
-		context,
-		[currentItemId],
-	);
 	if (ids.length === 0) return [conversion];
 	const step = markerContainerWidth(context);
 	return [conversion, remapIndentation(
@@ -348,13 +346,9 @@ function topLevelBoundaryFragments(
 ): { readonly after: readonly EditPlanFragment[]; readonly before: readonly EditPlanFragment[] } {
 	const { context } = execution;
 	const count = topLevelAfterCount(context);
-	const precedingStart = context.source.text.lastIndexOf('\n', context.current.lineFrom - 2) + 1;
-	// HyperMD can include the existing separator in the preceding item's range.
-	const precedingBlank = context.current.lineFrom > 0 &&
-		/^[ \t]*$/u.test(context.source.text.slice(precedingStart, context.current.lineFrom - 1));
 	return {
 		after: count === 0 ? [] : [addedBoundaryNewline(execution, indexes.after, count)],
-		before: indexes.before === null || precedingBlank ? [] : [addedBoundaryNewline(execution, indexes.before)],
+		before: indexes.before === null || precedingBlank(context) ? [] : [addedBoundaryNewline(execution, indexes.before)],
 	};
 }
 
@@ -375,11 +369,19 @@ function topLevelRenumberFragments(
 }
 
 function topLevelShiftTabPlan(execution: ExecutionFor<'shift-tab'>): EditPlan {
+	const { current, topology } = execution.context;
+	if (current.content.from === current.content.to &&
+		(topology.ownedBlocks.length ? topology.ownedBlocks[0]!.kind === 'descendant' : topology.nextSibling)) {
+		return composeEditPlan('shift-tab', execution.context.editScope, [
+			...topLevelMovementFragments(execution, emptyParagraphBeforeList(execution.context, currentItemId)),
+			...topLevelRenumberFragments(execution),
+		]);
+	}
 	const indexes = topLevelBoundaryIndexes(execution.context);
 	const boundaries = topLevelBoundaryFragments(execution, indexes);
 	const fragments = [
 		...boundaries.before,
-		...topLevelMovementFragments(execution),
+		...topLevelMovementFragments(execution, convertItemToParagraph(execution.context, [currentItemId])),
 		...boundaries.after,
 		...topLevelRenumberFragments(execution),
 	];

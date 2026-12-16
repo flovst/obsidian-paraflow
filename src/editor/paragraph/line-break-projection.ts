@@ -121,12 +121,13 @@ class HtmlBreakWidget extends WidgetType {
 }
 
 export function discoverLineBreakEntries(state: EditorState): readonly LineBreakProjectionEntry[] {
+	const source = state.doc.toString();
+	if (!/(?:\\| {2})\n|<br/iu.test(source)) return [];
 	const excluded: Array<{ from: number; to: number }> = [];
 	syntaxTree(state).iterate({ enter(node) {
 		if (/(?:^|[ _])(?:math|comment)(?:$|[ _-])/u.test(node.name)) excluded.push({ from: node.from, to: node.to });
 	} });
 	const entries: LineBreakProjectionEntry[] = [];
-	const source = state.doc.toString();
 	const add = (from: number, to: number, kind: LineBreakKind): void => {
 		if (!excluded.some(range => range.from < to && from < range.to)) entries.push({ from, to, kind });
 	};

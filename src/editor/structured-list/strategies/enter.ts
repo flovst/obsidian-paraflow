@@ -2,7 +2,7 @@ import { EditorSelection } from '@codemirror/state';
 import type { EditPlan, EditPlanFragment, EditRegionId } from '../edit-plan.js';
 import { bodyEnterText } from '../../paragraph/body-enter.js';
 import type { ExceptionId } from '../exception-registry.js';
-import { withEmptyExitRhythm } from '../empty-exit-rhythm.js';
+import { emptyParagraphBeforeList, exitsFirstTopLevelItem, withEmptyExitRhythm } from '../empty-exit-rhythm.js';
 import type {
 	ListContext,
 	OwnedBlock,
@@ -365,12 +365,9 @@ function convertEmptyPlan(
 		lines: layout.lines - before - after, caretLine: layout.caretLine - before,
 	});
 	const fragments = [
-		replaceEmptyItem(
-			execution.context,
-			currentItemId,
-			replacement.text,
-			replacement.caretOffset,
-		),
+		exitsFirstTopLevelItem(execution.context)
+			? emptyParagraphBeforeList(execution.context, currentItemId)
+			: replaceEmptyItem(execution.context, currentItemId, replacement.text, replacement.caretOffset),
 		...removalRenumberFragments(execution),
 	];
 	const plan = composeEditPlan(

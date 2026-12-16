@@ -3,11 +3,12 @@ import { EditorState, Facet, StateEffect, Transaction, type Extension } from '@c
 import { ViewPlugin, type EditorView } from '@codemirror/view';
 import { selectionModeAnnotation } from './input-state.js';
 
-export const creationHistory = StateEffect.define<{ owner: 'math' | 'code' | 'container'; from: number; draftOffset: number; bodyOffset: number; created: boolean }>({
+type CreationOwner = 'math' | 'code' | 'container' | 'list';
+export const creationHistory = StateEffect.define<{ owner: CreationOwner; from: number; draftOffset: number; bodyOffset: number; created: boolean }>({
 	map: (value, changes) => ({ ...value, from: changes.mapPos(value.from) }),
 });
 
-const owners = Facet.define<{ owner: 'math' | 'code' | 'container'; isActive: (state: EditorState, view: EditorView) => boolean }>();
+const owners = Facet.define<{ owner: CreationOwner; isActive: (state: EditorState, view: EditorView) => boolean }>();
 const replay: Extension = [invertedEffects.of(transaction => transaction.effects.filter(effect => effect.is(creationHistory))
 		.map(effect => creationHistory.of({ ...effect.value,
 			from: transaction.changes.invertedDesc.mapPos(effect.value.from), created: !effect.value.created }))),
@@ -29,6 +30,6 @@ const replay: Extension = [invertedEffects.of(transaction => transaction.effects
 		})];
 
 /** Native history may derive a redo caret by mapping the original end past the inserted block. */
-export function createCreationHistory(owner: 'math' | 'code' | 'container', isActive: (state: EditorState, view: EditorView) => boolean): Extension {
+export function createCreationHistory(owner: CreationOwner, isActive: (state: EditorState, view: EditorView) => boolean): Extension {
 	return [owners.of({ owner, isActive }), replay];
 }

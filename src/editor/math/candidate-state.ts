@@ -1,4 +1,4 @@
-import { EditorState, StateEffect, StateField, type ChangeSpec, type Extension, type Transaction } from '@codemirror/state';
+import { EditorState, StateEffect, StateField, type ChangeSet, type ChangeSpec, type Extension, type Transaction } from '@codemirror/state';
 import { invertedEffects, isolateHistory } from '@codemirror/commands';
 import { acceptedMath, discoverMath, discoverParsedMath, mathRangeIndex, type MathExpression } from './syntax.js';
 import { scanMathRanges } from './range-scanner.js';
@@ -23,9 +23,23 @@ function independentParagraphs(state: EditorState, range: PendingMathRange): boo
             return true;
     return false;
 }
-function editedDelimiter(tr: Transaction, range: PendingMathRange): boolean {
+// Obsidian may restore the caret by writing the same first character back.
+// Keep the editor transaction intact, but map formula ownership through actual edits only.
+function sourceChanges(tr: Transaction, pending: readonly PendingMathRange[]): ChangeSet {
+    if (!tr.docChanged) return tr.changes;
+    const edits: ChangeSpec[] = [];
+    let skipped = false;
+    tr.changes.iterChanges((from, to, _fromB, _toB, insert) => {
+        // A paste over an entire draft replaces its identity even with identical text.
+        const replacesDraft = tr.isUserEvent('input.paste') && pending.some(range => from <= range.from && range.to <= to);
+        if (!replacesDraft && to - from === insert.length && tr.startState.doc.slice(from, to).eq(insert)) skipped = true;
+        else edits.push({ from, to, insert });
+    }, true);
+    return skipped ? tr.startState.changes(edits) : tr.changes;
+}
+function editedDelimiter(tr: Transaction, changes: ChangeSet, range: PendingMathRange): boolean {
     let edited = false;
-    tr.changes.iterChangedRanges((from, to, fromB, toB) => {
+    changes.iterChangedRanges((from, to, fromB, toB) => {
         const line = tr.newDoc.lineAt(fromB);
         if (toB <= line.to && fromB >= range.from && toB <= range.to && /^[ \t]*(?:>[ \t]*)*\$\$$/u.test(line.text) && tr.startState.doc.lineAt(from).number === tr.startState.doc.lineAt(to).number)
             edited = true;
@@ -62,16 +76,16 @@ function validRetainedInline(state: EditorState, math: MathExpression): boolean 
     if (escapes % 2) return false;
     return !mathRangeIndex(state).opaque.some(range => range.from <= math.from && math.from < range.to);
 }
-function mappedAccepted(value: MathCandidates, tr: Transaction, closed: ReadonlyMap<string, MathExpression>): readonly MathExpression[] {
+function mappedAccepted(value: MathCandidates, tr: Transaction, changes: ChangeSet, closed: ReadonlyMap<string, MathExpression>): readonly MathExpression[] {
     return value.accepted.flatMap(math => {
         let touched = false;
-        tr.changes.iterChangedRanges((from, to) => {
+        changes.iterChangedRanges((from, to) => {
             if (from < math.contentFrom && to > math.from || from < math.to && to > math.contentTo ||
                 from === to && (math.from < from && from < math.contentFrom || math.contentTo < from && from < math.to)) touched = true;
         });
         if (touched) return [];
-        const next = { ...math, from: tr.changes.mapPos(math.from, 1), to: tr.changes.mapPos(math.to, -1),
-            contentFrom: tr.changes.mapPos(math.contentFrom, -1), contentTo: tr.changes.mapPos(math.contentTo, 1) };
+        const next = { ...math, from: changes.mapPos(math.from, 1), to: changes.mapPos(math.to, -1),
+            contentFrom: changes.mapPos(math.contentFrom, -1), contentTo: changes.mapPos(math.contentTo, 1) };
         const parsed = closed.get(`${next.from}:${next.to}`);
         if (parsed) next.display = parsed.display;
         const opening = tr.startState.sliceDoc(math.from, math.contentFrom), closing = tr.startState.sliceDoc(math.contentTo, math.to);
@@ -125,37 +139,39 @@ export function createMathCandidateExtension(isActive: (state: EditorState) => b
             return { active: isActive(state), dirty: false, accepted: closed.filter(math => math.display), ranges: ranges.filter(range => !paired.has(`${range.from}:${range.to}`)) };
         },
         update(value, tr) {
-            const active = isActive(tr.state), dirty = !active && (value.dirty || tr.docChanged);
-            if (!tr.docChanged && active === value.active && !tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending)))
+            const changes = sourceChanges(tr, value.ranges);
+            const active = isActive(tr.state), dirty = !active && (value.dirty || !changes.empty);
+            if (changes.empty && active === value.active && !tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending)))
                 return value;
             const found = candidates(tr.state), closed = discoverParsedMath(tr.state), paired = exactMath(closed);
             const restored = tr.effects.find(effect => effect.is(restorePending));
-            const mapped = (restored?.value.ranges ?? value.ranges.map(range => ({ from: tr.changes.mapPos(range.from, 1), to: tr.changes.mapPos(range.to, -1) })));
+            const mapped = (restored?.value.ranges ?? value.ranges.map(range => ({ from: changes.mapPos(range.from, 1), to: changes.mapPos(range.to, -1) })));
             const confirmed = tr.effects.find(effect => effect.is(confirmMath));
             const confirmAll = confirmed?.value === null || active && !value.active && value.dirty;
             const retained = tr.effects.find(effect => effect.is(retainMathSource));
             // A newly typed opener cannot borrow a delimiter from an existing inline formula.
-            const openers = found.filter(range => editedDelimiter(tr, range));
+            const openers = found.filter(range => editedDelimiter(tr, changes, range));
             const displaced = openers.length ? discoverMath(tr.startState).filter(math => {
                 if (math.display || value.accepted.some(item => item.from === math.from && item.to === math.to)) return false;
-                const from = tr.changes.mapPos(math.from, 1), to = tr.changes.mapPos(math.to, -1);
+                const from = changes.mapPos(math.from, 1), to = changes.mapPos(math.to, -1);
                 return !paired.has(`${from}:${to}`) && openers.some(range => range.from < from && from < range.to);
             }) : [];
             const sourceOwners = { ...value, accepted: [...value.accepted, ...displaced,
                 ...(retained && !value.accepted.some(math => math.from === retained.value.from && math.to === retained.value.to) ? [retained.value] : [])] };
-            const preserved = restored?.value.accepted ?? mappedAccepted(sourceOwners, tr, paired);
+            const preserved = restored?.value.accepted ?? mappedAccepted(sourceOwners, tr, changes, paired);
             const preservedPairs = exactMath(preserved), preservedOwners = createRangeQuery(preserved);
             const mappedStarts = new Set(mapped.map(range => range.from));
             const previousDisplayStarts = new Set(discoverParsedMath(tr.startState).filter(math => math.display).map(math => math.from));
-            const pairedPendingStarts = new Set(value.ranges.filter(range => previousDisplayStarts.has(range.from)).map(range => tr.changes.mapPos(range.from, 1)));
+            const pairedPendingStarts = new Set(value.ranges.filter(range => previousDisplayStarts.has(range.from)).map(range => changes.mapPos(range.from, 1)));
             const appended: MathExpression[] = [], confirmedRanges: PendingMathRange[] = [];
             const pendingRanges = found.filter(range => {
                 const formula = paired.get(`${range.from}:${range.to}`);
                 if (!formula)
                     return true;
                 let created = false;
-                if (tr.isUserEvent('input.math-create')) tr.changes.iterChangedRanges((_from, _to, from, to) => {
-                    if (range.from <= from && to <= range.to) created = true;
+                const paste = tr.isUserEvent('input.paste');
+                if (paste || tr.isUserEvent('input.math-create')) changes.iterChangedRanges((_from, _to, from, to) => {
+                    if (paste ? from <= range.from && range.to <= to : range.from <= from && to <= range.to) created = true;
                 });
                 if (confirmAll || confirmed?.value === range.from || created) {
                     confirmedRanges.push(range);
@@ -171,7 +187,7 @@ export function createMathCandidateExtension(isActive: (state: EditorState) => b
                     return true;
                 const wasConfirmed = preservedPairs.has(`${range.from}:${range.to}`);
                 const overlapsAccepted = preservedOwners.overlaps(range.from, range.to);
-                const pending = !wasConfirmed && (overlapsAccepted || editedDelimiter(tr, range) &&
+                const pending = !wasConfirmed && (overlapsAccepted || openers.includes(range) &&
                     (independentParagraphs(tr.state, range) || !tr.isUserEvent('input.type') || tr.isUserEvent('input.type.compose')));
                 if (!pending && !wasConfirmed) appended.push(formula);
                 return pending;
@@ -194,6 +210,7 @@ export function createMathCandidateExtension(isActive: (state: EditorState) => b
     return [field, createSharedMathParser(), invertedEffects.of(tr => {
         if (!tr.docChanged && !tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending))) return [];
         const before = tr.startState.field(field), after = tr.state.field(field);
+        if (before === after) return [];
         // Coordinate-only mapping needs no history snapshot. In particular, cancelling an
         // edge composition must remove its empty history event rather than retain this effect.
         const ranges = before.ranges.map(range => ({from: tr.changes.mapPos(range.from, 1), to: tr.changes.mapPos(range.to, -1)}));

@@ -12,6 +12,7 @@ import { createRangeQuery } from './range-query.js';
 import { maskMathSource } from './source-mask.js';
 import { detailsContainers, detailsMarkdownSource } from '../rendered-blocks/details-source.js';
 import { detailsParsingActive } from '../rendered-blocks/details-state.js';
+import { changedSpan } from '../runtime/source-markdown.js';
 
 export function isLiteralDollarLine(text: string): boolean { return /^[ \t]*(?:>[ \t]*)*\${3,}$/u.test(text); }
 export const baseMathLanguage = Facet.define<Language, Language | null>({ combine: values => values[0] ?? null });
@@ -24,10 +25,7 @@ export const mathSemanticParseCache = StateField.define<EditorState | null>({
 
 function updateShadow(previous: EditorState | null | undefined, native: Language, source: string): EditorState {
 	if (!previous || previous.facet(language) !== native) return EditorState.create({ doc: source, extensions: [native] });
-	const before = previous.doc.toString();
-	let from = 0, oldTo = before.length, newTo = source.length;
-	while (from < oldTo && from < newTo && before.charCodeAt(from) === source.charCodeAt(from)) from++;
-	while (oldTo > from && newTo > from && before.charCodeAt(oldTo - 1) === source.charCodeAt(newTo - 1)) { oldTo--; newTo--; }
+	const { from, oldTo, newTo } = changedSpan(previous.doc.toString(), source);
 	return from === oldTo && from === newTo ? previous : previous.update({ changes: { from, to: oldTo, insert: source.slice(from, newTo) } }).state;
 }
 const dollarPresence = new WeakMap<Text, boolean>();
@@ -54,11 +52,13 @@ const body = NodeType.define({ name: 'math', id: 2, props: [styleTags({ math: ta
 const end = NodeType.define({ name: 'formatting_formatting-math-end_math', id: 3, props: [styleTags({ 'formatting_formatting-math-end_math': tags.keyword })] });
 
 export function acceptedParserMath(state: EditorState, ranges: readonly PendingMathRange[]): readonly MathExpression[] {
+	if (!ranges.length) return discoverMath(state);
 	const pending = createRangeQuery(ranges);
 	return discoverMath(state).filter(math => !math.display || !pending.contains(math.from, math.to));
 }
 /** Neutralize Markdown dollars and accepted bodies, preserving opaque code/HTML input. */
 export function mathParserMasks(state: EditorState, ranges: readonly PendingMathRange[], accepted = acceptedParserMath(state, ranges)): readonly PendingMathRange[] {
+	if (!accepted.length && !containsDollar(state.doc)) return [];
 	const masks: PendingMathRange[] = [...accepted];
 	const opaque = createRangeQuery(mathRangeIndex(state).opaque);
 	for (const match of state.sliceDoc().matchAll(/\$+/gu)) {

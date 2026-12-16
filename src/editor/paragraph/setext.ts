@@ -2,6 +2,7 @@ import type { EditorState, Text } from '@codemirror/state';
 import { GFM, parser } from '@lezer/markdown';
 import { metadataGrammar, nativeInlineGrammarFor } from '../markdown-grammar.js';
 import { mathRangeIndex } from '../math/syntax.js';
+import { discoverListItem } from '../structured-list/syntax.js';
 import type { SetextHeadingBlock } from './model.js';
 
 const grammar = parser.configure([GFM, metadataGrammar, {
@@ -15,12 +16,27 @@ const grammar = parser.configure([GFM, metadataGrammar, {
 }]);
 const cache = new WeakMap<Text, readonly SetextHeadingBlock[]>();
 
-/** Standard Setext ownership is independent of HyperMD's per-line heading tokens. */
+/** A single dash with a separator can also be a host-confirmed empty bullet.
+ * Resolve that ambiguity against the current state, outside the source-only cache. */
 export function discoverSetextHeadings(state: EditorState): readonly SetextHeadingBlock[] {
+	const headings = sourceSetextHeadings(state);
+	const overlapsBullet = (heading: SetextHeadingBlock) =>
+		/^[ \t]*-[ \t]+$/u.test(state.sliceDoc(heading.underlineFrom, heading.underlineTo)) &&
+		discoverListItem(state, heading.underlineTo)?.markerLine.from === heading.underlineFrom;
+	return headings.some(overlapsBullet) ? headings.filter(heading => !overlapsBullet(heading)) : headings;
+}
+
+function sourceSetextHeadings(state: EditorState): readonly SetextHeadingBlock[] {
 	const cached = cache.get(state.doc);
 	if (cached) return cached;
 	const headings: SetextHeadingBlock[] = [];
-	grammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions)).parse(state.doc.toString()).iterate({ enter(node) {
+	const source = state.doc.toString();
+	// A Setext underline must end the source line, including inside containers.
+	if (!/[-=][ \t\r]*(?:\n|$)/u.test(source)) {
+		cache.set(state.doc, headings);
+		return headings;
+	}
+	grammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions)).parse(source).iterate({ enter(node) {
 		if (!/^SetextHeading[12]$/u.test(node.name)) return;
 		const first = state.doc.lineAt(node.from), underline = state.doc.lineAt(node.to);
 		const lines = [];

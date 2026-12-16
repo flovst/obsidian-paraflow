@@ -223,8 +223,13 @@ function isCallout(node: SyntaxNode, state: EditorState): boolean {
 
 export function contentSyntaxTree(state: EditorState): Tree {
 	if(state.facet(projectedContent))return syntaxTree(state);
-	const pending = pendingMathRanges(state), draft = state.facet(codeDraft), quotes = state.facet(quoteDraftMasks), cached = trees.get(state.doc);
-	if (cached?.ranges === pending && cached.draft === draft && cached.quotes === quotes) return cached.tree;
+	return documentContentTree(state, pendingMathRanges(state));
+}
+
+/** Cards always use source math. Editing excludes pending expressions. */
+export function documentContentTree(state: EditorState, pending: readonly PendingMathRange[] = []): Tree {
+	const draft = state.facet(codeDraft), quotes = state.facet(quoteDraftMasks), cached = trees.get(state.doc);
+	if (cached && (cached.ranges === pending || !cached.ranges.length && !pending.length) && cached.draft === draft && cached.quotes === quotes) return cached.tree;
 	const source = state.doc.toString();
 	const tree = documentGrammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions, pending)).parse(detailsMarkdownSource(maskQuoteDraftSource(maskCodeSource(source, codeDraftMask(source, draft)), quotes)));
 	trees.set(state.doc, { ranges: pending, draft, quotes, tree });
@@ -232,9 +237,10 @@ export function contentSyntaxTree(state: EditorState): Tree {
 }
 
 function containerAt(state: EditorState, position: number): SyntaxNode | null {
+	if (!hasQuoteMarker(state.doc)) return null;
 	const tree = contentSyntaxTree(state);
 	const candidate: { node: SyntaxNode | null } = { node: null };
-	tree.iterate({ enter(node) {
+	tree.iterate({ from: position, to: position, enter(node) {
 		if (node.from > position || node.to < position) return false;
 		if (node.name === 'Blockquote') candidate.node = node.node;
 		return undefined;
@@ -244,6 +250,16 @@ function containerAt(state: EditorState, position: number): SyntaxNode | null {
 		if (node.name === 'ListItem' && state.doc.lineAt(node.from).number === state.doc.lineAt(candidate.node.from).number) return null;
 	}
 	return candidate.node;
+}
+
+const quoteMarkers = new WeakMap<Text, boolean>();
+export function hasQuoteMarker(doc: Text): boolean {
+	let found = quoteMarkers.get(doc);
+	if (found === undefined) {
+		found = doc.toString().includes('>');
+		quoteMarkers.set(doc, found);
+	}
+	return found;
 }
 
 /** Only the proven quote container is projected; native syntax and geometry stay intact. */

@@ -22,6 +22,7 @@ ${blockTags.map(tag => `${gap}[data-paraflow-before="${tag}"]{--paraflow-gap-bef
 ${gap}[data-paraflow-after="${tag}"]{--paraflow-gap-after:var(--paraflow-${tag}-margin-top,var(--paraflow-block-gap,.8em))}`).join('\n')}
 ${gap}[data-paraflow-before="p"]{--paraflow-gap-before:var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em)))}
 ${gap}[data-paraflow-after="p"]{--paraflow-gap-after:var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em)))}
+${gap}:is([data-paraflow-before="list-item"][data-paraflow-after="p"],[data-paraflow-before="p"][data-paraflow-after="list-item"],[data-paraflow-before="list-item"][data-paraflow-after="list-item"]){--paraflow-semantic-gap-height:${explicitListGap}}
 ${gap}[data-paraflow-before="media"]{--paraflow-gap-before:var(--paraflow-media-margin-bottom,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em)))}
 ${gap}[data-paraflow-after="media"]{--paraflow-gap-after:var(--paraflow-media-margin-top,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em)))}
 ${gap}[data-paraflow-after="table"]{--paraflow-gap-after:var(--paraflow-table-margin-top,1.1em)}
@@ -31,13 +32,17 @@ ${gap}[data-paraflow-after="code-block"]{--paraflow-gap-after:var(--paraflow-cod
 `;
 }
 
+// A physical separator retains the paragraph gap as markers are added or removed.
+export const explicitListGap = 'max(var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em))),var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em))))';
+
 /** Theme list rhythm starts at the source view, not a nested editor root. */
 export function listSiblingRhythmCss(scope: string): string {
 	return `
-${scope}>.cm-editor>.cm-scroller>.cm-sizer>.cm-contentContainer>.cm-content>.cm-line[data-paraflow-list-sibling-gap]:not(.paraflow-list-exit-body + .paraflow-list-blank-folded):is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head,.paraflow-callout-gap:not(.paraflow-callout-gap-tail)){
- height:var(--paraflow-list-sibling-gap,var(--paraflow-block-gap,.8em))!important;
- min-height:var(--paraflow-list-sibling-gap,var(--paraflow-block-gap,.8em))!important;
- line-height:var(--paraflow-list-sibling-gap,var(--paraflow-block-gap,.8em))!important;
+${scope}>.cm-editor>.cm-scroller>.cm-sizer>.cm-contentContainer>.cm-content>.cm-line[data-paraflow-list-sibling-gap]:not(.paraflow-list-exit-body + .paraflow-list-blank-folded):is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head):not(.paraflow-callout-gap){
+ --paraflow-explicit-list-gap:${explicitListGap};
+ height:var(--paraflow-explicit-list-gap)!important;
+ min-height:var(--paraflow-explicit-list-gap)!important;
+ line-height:var(--paraflow-explicit-list-gap)!important;
 }
 `;
 }

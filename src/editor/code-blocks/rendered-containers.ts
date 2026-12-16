@@ -10,16 +10,26 @@ export function createRenderedContainerCodeBlocks(root: HTMLElement, config: {
 	const ownerWindow=root.ownerDocument.defaultView!;
 	const owners=new Map<HTMLElement,()=>void>();
 	const dirty=new Set<HTMLElement>();
+	const inserted=new Set<HTMLElement>();
+	let active=false;
 	let options: CodeBlockOptions | null=null;
 	let frame: number | null=null;
 	let destroyed=false;
 	const observer=new ownerWindow.MutationObserver(records=>{
+		let removed=false;
 		for(const record of records) {
 			const element=record.target.nodeType===1 ? record.target as HTMLElement : record.target.parentElement;
-			const pre=element?.closest<HTMLElement>('pre');
+			const pre=owners.size && element?.closest<HTMLElement>('pre');
 			if(pre && owners.has(pre) && (element===pre || element?.closest('code')))dirty.add(pre);
+			for(const node of record.addedNodes) {
+				if(node.nodeType!==1)continue;
+				const child=node as HTMLElement;
+				if(child.tagName==='PRE')inserted.add(child);
+				if(child.childElementCount)for(const candidate of child.querySelectorAll('pre'))inserted.add(candidate);
+			}
+			if(owners.size && record.removedNodes.length)removed=true;
 		}
-		schedule();
+		if(dirty.size || inserted.size || (removed && [...owners.keys()].some(owner=>!root.contains(owner)||!owner.matches(CONTAINER_CODE))))schedule();
 	});
 	function apply(): void {
 		frame=null;
@@ -27,26 +37,37 @@ export function createRenderedContainerCodeBlocks(root: HTMLElement, config: {
 		observer.disconnect();
 		const next=config.getOptions();
 		const changed=!options || options.codeLineNumbers!==next.codeLineNumbers || options.codeWordWrap!==next.codeWordWrap;
-		const candidates=new Set(config.isActive() ? root.querySelectorAll<HTMLElement>(CONTAINER_CODE) : []);
+		const enabled=config.isActive();
+		if(enabled && !active)for(const candidate of root.querySelectorAll<HTMLElement>(CONTAINER_CODE))inserted.add(candidate);
+		active=enabled;
 		for(const [pre,cleanup] of owners) {
-			if(!candidates.has(pre) || changed || dirty.has(pre)) {cleanup();owners.delete(pre);}
+			if(!active || changed || dirty.has(pre) || !root.contains(pre) || !pre.matches(CONTAINER_CODE)) {
+				cleanup();owners.delete(pre);inserted.add(pre);
+			}
 		}
-		for(const pre of candidates)if(!owners.has(pre))owners.set(pre,createCodeBlockDisplay(pre,next));
-		dirty.clear();options={...next};
-		observer.observe(root,{childList:true,subtree:true,characterData:true});
+		if(active) {
+			for(const pre of inserted)if(!owners.has(pre) && root.contains(pre) && pre.matches(CONTAINER_CODE))
+				owners.set(pre,createCodeBlockDisplay(pre,next));
+			observer.observe(root,{childList:true,subtree:true});
+			for(const pre of owners.keys())observer.observe(pre,{characterData:true,subtree:true});
+		}
+		inserted.clear();dirty.clear();options={...next};
 	}
 	function schedule(): void {
 		if(!destroyed && frame===null)frame=ownerWindow.requestAnimationFrame(apply);
 	}
-	observer.observe(root,{childList:true,subtree:true,characterData:true});schedule();
+	schedule();
 	return {
-		refresh:schedule,
+		refresh() {
+			const next=config.getOptions();
+			if(active!==config.isActive() || options?.codeLineNumbers!==next.codeLineNumbers || options.codeWordWrap!==next.codeWordWrap)schedule();
+		},
 		destroy() {
 			destroyed=true;observer.disconnect();
 			if(frame!==null)ownerWindow.cancelAnimationFrame(frame);
 			frame=null;
 			for(const cleanup of owners.values())cleanup();
-			owners.clear();dirty.clear();
+			owners.clear();dirty.clear();inserted.clear();
 		},
 	};
 }

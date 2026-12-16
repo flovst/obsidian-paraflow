@@ -4,7 +4,7 @@ import type { SyntaxNode } from '@lezer/common';
 import { sourceListTree } from './syntax.js';
 import { hasListGroupBoundary, listGroupBoundary } from './group-boundary.js';
 
-const cache = new WeakMap<Text, ReadonlySet<number>>();
+const cache = new WeakMap<Text, { rows: ReadonlySet<number>; compact: readonly number[] }>();
 
 function projectedGroupBoundary(state: EditorState, gaps: readonly number[], item: SyntaxNode): boolean {
 	if (gaps.length < 2) return false;
@@ -30,7 +30,7 @@ function trailingGapRows(state: EditorState, from: number, to: number): readonly
 }
 
 /** Adjacent marker rows in one list tree share its rhythm across nesting levels. */
-export function listSiblingGapRows(state: EditorState): ReadonlySet<number> {
+function listSpacing(state: EditorState) {
 	const cached = cache.get(state.doc);
 	if (cached) return cached;
 	const rows = new Set<number>();
@@ -53,10 +53,31 @@ export function listSiblingGapRows(state: EditorState): ReadonlySet<number> {
 		if (listGroupBoundary(state.doc, previous.from, next.from) !== null || projectedGroupBoundary(state, gaps, previous)) continue;
 		gaps.forEach(at => rows.add(at));
 	}
-	cache.set(state.doc, rows);
-	return rows;
+	const compact = items.map(item => state.doc.lineAt(item.from).number + 1)
+		.filter(n => n <= state.doc.lines && compactMarker(state, n))
+		.map(n => state.doc.line(n).from);
+	const spacing = { rows, compact };
+	cache.set(state.doc, spacing);
+	return spacing;
 }
 
-export const listSiblingGapProjection = EditorView.decorations.compute(['doc'], state =>
-	Decoration.set([...listSiblingGapRows(state)].map(at =>
-		Decoration.line({ attributes: { 'data-paraflow-list-sibling-gap': '' } }).range(at)), true));
+export function listSiblingGapRows(state: EditorState): ReadonlySet<number> {
+	return listSpacing(state).rows;
+}
+
+// A compact item has no separator row. A prefix touching its text is still
+// a literal continuation, so only reserve the adjoining item padding.
+function compactMarker(state: EditorState, number: number): boolean {
+	const line = state.doc.line(number);
+	const match = /^((?:[ \t]*>[ \t]?)*[ \t]*)(?:[-+*]|\d{1,9}[.)])(?=\S)/u.exec(line.text);
+	if (!match || /^(?:[+-]\d+(?:\.\d+)?$|\d+\.\d)/u.test(line.text.slice(match[1]!.length))) return false;
+	return sourceListTree(state).resolveInner(line.from + match[1]!.length, 1).name === 'Paragraph';
+}
+
+export const listSiblingGapProjection = EditorView.decorations.compute(['doc'], state => {
+	const { rows, compact } = listSpacing(state);
+	return Decoration.set([
+		...[...rows].map(at => Decoration.line({ attributes: { 'data-paraflow-list-sibling-gap': '' } }).range(at)),
+		...compact.map(at => Decoration.line({ class: 'paraflow-list-pending-marker' }).range(at)),
+	], true);
+});

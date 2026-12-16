@@ -15,6 +15,7 @@ import type {
 	OperationResultServices,
 } from './operations.js';
 import { selectionModeAnnotation } from '../runtime/input-state.js';
+import { creationHistory } from '../runtime/creation-history.js';
 
 export type EditRegionKind =
 	| 'current-prefix'
@@ -64,6 +65,7 @@ export interface EditOwnership {
 }
 
 export interface EditPlan {
+	readonly emptyParagraph?: boolean;
 	readonly changes: readonly ChangeSpec[];
 	readonly selection: EditorSelection | null;
 	readonly ownership: EditOwnership;
@@ -72,6 +74,7 @@ export interface EditPlan {
 }
 
 export interface EditPlanFragment {
+	readonly emptyParagraph?: boolean;
 	readonly operation: HandledOperationId;
 	readonly regionIds: readonly EditRegionId[];
 	readonly changes: readonly ChangeSpec[];
@@ -331,7 +334,13 @@ function dispatchValidatedEditPlan(
 	expectedOperation: HandledOperationId,
 	plan: EditPlan,
 ): void {
+	const body = plan.emptyParagraph && plan.selection?.main;
+	const from = body ? Math.min(body.head, view.state.doc.lineAt(view.state.selection.main.head).from) : 0;
 	view.dispatch({
+		effects: body ? creationHistory.of({
+			owner: 'list', from, created: true,
+			draftOffset: view.state.selection.main.head - from, bodyOffset: body.head - from,
+		}) : undefined,
 		annotations: [
 			selectionModeAnnotation.of('normal'),
 			structuralEditAnnotation.of(expectedOperation),
