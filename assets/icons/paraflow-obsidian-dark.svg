@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512">
+  <g transform="translate(-1.91 0)">
+    <path id="pilcrow" fill="#F3F1FA" d="M32.16 6H43H53A3.5 3.5 0 0 1 53 13H47V92a3.6 3.6 0 0 1-7.2 0V13H36V83a3.6 3.6 0 0 1-7.2 0V29.2C22.4 28.4 18.56 24.16 18.56 17.6C18.56 10.4 23.52 6 32.16 6Z"/>
+    <path id="bowl" fill="none" stroke="#A894FF" stroke-width="7.6" stroke-linecap="round" d="M65 9.8A22.02 18.5 0 0 1 65 46.8h-9.5"/>
+  </g>
+</svg>
