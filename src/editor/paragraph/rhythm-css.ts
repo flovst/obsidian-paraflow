@@ -22,7 +22,7 @@ ${blockTags.map(tag => `${gap}[data-paraflow-before="${tag}"]{--paraflow-gap-bef
 ${gap}[data-paraflow-after="${tag}"]{--paraflow-gap-after:var(--paraflow-${tag}-margin-top,var(--paraflow-block-gap,.8em))}`).join('\n')}
 ${gap}[data-paraflow-before="p"]{--paraflow-gap-before:var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em)))}
 ${gap}[data-paraflow-after="p"]{--paraflow-gap-after:var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em)))}
-${gap}:is([data-paraflow-before="list-item"][data-paraflow-after="p"],[data-paraflow-before="p"][data-paraflow-after="list-item"],[data-paraflow-before="list-item"][data-paraflow-after="list-item"]){--paraflow-semantic-gap-height:${explicitListGap}}
+${gap}:is([data-paraflow-before="list-item"][data-paraflow-after="p"],[data-paraflow-before="p"][data-paraflow-after="list-item"],[data-paraflow-before="list-item"][data-paraflow-after="list-item"]){--paraflow-semantic-gap-height:max(var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em))),var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em))))}
 ${gap}[data-paraflow-before="media"]{--paraflow-gap-before:var(--paraflow-media-margin-bottom,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em)))}
 ${gap}[data-paraflow-after="media"]{--paraflow-gap-after:var(--paraflow-media-margin-top,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em)))}
 ${gap}[data-paraflow-after="table"]{--paraflow-gap-after:var(--paraflow-table-margin-top,1.1em)}
@@ -32,13 +32,13 @@ ${gap}[data-paraflow-after="code-block"]{--paraflow-gap-after:var(--paraflow-cod
 `;
 }
 
-// A physical separator retains the paragraph gap as markers are added or removed.
-export const explicitListGap = 'max(var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-bottom,var(--paraflow-block-gap,.8em))),var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-top,var(--paraflow-block-gap,.8em))))';
+// Visible siblings already contribute one row padding each when there is no separator.
+export const explicitListGap = 'calc(2 * var(--paraflow-list-row-padding,.3em))';
 
 /** Theme list rhythm starts at the source view, not a nested editor root. */
 export function listSiblingRhythmCss(scope: string): string {
 	return `
-${scope}>.cm-editor>.cm-scroller>.cm-sizer>.cm-contentContainer>.cm-content>.cm-line[data-paraflow-list-sibling-gap]:not(.paraflow-list-exit-body + .paraflow-list-blank-folded):is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head):not(.paraflow-callout-gap){
+${scope}>.cm-editor>.cm-scroller>.cm-sizer>.cm-contentContainer>.cm-content>.cm-line:is([data-paraflow-list-sibling-gap],.paraflow-list-compact-edge):not(.paraflow-list-exit-body + .paraflow-list-blank-folded):is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head,.paraflow-callout-gap):not(.paraflow-callout-gap-tail){
  --paraflow-explicit-list-gap:${explicitListGap};
  height:var(--paraflow-explicit-list-gap)!important;
  min-height:var(--paraflow-explicit-list-gap)!important;
@@ -63,7 +63,7 @@ export function readingBlockRhythmCss(scope: string): string {
 	// Source adapters add one transparent render owner inside the native section.
 	const contentOwner = (selector: string) => `:is(${selector},${selector}>${projection})`;
 	const listSection = ':is(.el-ul,.el-ol)';
-	const container = `${scope} :is(blockquote.paraflow-display-quote,.callout-content,.paraflow-details-body):not(.markdown-embed *)`;
+	const container = `${scope} :is(blockquote.paraflow-display-quote,.callout-content,.paraflow-details-body):not(.markdown-embed blockquote.paraflow-display-quote,.markdown-embed .callout-content,.markdown-embed .paraflow-details-body)`;
 	const lists = [`${contentOwner(`${root}>${listSection}`)}>:is(ul,ol)`, `${container}>:is(ul,ol)`];
 	const edge = (tag: string, side: 'top'|'bottom') => tag === 'p'
 		? `var(--paraflow-body-paragraph-gap,var(--paraflow-p-margin-${side},var(--paraflow-block-gap,.8em)))`
@@ -86,8 +86,8 @@ ${root}>${section}{margin-block:0!important;--paraflow-occupied-gap:0px;padding-
 ${contentOwner(`${root}>${section}`)}>:is(p,h1,h2,h3,h4,h5,h6,ul,ol,blockquote,pre,table,hr,details,.callout,.math-block,.paraflow-display-table-viewport){margin-block:0!important}
 ${contentOwner(`${root}>${section}`)}>.paraflow-display-table-viewport>table{margin-block:0!important}
 ${root}>${section}[data-paraflow-reading-before]:not([data-paraflow-reading-before=""]){padding-block-start:${semanticBlockGapHeight}}
-${scope} li>p:has(+:is(ul,ol)):not(.markdown-embed *){margin-block-end:0!important}
-${lists.map(selector => `${selector} li:last-child:not(:is(li:not(:last-child) *))`).join(',')}{padding-block-end:0}
+${scope} li>p:has(+:is(ul,ol)):not(.markdown-embed p){margin-block-end:0!important}
+${lists.map(selector => `${selector} li:last-child:not(:is(li:not(:last-child) li))`).join(',')}{padding-block-end:0}
 ${lists.map(selector => `${selector}>li:last-child>p:last-child`).join(',')}{margin-block-end:0}
 ${lists.map(selector => `${selector}>li:first-child`).join(',')}{--paraflow-list-row-top-padding:0px;padding-block-start:var(--paraflow-list-row-top-padding)}
 /* A scroll viewport owns the table's outer gap after display enhancement. */

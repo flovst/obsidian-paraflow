@@ -6,6 +6,7 @@ import {
 	type SelectionRange,
 } from '@codemirror/state';
 import {
+	compositionStarted,
 	compositionStateField,
 	excludedSelectionModeForTransaction,
 	recognizedNormalSelectionTransaction,
@@ -188,7 +189,8 @@ function normalizedSelection(transaction: Transaction): EditorSelection | null {
 	const listGaps = getStructuredListSelectionTransparentRanges(transaction.state);
 	const range = transaction.newSelection.main;
 	const pointer = transaction.isUserEvent('select.pointer');
-	// Explicit owner/restored selections may target the structural container edge.
+	// A programmatic destination has no travel direction, unlike an arrow key.
+	const absolute = transaction.annotation(Transaction.userEvent) === 'select';
 	const moveContainerBody = !transaction.docChanged && range.empty &&
 		(pointer || range.head !== transaction.startState.selection.main.head);
 	const leaveHeadingPrefix=!pointer&&!transaction.docChanged&&range.head<transaction.startState.selection.main.head&&
@@ -196,10 +198,12 @@ function normalizedSelection(transaction: Transaction): EditorSelection | null {
 	if (range.empty) {
 		const gap = index.containingGap(range.head) ?? listGaps.find((candidate) =>
 			candidate.from < range.head && range.head < candidate.to);
+		const bias = absolute && normalizeContainerBodyEndpoint(transaction.state, range.head, 1) !== range.head
+			? 1 : endpointBias(transaction, range);
 		const directBlock = normalizeBlockEndpoint(
 			transaction.state,
 			range.head,
-			endpointBias(transaction, range),
+			bias,
 			'cursor',
 			leaveHeadingPrefix,
 			moveContainerBody,
@@ -208,7 +212,6 @@ function normalizedSelection(transaction: Transaction): EditorSelection | null {
 		const onLeadingGapHead = pointer && range.head === bodyStart && !index.editableAnchors.includes(bodyStart) &&
 			index.gaps.some((candidate) => candidate.from === bodyStart);
 		if (!gap && !onLeadingGapHead && directBlock.position === range.head) return null;
-		const bias = endpointBias(transaction, range);
 		const mapped = pointer
 			? pointerEndpoint(range.head, index, listGaps, bodyStart)
 			: {
@@ -249,30 +252,57 @@ function normalizedSelection(transaction: Transaction): EditorSelection | null {
 	return rangeSelection(range, anchor.position, head.position);
 }
 
+function startsCompositionInTransaction(transaction: Transaction): boolean {
+	return transaction.effects.some(effect => effect.is(compositionStarted));
+}
+
+function isCreatedCodeBodyEdit(transaction: Transaction): boolean {
+	if (!transaction.docChanged || transaction.isUserEvent('undo') || transaction.isUserEvent('redo')) return false;
+	return transaction.effects.some(effect =>
+		effect.is(creationHistory) && effect.value.owner === 'code' && effect.value.created);
+}
+
+const structuredOrPrefixStartPattern = /^(?:[ \t>]|#{1,6}[ \t]|(?:[-+*]|\d{1,9}[.)])[ \t]|=+|-+|<)/u;
+
+function isPlainMidLineSelectionTx(transaction: Transaction): boolean {
+	if (transaction.docChanged || transaction.effects.length > 0) return false;
+	const range = transaction.newSelection.main;
+	if (!range.empty || range.head <= 0 || range.head >= transaction.newDoc.length) return false;
+	const line = transaction.newDoc.lineAt(range.head);
+	if (range.head <= line.from || range.head >= line.to || line.text.trim().length === 0) return false;
+	if (structuredOrPrefixStartPattern.test(line.text)) return false;
+	return line.number === transaction.newDoc.lines ||
+		!/^[ \t]{0,3}(?:=+|-+)[ \t\r]*$/u.test(transaction.newDoc.line(line.number + 1).text);
+}
+
+function passesPreStateSelectionGuards(
+	transaction: Transaction,
+	options: ParagraphSelectionProtectionOptions,
+): boolean {
+	if (transaction.newSelection.ranges.length !== 1 || isCreatedCodeBodyEdit(transaction)) return false;
+	if (!options.isLivePreview(transaction.startState)) return false;
+	if (options.isSurfaceState && !options.isSurfaceState(transaction.startState)) return false;
+	if (requireCompositionState(transaction.startState) || startsCompositionInTransaction(transaction)) return false;
+	if (isPlainMidLineSelectionTx(transaction)) return false;
+	if (excludedSelectionModeForTransaction(transaction) !== null) return false;
+	return recognizedParagraphSelectionTransaction(transaction);
+}
+
+function isOwnedLeadingSeparatorRange(state: EditorState, transaction: Transaction): boolean {
+	if (transaction.newSelection.main.empty) return false;
+	const bodyStart = documentBodyStart(state);
+	return transaction.newSelection.main.head === bodyStart && documentContentStart(state) > bodyStart;
+}
+
 function filterSelection(
 	transaction: Transaction,
 	options: ParagraphSelectionProtectionOptions,
 ) {
-	if(isVirtualEdgeActive(transaction.state))return transaction;
-	// The code owner already maps both Enter-body and true-departure targets through its insertion.
-	if (transaction.docChanged && !transaction.isUserEvent('undo') && !transaction.isUserEvent('redo') &&
-		transaction.effects.some(effect => effect.is(creationHistory) && effect.value.owner === 'code' && effect.value.created)) return transaction;
-	if (!options.isLivePreview(transaction.startState) ||
-		!options.isLivePreview(transaction.state)) return transaction;
-	if (options.isSurfaceState && !options.isSurfaceState(transaction.startState)) {
-		return transaction;
-	}
-	if (requireCompositionState(transaction.startState) || resultCompositionActive(transaction)) {
-		return transaction;
-	}
-	if (transaction.newSelection.ranges.length !== 1 || exactWholeDocument(transaction.state)) {
-		return transaction;
-	}
-	if (excludedSelectionModeForTransaction(transaction) !== null) return transaction;
-	if (!recognizedParagraphSelectionTransaction(transaction)) return transaction;
+	if (!passesPreStateSelectionGuards(transaction, options)) return transaction;
+	if (isVirtualEdgeActive(transaction.state) || !options.isLivePreview(transaction.state)) return transaction;
+	if (resultCompositionActive(transaction) || exactWholeDocument(transaction.state)) return transaction;
 	// The root edge extender owns a selected leading separator endpoint too.
-	if (!transaction.newSelection.main.empty && transaction.newSelection.main.head === documentBodyStart(transaction.state) &&
-		documentContentStart(transaction.state) > documentBodyStart(transaction.state)) return transaction;
+	if (isOwnedLeadingSeparatorRange(transaction.state, transaction)) return transaction;
 	requireParagraphProjectionState(transaction.startState);
 	const selection = normalizedSelection(transaction);
 	return selection ? [transaction, { selection, sequential: true }] : transaction;

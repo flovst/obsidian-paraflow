@@ -72,9 +72,10 @@ export function buildTableActions(target:TableActionTarget,options:TableEditingO
 	};
 	const toggles:readonly [ToggleFormat,string][]=[['bold','加粗'],['italic','斜体'],['strikethrough','删除线'],['underline','下划线']];
 	const formatItems:TableMenuItem[]=toggles.map(([format,label])=>{
-		let checked:'on'|'off'|'mixed';if(textMode){const {element,range}=textCell(format);checked=range?getTextToggleState(element,range,format):'off';}else checked=getCellToggleState(selected,format);
+		const probed=textMode?textCell(format):null;
+		const checked:'on'|'off'|'mixed'=probed?(probed.range?getTextToggleState(probed.element,probed.range,format):'off'):getCellToggleState(selected,format);
 		const next=()=>textMode?textAction({type:'toggle',format}):applyCellToggle(table,positions,format);
-		const disabled=textMode&&!textCell(format).range;
+		const disabled=!!probed&&!probed.range;
 		return {label,icon:format,checked,disabled,disabledReason:disabled?'请选择文字':undefined,preview:()=>target.preview(next()),run:run(()=>apply(next()))};
 	});
 	formatItems.push({label:'高亮',icon:'highlighter',children:([['','默认'],['red','红色'],['orange','橙色'],['yellow','黄色'],['green','绿色'],['blue','蓝色'],['purple','紫色']] as const).map(([color,label])=>{

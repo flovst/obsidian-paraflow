@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 import { tableTags } from './css-mapping.js';
 
 const inlineTargets: Record<string, string> = {

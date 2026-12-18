@@ -1,7 +1,16 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
+
+const accentCache = new Map<string, string>();
 
 /** Expose the content accent palette to settings without content layout or paint. */
 export function themeAccentCss(source: string): string {
+	if (!source) return '';
+	const cached = accentCache.get(source);
+	if (cached !== undefined) {
+		accentCache.delete(source);
+		accentCache.set(source, cached);
+		return cached;
+	}
 	const ast = css.parse(source, { parseCustomProperty: true });
 	const rules = new Map<css.Rule, string[]>();
 	css.walk(ast, node => {
@@ -43,5 +52,8 @@ export function themeAccentCss(source: string): string {
 			node.block.children.fromArray(declarations);
 		} else if (node.type === 'Atrule' && (!['media', 'supports', 'layer', 'container'].includes(node.name) || node.block?.children.isEmpty)) list.remove(item);
 	} });
-	return css.generate(ast);
+	const generated = css.generate(ast);
+	accentCache.set(source, generated);
+	if (accentCache.size > 16) accentCache.delete(accentCache.keys().next().value!);
+	return generated;
 }

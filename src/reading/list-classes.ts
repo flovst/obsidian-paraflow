@@ -1,7 +1,12 @@
 /** Project the list structure already visited by the Reading section owner. */
 export function projectReadingListClasses(root: HTMLElement, owns: (element: Element) => boolean): () => void {
+	const tag = root.tagName;
+	const isRootList = tag === 'UL' || tag === 'OL' || tag === 'LI';
+	if (!isRootList && root.getElementsByTagName('li').length === 0 && root.getElementsByTagName('ul').length === 0 && root.getElementsByTagName('ol').length === 0) {
+		return () => {};
+	}
 	const restore: Array<() => void> = [];
-	const lists = [...(root.matches('ul, ol, li') ? [root] : []), ...root.querySelectorAll<HTMLElement>('ul, ol, li')];
+	const lists = [...(isRootList ? [root] : []), ...root.querySelectorAll<HTMLElement>('ul, ol, li')];
 	for (const element of lists) {
 		if (!owns(element) || element.closest('.markdown-embed')) continue;
 		const children = [...element.children];

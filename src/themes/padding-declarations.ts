@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 
 /** Remove padding fallbacks only when a later declaration has an unconditional, basic length value. */
 export function normalizePaddingDeclarations(block: css.Block): css.Declaration[] {

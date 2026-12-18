@@ -2,11 +2,11 @@ import type { EditorState } from '@codemirror/state';
 import { createdBodyOwnership } from './runtime/empty-body-state.js';
 import { planListIndentMaintenance } from './list-indent-maintenance.js';
 import type { ListMaintenanceInsertion } from './structured-list/source-maintenance.js';
-import { scanMathRanges } from './math/range-scanner.js';
+import { mathRangeIndex } from './math/syntax.js';
 
 /** Persist only boundaries established by editing; imported whitespace has no inferred history. */
 export function planManualSaveMaintenance(state: EditorState): readonly ListMaintenanceInsertion[] {
-	const syntax = scanMathRanges(state.doc.toString());
+	const syntax = mathRangeIndex(state);
 	const protectedRanges = [...syntax.opaque, ...syntax.expressions, ...syntax.candidates];
 	const insertions = new Map<number, string>();
 	for (const change of planListIndentMaintenance(state)) {

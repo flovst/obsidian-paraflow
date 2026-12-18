@@ -1,4 +1,4 @@
-import { StateEffect, StateField, type EditorState, type Extension } from '@codemirror/state';
+import { StateEffect, StateField, type EditorState, type Extension, type Transaction } from '@codemirror/state';
 import { ViewPlugin } from '@codemirror/view';
 import { classifyCurrentSelectionMode } from './input-state.js';
 
@@ -28,6 +28,14 @@ const pointer = ViewPlugin.define(view => {
 /** Physical button lifetime is independent of document edits and selection provenance. */
 export function createInlineRevealPointerExtension(): Extension { return [held, pointer]; }
 export function inlineRevealPointerHeld(state: EditorState): boolean { return state.field(held); }
+export function isInlineRevealPointerEffect(effect: StateEffect<unknown>): boolean { return effect.is(setHeld); }
+export function willInlineRevealPointerBeHeld(transaction: Transaction): boolean {
+	for (let i = transaction.effects.length - 1; i >= 0; i--) {
+		const effect = transaction.effects[i]!;
+		if (effect.is(setHeld)) return effect.value;
+	}
+	return transaction.startState.field(held);
+}
 
 export interface InlineBodyOwner {
 	readonly from: number;

@@ -19,13 +19,19 @@ export function createRenderedContainerCodeBlocks(root: HTMLElement, config: {
 		let removed=false;
 		for(const record of records) {
 			const element=record.target.nodeType===1 ? record.target as HTMLElement : record.target.parentElement;
-			const pre=owners.size && element?.closest<HTMLElement>('pre');
+			const pre=owners.size ? element?.closest<HTMLElement>('pre') ?? null : null;
 			if(pre && owners.has(pre) && (element===pre || element?.closest('code')))dirty.add(pre);
+			const inEmbed=element?.closest('.cm-embed-block[contenteditable="false"]')!==null;
 			for(const node of record.addedNodes) {
 				if(node.nodeType!==1)continue;
 				const child=node as HTMLElement;
-				if(child.tagName==='PRE')inserted.add(child);
-				if(child.childElementCount)for(const candidate of child.querySelectorAll('pre'))inserted.add(candidate);
+				if(child.tagName==='PRE') {
+					if(inEmbed)inserted.add(child);
+					continue;
+				}
+				if(!child.childElementCount)continue;
+				if(!inEmbed && !child.classList.contains('cm-embed-block') && !child.getElementsByClassName('cm-embed-block').length)continue;
+				for(const candidate of child.getElementsByTagName('pre'))inserted.add(candidate);
 			}
 			if(owners.size && record.removedNodes.length)removed=true;
 		}
@@ -38,7 +44,9 @@ export function createRenderedContainerCodeBlocks(root: HTMLElement, config: {
 		const next=config.getOptions();
 		const changed=!options || options.codeLineNumbers!==next.codeLineNumbers || options.codeWordWrap!==next.codeWordWrap;
 		const enabled=config.isActive();
-		if(enabled && !active)for(const candidate of root.querySelectorAll<HTMLElement>(CONTAINER_CODE))inserted.add(candidate);
+		if(enabled && !active && (root.classList.contains('cm-embed-block') || root.getElementsByClassName('cm-embed-block').length)) {
+			for(const candidate of root.querySelectorAll<HTMLElement>(CONTAINER_CODE))inserted.add(candidate);
+		}
 		active=enabled;
 		for(const [pre,cleanup] of owners) {
 			if(!active || changed || dirty.has(pre) || !root.contains(pre) || !pre.matches(CONTAINER_CODE)) {

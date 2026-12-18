@@ -1,6 +1,6 @@
 import { createDetachedEl } from '../../dom';
 import { containerBlockFrame, wrapContainerBlock, type ContainerFrame } from '../callout/container-surface.js';
-import { EditorSelection, EditorState, Prec, StateEffect, StateField, type Extension, type Range, type Transaction } from '@codemirror/state';
+import { EditorSelection, EditorState, Prec, StateEffect, StateField, type ChangeSet, type Extension, type Range, type Text, type Transaction } from '@codemirror/state';
 import { Decoration, EditorView, keymap, showTooltip, ViewPlugin, WidgetType, type DecorationSet, type Tooltip } from '@codemirror/view';
 import { isolateHistory } from '@codemirror/commands';
 import { createNativeDecorationOwnership, nativeBlockOwnership } from '../runtime/native-decoration-ownership.js';
@@ -10,21 +10,21 @@ import { createInlineRevealPointerExtension, inlineEndpointOwners, inlineRevealP
 import { paragraphNavigationAnnotation } from '../paragraph/edit-plan.js';
 import { normalizeParagraphSelectionEndpoint } from '../paragraph/selection-protection.js';
 import { beginSourcePointer, selectionPointerPressed, selectionProjectionCoverage } from '../runtime/selection-session.js';
-import { discoverMath, discoverParsedMath, type MathExpression } from './syntax.js';
+import { discoverMath, discoverParsedMath, fastShiftForDoc, type MathExpression } from './syntax.js';
 import { confirmMath, createMathCandidateExtension, mathConversionChanges, pendingMathRanges } from './candidate-state.js';
-import { documentContentStart, isVirtualTailActive, virtualTailState } from '../runtime/virtual-tail.js';
+import { documentContentStart, isVirtualTailActive, virtualTailState, willVirtualTailBeActive } from '../runtime/virtual-tail.js';
 import { handoffRenderedSourceGesture } from '../runtime/rendered-source-click.js';
 import { mathTooltipPosition } from './tooltip.js';
 import { createMathKeyboardEntry } from './navigation.js';
 import { createCreationHistory, creationHistory } from '../runtime/creation-history.js';
 import { clampMathBody, projectMathSource, type MathSource } from './source.js';
-import { deleteAdjacentMath, deleteEmptyMath, editMathBody, insertMathTab, mathBlockEdit } from './operations.js';
+import { deleteAdjacentMath, deleteEmptyMath, editMathBody, findMathContaining, insertMathTab, mathBlockEdit } from './operations.js';
 import { mathDraftRanges, mathNativeOwnership } from './native-ownership.js';
 import { createBlockBodySelection } from '../runtime/block-selection.js';
 import { blockWidgetShell } from '../runtime/block-widget-shell.js';
 import { blockContinuationPrefix } from '../runtime/block-body.js';
 import { mathEditingActivation } from './activation.js';
-import { setMathPreviewReplacementOwner } from './preview-owner.js';
+import { setMathPreviewReplacementOwner, type MathPreviewOwnerBox } from './preview-owner.js';
 
 export interface MathEditingOptions {
 	readonly isEnabled?: () => boolean;
@@ -36,7 +36,26 @@ export interface MathEditingOptions {
 	readonly finishRenderMath?: () => Promise<void>;
 }
 
+interface InactiveFormulaEntry {
+	readonly math: MathExpression;
+	readonly replaceFromOffset: number;
+	readonly source: string;
+	readonly frame: ContainerFrame | null;
+	readonly inclusiveStart: boolean | undefined;
+	readonly inclusiveEnd: boolean;
+	readonly ownerBox: MathPreviewOwnerBox;
+	readonly widget: MathWidget;
+	readonly decoration: Range<Decoration>;
+}
+
+interface SimpleRange { readonly from: number; readonly to: number }
+
 interface MathProjection {
+	readonly doc?: Text;
+	readonly expressions?: readonly MathExpression[];
+	readonly pending?: readonly SimpleRange[];
+	readonly drafts?: readonly SimpleRange[];
+	readonly inactiveEntries?: readonly InactiveFormulaEntry[] | null;
 	readonly previewRevision: number;
 	readonly active: MathExpression | null;
 	readonly frozen: MathExpression | null;
@@ -47,6 +66,65 @@ interface MathProjection {
 	readonly decorations: DecorationSet;
 	readonly tooltip: Tooltip | null;
 	readonly activeSource: string | null;
+}
+
+function sameSimpleRanges(a: readonly SimpleRange[] | undefined, b: readonly SimpleRange[]): boolean {
+	if (a === b) return true;
+	if (!a || a.length !== b.length) return false;
+	for (let i = 0; i < b.length; i++) {
+		if (a[i]!.from !== b[i]!.from || a[i]!.to !== b[i]!.to) return false;
+	}
+	return true;
+}
+
+function shiftedSimpleRanges(
+	prev: readonly SimpleRange[] | undefined,
+	next: readonly SimpleRange[],
+	editFrom: number,
+	newEditEnd: number,
+	delta: number,
+): boolean {
+	if (!prev || prev.length !== next.length) return false;
+	for (let i = 0; i < next.length; i++) {
+		const p = prev[i]!, n = next[i]!;
+		const strictlyBefore = n.to < editFrom && n.from === p.from && n.to === p.to;
+		const strictlyAfter = n.from > newEditEnd && n.from === p.from + delta && n.to === p.to + delta;
+		if (!strictlyBefore && !strictlyAfter) return false;
+	}
+	return true;
+}
+
+function findPrevInactiveEntry(
+	entries: readonly InactiveFormulaEntry[] | null | undefined,
+	oldFrom: number,
+	oldTo: number,
+	display: boolean,
+): InactiveFormulaEntry | undefined {
+	if (!entries || !entries.length) return undefined;
+	let lo = 0, hi = entries.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >>> 1;
+		const e = entries[mid]!;
+		if (e.math.from < oldFrom) lo = mid + 1;
+		else if (e.math.from > oldFrom) hi = mid - 1;
+		else return e.math.to === oldTo && e.math.display === display ? e : undefined;
+	}
+	return undefined;
+}
+
+function hasInlineOverlapping(expressions: readonly MathExpression[], loPos: number, hiPos: number): boolean {
+	let lo = 0, hi = expressions.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (expressions[mid]!.to < loPos) lo = mid + 1;
+		else hi = mid;
+	}
+	for (let i = lo; i < expressions.length; i++) {
+		const m = expressions[i]!;
+		if (m.from > hiPos) break;
+		if (!m.display) return true;
+	}
+	return false;
 }
 
 const refreshMathPreview = StateEffect.define<null>();
@@ -152,20 +230,20 @@ const previewWidgets = new WeakMap<HTMLElement, MathWidget>();
 
 class MathWidget extends WidgetType {
 	constructor(readonly source: string, readonly display: boolean, readonly options: MathEditingOptions, readonly frame: ContainerFrame | null,
-		readonly revision: number, readonly owner?: { readonly from: number; readonly to: number }) { super(); }
+		readonly revision: number, readonly ownerBox?: MathPreviewOwnerBox) { super(); }
 	eq(other: MathWidget): boolean {
 		return this.revision === other.revision && this.sameContent(other);
 	}
 	private sameContent(other: MathWidget): boolean {
 		return this.source === other.source && this.display === other.display && this.options === other.options && this.frame?.key === other.frame?.key &&
-			this.owner?.from === other.owner?.from && this.owner?.to === other.owner?.to;
+			this.ownerBox === other.ownerBox;
 	}
 	toDOM(view: EditorView): HTMLElement {
 		const result = renderPreview(view, this.source, this.display,
 			'paraflow-math-rendered' + (this.display ? ' paraflow-math-block-preview' : ' math-inline'), this.options, true);
 		const content = wrapContainerBlock(view, result.dom, this.frame);
 		const dom = this.display ? blockWidgetShell(content) : content;
-		setMathPreviewReplacementOwner(result.dom, this.owner);
+		setMathPreviewReplacementOwner(result.dom, this.ownerBox);
 		previews.set(dom, result);
 		previewWidgets.set(dom, this);
 		return dom;
@@ -174,7 +252,7 @@ class MathWidget extends WidgetType {
 		const previous = previewWidgets.get(dom)!;
 		if (this.display !== previous.display || this.options !== previous.options || this.frame?.key !== previous.frame?.key) return false;
 		const preview = previews.get(dom)!;
-		setMathPreviewReplacementOwner(preview.dom, this.owner);
+		setMathPreviewReplacementOwner(preview.dom, this.ownerBox);
 		if (this.source !== previous.source) preview.render(this.source);
 		previewWidgets.set(dom, this);
 		return true;
@@ -243,7 +321,7 @@ class MathBadge extends WidgetType {
 
 function buildProjection(state: EditorState, options: MathEditingOptions,
 	previous: MathProjection | null, frozen: MathExpression | null,
-	inlineFrozen: readonly MathExpression[], previewRevision = 0): MathProjection {
+	inlineFrozen: readonly MathExpression[], previewRevision = 0, changes?: ChangeSet): MathProjection {
 	const pressed = selectionPointerPressed(state);
 	const held = inlineRevealPointerHeld(state);
 	if (!options.isStateActive(state)) return { previewRevision, active: null, frozen: null, pressed, held, inlineActive: [], inlineFrozen: [],
@@ -253,7 +331,7 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 	const mode = classifyCurrentSelectionMode(state);
 	const covered = selectionProjectionCoverage(state)?.ranges.some(range => !range.empty) ?? false;
 	const nonempty = state.selection.ranges.some(range => !range.empty);
-	const explicit = mode === 'caret' ? expressions.find(math => math.from <= caret.head && caret.head <= math.to) ?? null : null;
+	const explicit = mode === 'caret' ? findMathContaining(expressions, caret.head) : null;
 	const synchronized = mode === 'unknown' && state.selection.ranges.length === 1 && caret.empty &&
 		previous?.active && previous.active.from <= caret.head && caret.head <= previous.active.to
 		? matching(expressions, previous.active) : null;
@@ -262,9 +340,19 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 		return range.from >= body.from && range.to <= body.to;
 	}) ? matching(expressions, previous.active) : null;
 	const focused = options.isFocused?.(state) !== false && !isVirtualTailActive(state);
+	// Avoid allocating wrapper arrays across all inline formulas when selection is nowhere near any inline formula.
+	let hasNearbyInline = false;
+	if (focused && expressions.length > 0) {
+		for (const sel of state.selection.ranges) {
+			if (hasInlineOverlapping(expressions, sel.from, sel.to)) {
+				hasNearbyInline = true;
+				break;
+			}
+		}
+	}
 	// Math's delimiter edges are explicit entry points, like its collapsed caret edges.
-	const endpointMath = inlineEndpointOwners(state, expressions.filter(math => !math.display)
-		.map(math => ({ ...math, bodies: [{ from: math.from, to: math.to }], math }))).map(owner => owner.math);
+	const endpointMath = hasNearbyInline ? inlineEndpointOwners(state, expressions.filter(math => !math.display)
+		.map(math => ({ ...math, bodies: [{ from: math.from, to: math.to }], math }))).map(owner => owner.math) : [];
 	const inlineActive = !focused ? [] : held
 		? inlineFrozen.map(math => matching(expressions, math)).filter((math): math is MathExpression => math !== null)
 		: endpointMath.length ? endpointMath : !nonempty && !covered && synchronized && !synchronized.display ? [synchronized] : [];
@@ -272,17 +360,100 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 		: internalRange ?? (covered || nonempty ? null : explicit ?? synchronized);
 	const active = !focused ? null : blockActive?.display ? blockActive
 		: inlineActive.find(math => math.from <= caret.head && caret.head <= math.to) ?? inlineActive[0] ?? null;
-	const decorations: Range<Decoration>[] = [];
-	for (const pending of pendingMathRanges(state)) {
-		for (let number=state.doc.lineAt(pending.from).number;number<=state.doc.lineAt(pending.to).number;number++)
-			decorations.push(Decoration.line({class:'paraflow-math-pending'}).range(state.doc.line(number).from));
+	const pending = pendingMathRanges(state);
+	const drafts = mathDraftRanges(state);
+	const edge = state.field(virtualTailState, false);
+	if (!expressions.length && !pending.length && !drafts.length) {
+		return {
+			doc: state.doc, expressions, pending, drafts, inactiveEntries: [],
+			previewRevision, active: null, activeSource: null, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
+			decorations: Decoration.none, tooltip: null,
+		};
 	}
-	for (const draft of mathDraftRanges(state)) {
+	if (!active && !inlineActive.length && previous?.inactiveEntries &&
+		previous.active === null && !previous.inlineActive.length &&
+		previous.previewRevision === previewRevision && previous.inactiveEntries.length === expressions.length) {
+		const contentStart = edge?.side === 'before' ? documentContentStart(state) : -1;
+		const atTailSide = !!(edge && edge.side !== 'before');
+		if (previous.doc === state.doc && previous.expressions === expressions &&
+			sameSimpleRanges(previous.pending, pending) && sameSimpleRanges(previous.drafts, drafts)) {
+			let allSame = true;
+			for (let i = 0; i < expressions.length; i++) {
+				const math = expressions[i]!, prevEntry = previous.inactiveEntries[i]!;
+				const incStart = edge?.side === 'before' && math.from === contentStart ? false : undefined;
+				const incEnd = math.display && !(atTailSide && math.to === state.doc.length);
+				if (incStart !== prevEntry.inclusiveStart || incEnd !== prevEntry.inclusiveEnd) { allSame = false; break; }
+			}
+			if (allSame) {
+				return {
+					doc: state.doc, expressions, pending, drafts, inactiveEntries: previous.inactiveEntries,
+					previewRevision, active: null, activeSource: null, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
+					decorations: previous.decorations, tooltip: null,
+				};
+			}
+		}
+		const shift = changes ? fastShiftForDoc(state.doc) : undefined;
+		if (shift && changes && previous.doc === shift.before) {
+			const newEditEnd = shift.from + shift.insert.length;
+			if (shiftedSimpleRanges(previous.pending, pending, shift.from, newEditEnd, shift.delta) &&
+				shiftedSimpleRanges(previous.drafts, drafts, shift.from, newEditEnd, shift.delta)) {
+				const nextEntries: InactiveFormulaEntry[] = [];
+				let canMapInPlace = true;
+				for (let i = 0; i < expressions.length; i++) {
+					const math = expressions[i]!, prevEntry = previous.inactiveEntries[i]!;
+					const incStart = edge?.side === 'before' && math.from === contentStart ? false : undefined;
+					const incEnd = math.display && !(atTailSide && math.to === state.doc.length);
+					const replaceFrom = math.from + prevEntry.replaceFromOffset;
+					const strictlyBefore = math.to < shift.from && math.from === prevEntry.math.from && math.to === prevEntry.math.to;
+					const strictlyAfter = replaceFrom > newEditEnd &&
+						math.from === prevEntry.math.from + shift.delta && math.to === prevEntry.math.to + shift.delta;
+					if ((!strictlyBefore && !strictlyAfter) ||
+						math.display !== prevEntry.math.display ||
+						incStart !== prevEntry.inclusiveStart ||
+						incEnd !== prevEntry.inclusiveEnd) {
+						canMapInPlace = false;
+						break;
+					}
+					if (prevEntry.frame !== null && strictlyAfter && prevEntry.frame.rails.cards.some(c => c.from <= shift.to)) {
+						const nextFrame = containerBlockFrame(state, math.from, math.to);
+						if (nextFrame?.key !== prevEntry.frame.key) {
+							canMapInPlace = false;
+							break;
+						}
+					}
+					nextEntries.push({
+						...prevEntry,
+						math,
+					});
+				}
+				if (canMapInPlace) {
+					for (let i = 0; i < nextEntries.length; i++) {
+						nextEntries[i]!.ownerBox.current = nextEntries[i]!.math;
+					}
+					return {
+						doc: state.doc, expressions, pending, drafts, inactiveEntries: nextEntries,
+						previewRevision, active: null, activeSource: null, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
+						decorations: previous.decorations.map(changes), tooltip: null,
+					};
+				}
+			}
+		}
+	}
+	const decorations: Range<Decoration>[] = [];
+	const nextEntries: InactiveFormulaEntry[] = [];
+	const invertedChanges = changes && previous?.doc ? changes.invertedDesc : null;
+	const contentStart = edge?.side === 'before' ? documentContentStart(state) : -1;
+	const atTailSide = !!(edge && edge.side !== 'before');
+	for (const item of pending) {
+		for (let number = state.doc.lineAt(item.from).number; number <= state.doc.lineAt(item.to).number; number++)
+			decorations.push(Decoration.line({ class: 'paraflow-math-pending' }).range(state.doc.line(number).from));
+	}
+	for (const draft of drafts) {
 		decorations.push(Decoration.mark({ class: 'paraflow-math-draft' }).range(draft.from, draft.to));
 	}
 	for (const math of expressions) {
-		const mapped = projectMathSource(state, math), source = mapped.source;
 		if (math === active || inlineActive.includes(math)) {
+			const mapped = projectMathSource(state, math);
 			decorations.push(Decoration.mark({ class: math.display ? 'paraflow-math-source' : 'paraflow-math-source paraflow-math-source-inline' }).range(math.from, math.to));
 			decorations.push((math.display ? Decoration.replace({ widget: new MathBoundary('open') })
 				: Decoration.mark({ class: 'paraflow-math-delimiter paraflow-math-delimiter-open' })).range(math.from, math.contentFrom),
@@ -294,30 +465,66 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 			}
 			if (math.display) {
 				decorations.push(Decoration.widget({ widget: new MathBadge(), side: -1 }).range(math.from));
-				decorations.push(Decoration.widget({ widget: new MathWidget(source, true, options, containerBlockFrame(state, math.from, math.to), previewRevision), block: true, side: 1 }).range(math.to));
+				decorations.push(Decoration.widget({ widget: new MathWidget(mapped.source, true, options, containerBlockFrame(state, math.from, math.to), previewRevision), block: true, side: 1 }).range(math.to));
 				const opening = state.doc.lineAt(math.from);
 				const closing = state.doc.lineAt(math.to);
-				const contentStart = mapped.bodyLines[0]?.number ?? opening.number + 1;
+				const contentStartLine = mapped.bodyLines[0]?.number ?? opening.number + 1;
 				const contentEnd = mapped.bodyLines.at(-1)?.number ?? closing.number - 1;
 				for (let number = opening.number; number <= closing.number; number += 1) {
 					const first = number === opening.number;
 					const last = number === closing.number;
-					const attributes: Record<string, string> = number >= contentStart && number <= contentEnd
-						? { 'data-paraflow-math-line': String(number - contentStart + 1) } : {};
+					const attributes: Record<string, string> = number >= contentStartLine && number <= contentEnd
+						? { 'data-paraflow-math-line': String(number - contentStartLine + 1) } : {};
 					decorations.push(Decoration.line({ class: 'paraflow-math-source-block' +
 						(first ? ' paraflow-math-source-start' : '') +
-						(first && contentStart === opening.number ? ' paraflow-math-source-start-inline' : '') +
+						(first && contentStartLine === opening.number ? ' paraflow-math-source-start-inline' : '') +
 						(last && contentEnd === closing.number ? ' paraflow-math-source-end-inline' : '') +
 						(last ? ' paraflow-math-source-end' : ''), attributes }).range(state.doc.line(number).from));
 				}
 			}
 		} else {
-			const edge = state.field(virtualTailState, false);
-			decorations.push(Decoration.replace({ widget: new MathWidget(source, math.display, options, math.display ? containerBlockFrame(state, math.from, math.to) : null, previewRevision, math),
-				block: math.display,
-				inclusiveStart: edge?.side === 'before' && math.from === documentContentStart(state) ? false : undefined,
-				inclusiveEnd: math.display && !(edge && edge.side !== 'before' && math.to === state.doc.length),
-			}).range(previewFrom(math, mapped), math.to));
+			// Single-line inline content cannot cross a quote or list continuation prefix.
+			const mapped = math.display || state.doc.lineAt(math.from).to < math.to ? projectMathSource(state, math) : null;
+			const source = mapped?.source ?? state.sliceDoc(math.contentFrom, math.contentTo);
+			const frame = math.display ? containerBlockFrame(state, math.from, math.to) : null;
+			const inclusiveStart = edge?.side === 'before' && math.from === contentStart ? false : undefined;
+			const inclusiveEnd = math.display && !(atTailSide && math.to === state.doc.length);
+			const replaceFrom = mapped ? previewFrom(math, mapped) : math.from;
+			const oldFrom = invertedChanges ? invertedChanges.mapPos(math.from, 1) : (previous?.doc === state.doc ? math.from : -1);
+			const oldTo = invertedChanges ? invertedChanges.mapPos(math.to, -1) : (previous?.doc === state.doc ? math.to : -1);
+			const prevEntry = oldFrom >= 0 ? findPrevInactiveEntry(previous?.inactiveEntries, oldFrom, oldTo, math.display) : undefined;
+			let ownerBox: MathPreviewOwnerBox;
+			let widget: MathWidget;
+			if (prevEntry && prevEntry.source === source && prevEntry.frame?.key === frame?.key &&
+				prevEntry.widget.revision === previewRevision && prevEntry.widget.options === options) {
+				ownerBox = prevEntry.ownerBox;
+				ownerBox.current = math;
+				widget = prevEntry.widget;
+			} else {
+				ownerBox = { current: math };
+				widget = new MathWidget(source, math.display, options, frame, previewRevision, ownerBox);
+			}
+			const decoration = (prevEntry && prevEntry.widget === widget &&
+				replaceFrom === prevEntry.math.from + prevEntry.replaceFromOffset && math.to === prevEntry.math.to &&
+				inclusiveStart === prevEntry.inclusiveStart && inclusiveEnd === prevEntry.inclusiveEnd)
+				? prevEntry.decoration
+				: Decoration.replace({ widget,
+					block: math.display,
+					inclusiveStart,
+					inclusiveEnd,
+				}).range(replaceFrom, math.to);
+			decorations.push(decoration);
+			nextEntries.push({
+				math,
+				replaceFromOffset: replaceFrom - math.from,
+				source,
+				frame,
+				inclusiveStart,
+				inclusiveEnd,
+				ownerBox,
+				widget,
+				decoration,
+			});
 		}
 	}
 	const activeSource = active ? projectMathSource(state, active).source : null;
@@ -342,8 +549,11 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 			};
 		},
 	} : null;
-	return { previewRevision, active, activeSource, frozen, pressed, held, inlineActive, inlineFrozen: focused ? inlineFrozen : [],
-		decorations: Decoration.set(decorations, true), tooltip };
+	return {
+		doc: state.doc, expressions, pending, drafts, inactiveEntries: nextEntries,
+		previewRevision, active, activeSource, frozen, pressed, held, inlineActive, inlineFrozen: focused ? inlineFrozen : [],
+		decorations: Decoration.set(decorations, true), tooltip,
+	};
 }
 
 /** Compose before structural Tab owners; the remaining math keys retain their order. */
@@ -380,18 +590,40 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 			if (!transaction.docChanged && !transaction.selection && !transaction.reconfigured &&
 				transaction.effects.length > 0 && transaction.effects.every(effect => effect.is(refreshMathPreview))) {
 				const previewRevision = value.previewRevision + 1;
+				const updatedWidgets = new Map<MathWidget, MathWidget>();
+				const updatedDecorations = new Map<MathWidget, Range<Decoration>>();
 				const decorations: Range<Decoration>[] = [];
 				for (let cursor = value.decorations.iter(); cursor.value; cursor.next()) {
 					const decoration = cursor.value;
 					const spec = decoration.spec as Parameters<typeof Decoration.widget>[0] & Parameters<typeof Decoration.replace>[0];
 					const widget = spec.widget;
 					if (widget instanceof MathWidget) {
-						const next = { ...spec, widget: new MathWidget(widget.source, widget.display, widget.options,
-							widget.frame, previewRevision, widget.owner) };
-						decorations.push((cursor.from === cursor.to ? Decoration.widget(next) : Decoration.replace(next)).range(cursor.from, cursor.to));
+						const nextWidget = new MathWidget(widget.source, widget.display, widget.options,
+							widget.frame, previewRevision, widget.ownerBox);
+						const nextSpec = { ...spec, widget: nextWidget };
+						const nextRange = (cursor.from === cursor.to ? Decoration.widget(nextSpec) : Decoration.replace(nextSpec)).range(cursor.from, cursor.to);
+						updatedWidgets.set(widget, nextWidget);
+						updatedDecorations.set(widget, nextRange);
+						decorations.push(nextRange);
 					} else decorations.push(decoration.range(cursor.from, cursor.to));
 				}
-				return { ...value, previewRevision, decorations: Decoration.set(decorations, true) };
+				const inactiveEntries = value.inactiveEntries
+					? value.inactiveEntries.map(entry => {
+						const nextWidget = updatedWidgets.get(entry.widget);
+						if (!nextWidget) return entry;
+						return {
+							...entry,
+							widget: nextWidget,
+							decoration: updatedDecorations.get(entry.widget) ?? Decoration.replace({
+								widget: nextWidget,
+								block: entry.math.display,
+								inclusiveStart: entry.inclusiveStart,
+								inclusiveEnd: entry.inclusiveEnd,
+							}).range(entry.math.from + entry.replaceFromOffset, entry.math.to),
+						};
+					})
+					: null;
+				return { ...value, inactiveEntries, previewRevision, decorations: Decoration.set(decorations, true) };
 			}
 			const pressed = selectionPointerPressed(transaction.state);
 			const sourceEntry = transaction.effects.some(effect => effect.is(beginSourcePointer));
@@ -411,11 +643,26 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 				from: transaction.changes.mapPos(value.active.from, 1), to: transaction.changes.mapPos(value.active.to, -1),
 				contentFrom: transaction.changes.mapPos(value.active.contentFrom, -1), contentTo: transaction.changes.mapPos(value.active.contentTo, 1),
 			} : value.active;
-			return buildProjection(transaction.state, options, { ...value, active }, frozen, inlineFrozen, revision);
+			return buildProjection(
+				transaction.state,
+				options,
+				{ ...value, active },
+				frozen,
+				inlineFrozen,
+				revision,
+				transaction.docChanged ? transaction.changes : undefined,
+			);
 		},
-		provide: field => [Prec.highest(EditorView.decorations.from(field, value => value.decorations)),
-			Prec.lowest(EditorView.decorations.from(field, value => projectLineLayout(value.decorations, 'paraflow-math-source-block', 'padding-inline:var(--paraflow-math-inline-start, 4.5ch) var(--paraflow-math-inline-end, .5em)'))),
-			showTooltip.from(field, value => value.tooltip)],
+		provide: field => {
+			const emptyLineLayout = projectLineLayout(Decoration.none, 'paraflow-math-source-block', '');
+			return [
+				Prec.highest(EditorView.decorations.from(field, value => value.decorations)),
+				Prec.lowest(EditorView.decorations.from(field, value => value.active?.display
+					? projectLineLayout(value.decorations, 'paraflow-math-source-block', 'padding-inline:var(--paraflow-math-inline-start, 4.5ch) var(--paraflow-math-inline-end, .5em)')
+					: emptyLineLayout)),
+				showTooltip.from(field, value => value.tooltip),
+			];
+		},
 	});
 	const pointerEntry = ViewPlugin.define(view => {
 		let gesture: { x: number; y: number; math: MathExpression; dragged: boolean } | null = null;
@@ -482,7 +729,7 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 		if (!transaction.docChanged && transaction.selection && selection.ranges.some(range => !range.empty)) {
 			const active = transaction.startState.field(projection).active;
 			if (!active?.display) return transaction;
-			if (isVirtualTailActive(transaction.state)) return transaction;
+			if (willVirtualTailBeActive(transaction)) return transaction;
 			const body = projectMathSource(transaction.startState, active);
 			const ranges = selection.ranges.map(range => {
 				// A document selection entering/leaving the whole block retains its exact source.
@@ -496,21 +743,45 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 		}
 		if (selection.ranges.length !== 1 || !selection.main.empty) return transaction;
 		if (transaction.docChanged) {
+			const expressions = discoverMath(transaction.startState);
+			if (!expressions.length) return transaction;
+			let minChangeFrom = Infinity, maxChangeTo = -1;
+			transaction.changes.iterChangedRanges((from, to) => {
+				if (from < minChangeFrom) minChangeFrom = from;
+				if (to > maxChangeTo) maxChangeTo = to;
+			});
+			if (minChangeFrom > maxChangeTo) return transaction;
+			const maxChangeLineTo = transaction.startState.doc.lineAt(maxChangeTo).to;
+			let lo = 0, hi = expressions.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (expressions[mid]!.to < minChangeFrom) lo = mid + 1;
+				else hi = mid;
+			}
 			let boundary = false;
-			for (const math of discoverMath(transaction.startState).filter(item => item.display)) {
+			for (let i = lo; i < expressions.length; i++) {
+				const math = expressions[i]!;
+				if (math.from > maxChangeLineTo) break;
+				if (!math.display) continue;
+				const lineStart = transaction.startState.doc.lineAt(math.from).from;
+				let overlaps = false;
+				transaction.changes.iterChangedRanges((from, to) => {
+					if (from <= math.to && to >= lineStart) overlaps = true;
+				});
+				if (!overlaps) continue;
 				const body = projectMathSource(transaction.startState, math);
 				transaction.changes.iterChangedRanges((from, to) => {
 					if (from < body.from && to > math.from || from < math.to && to > body.to) boundary = true;
 					if (body.bodyLines.some(line => line.prefixTo > line.prefixFrom && from < line.prefixTo && to > line.prefixFrom)) boundary = true;
 				});
 			}
-			return boundary && !isVirtualTailActive(transaction.state) ? [] : transaction;
+			return boundary && !willVirtualTailBeActive(transaction) ? [] : transaction;
 		}
 		if (!transaction.selection) return transaction;
 		const head = selection.main.head;
-		const math = discoverMath(transaction.startState).find(item => item.display && item.from <= head && head <= item.to);
+		const math = findMathContaining(discoverMath(transaction.startState), head, true);
 		if (!math) return transaction;
-		if (isVirtualTailActive(transaction.state)) return transaction;
+		if (willVirtualTailBeActive(transaction)) return transaction;
 		const body = projectMathSource(transaction.startState, math);
 		const next = navigationHead(transaction, body, head);
 		return next === head ? transaction : [transaction, { selection: EditorSelection.create([EditorSelection.cursor(next, selection.main.assoc, selection.main.bidiLevel ?? undefined, selection.main.goalColumn)]) }];

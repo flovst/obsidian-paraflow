@@ -1,18 +1,62 @@
-import { EditorState, Prec, type ChangeSpec, type Extension, type Line, type Transaction } from '@codemirror/state';
+import { EditorState, Prec, type ChangeSpec, type Extension, type Line, type Text, type Transaction } from '@codemirror/state';
+import { compositionEnded, compositionStarted } from '../runtime/input-state.js';
 import { getStructuredListNumberedPrefixes } from './projection.js';
 import { numberingIntent, preservesListOwnership, type ExpectedNumber } from './numbering-intent.js';
 import { getParagraphProjectionState } from '../paragraph/projection.js';
+import { isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
+
+const orderedMarkerPattern = /[0-9][.)]/u;
+const blockAffectingChars = /[`~$<>]/u;
+const nonPlainLineStart = /^(?:[ \t]{4,}|\t|[ \t]*(?:[#>*+\-=`~$<|[]|\d{1,9}[.)](?:[ \t]|$)))/u;
+const unorderedOrTaskLinePrefix = /^((?:[ \t]*>[ \t]?)*[ \t]*[-+*][ \t]+(?:\[[ xX]\][ \t]+)?)/u;
+const listMarkerCandidateStart = /^(?:[ \t]*>[ \t]?)*[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/u;
+const blockDelimiterLinePattern = /^(?:[ \t]*>[ \t]?)*[ \t]*(?:`{3,}|~{3,}|\$\$|[-*_]{3,}[ \t]*$|=+[ \t]*$|-+[ \t]*$)/u;
+const unsafeBodyOpenerPattern = /^(?:[ \t]{4,}|\t|[ \t]*(?:`{3,}|~{3,}|\$\$|<))/u;
+
+function docMayContainOrderedMarker(doc: Text): boolean {
+	const iter = doc.iter();
+	let trailingDigit = false;
+	while (!iter.next().done) {
+		const chunk = iter.value;
+		if (!chunk) continue;
+		if (trailingDigit && (chunk[0] === '.' || chunk[0] === ')')) return true;
+		if (orderedMarkerPattern.test(chunk)) return true;
+		const last = chunk.charCodeAt(chunk.length - 1);
+		trailingDigit = last >= 48 && last <= 57;
+	}
+	return false;
+}
+
+function changeCouldIntroduceOrderedList(transaction: Transaction): boolean {
+	let possible = false;
+	let delimiterTouched = false;
+	transaction.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+		if (possible) return;
+		const ins = inserted.toString();
+		const oldSlice = fromA < toA ? transaction.startState.doc.sliceString(fromA, toA) : '';
+		if (blockAffectingChars.test(ins) || blockAffectingChars.test(oldSlice)) delimiterTouched = true;
+		const firstLine = transaction.newDoc.lineAt(fromB).number;
+		const lastLine = transaction.newDoc.lineAt(toB).number;
+		for (let n = firstLine; n <= lastLine; n++) {
+			if (orderedMarkerPattern.test(transaction.newDoc.line(n).text)) {
+				possible = true;
+				return;
+			}
+		}
+	});
+	return possible || (delimiterTouched && docMayContainOrderedMarker(transaction.newDoc));
+}
 
 function captureNumbers(transaction: Transaction): readonly ExpectedNumber[] {
-	// With no digit + delimiter there can be no ordered prefix to protect. Avoid materializing
-	// the next state (and all its presentation fields) from inside this filter.
-	if (!/[0-9][.)]/u.test(transaction.newDoc.toString())) return [];
 	const previous = getStructuredListNumberedPrefixes(transaction.startState);
+	if (previous.length === 0 && !changeCouldIntroduceOrderedList(transaction)) return [];
+	if (previous.length > 0 && !docMayContainOrderedMarker(transaction.newDoc)) return [];
 	const stable = preservesNumberedOwnership(transaction, previous);
 	const prefixes = stable ? previous.map(prefix => ({
 		from: transaction.changes.mapPos(prefix.from, 1),
 		to: transaction.changes.mapPos(prefix.to, 1),
 	})) : getStructuredListNumberedPrefixes(transaction.state);
+	if (prefixes.length === 0) return [];
 	return prefixes.map(prefix => {
 		const { from, to } = prefix;
 		const text = transaction.newDoc.sliceString(from, to);
@@ -22,16 +66,72 @@ function captureNumbers(transaction: Transaction): readonly ExpectedNumber[] {
 }
 
 /** Plain body text cannot change a marker or open/close a Markdown container. */
-const plainBody = /^[\p{L}\p{N} \t.,，。!?！？]*$/u;
+function safeOrdinaryLine(line: Line): boolean {
+	return line.text.trim().length > 0 && !nonPlainLineStart.test(line.text) && !blockAffectingChars.test(line.text);
+}
 
 function plainParagraph(before: Line, after: Line): boolean {
-	return /^\p{L}/u.test(before.text) && /^\p{L}/u.test(after.text) && plainBody.test(before.text) && plainBody.test(after.text);
+	return safeOrdinaryLine(before) && safeOrdinaryLine(after);
 }
 
 function paragraphSplit(transaction: Transaction, line: Line, from: number): boolean {
 	const paragraph = getParagraphProjectionState(transaction.startState)?.authority.blocks.find(block =>
 		block.kind === 'paragraph' && block.from === line.from && block.to === line.to);
-	return paragraph !== undefined && from > line.from && plainParagraph(line, line);
+	return paragraph !== undefined && from > line.from && safeOrdinaryLine(line);
+}
+
+function isCleanSingleLineSpan(
+	transaction: Transaction,
+	before: Line,
+	after: Line,
+	from: number,
+	to: number,
+	newTo: number,
+	inserted: string,
+): boolean {
+	if (to > before.to || newTo > after.to || inserted.includes('\n') || blockAffectingChars.test(inserted)) return false;
+	if (from >= to) return true;
+	const oldRemoved = transaction.startState.doc.sliceString(from, to);
+	return !oldRemoved.includes('\n') && !blockAffectingChars.test(oldRemoved);
+}
+
+function isSafeEditedListBody(oldBody: string, newBody: string): boolean {
+	if (oldBody.trim().length === 0 || newBody.trim().length === 0) return false;
+	return !unsafeBodyOpenerPattern.test(oldBody) && !unsafeBodyOpenerPattern.test(newBody);
+}
+
+function stableUnorderedListBody(before: Line, after: Line, from: number): boolean {
+	const match = unorderedOrTaskLinePrefix.exec(before.text);
+	if (!match) return false;
+	const prefixText = match[1]!;
+	if (from < before.from + prefixText.length || !after.text.startsWith(prefixText)) return false;
+	return isSafeEditedListBody(before.text.slice(prefixText.length), after.text.slice(prefixText.length));
+}
+
+function isNonBlankNonMarkerPair(before: Line, after: Line): boolean {
+	if (before.text.trim().length === 0 || after.text.trim().length === 0) return false;
+	return !listMarkerCandidateStart.test(before.text) && !listMarkerCandidateStart.test(after.text);
+}
+
+function stableNonMarkerInteriorEdit(before: Line, after: Line, from: number): boolean {
+	if (!isNonBlankNonMarkerPair(before, after)) return false;
+	if (blockDelimiterLinePattern.test(before.text) || blockDelimiterLinePattern.test(after.text)) return false;
+	const oldLead = /^[ \t>]*/u.exec(before.text)![0];
+	const newLead = /^[ \t>]*/u.exec(after.text)![0];
+	return from > before.from + oldLead.length && oldLead === newLead;
+}
+
+function stableSingleLineNonSplitEdit(
+	transaction: Transaction,
+	byLine: ReadonlyMap<number, { from: number; to: number }>,
+	before: Line,
+	after: Line,
+	from: number,
+): boolean {
+	const prefix = byLine.get(before.from);
+	if (prefix) return stableListBody(transaction, prefix.to, before, after, from);
+	if (plainParagraph(before, after)) return true;
+	return stableUnorderedListBody(before, after, from) || stableNonMarkerInteriorEdit(before, after, from);
 }
 
 function stableBodyChange(transaction: Transaction, byLine: ReadonlyMap<number, { from: number; to: number }>,
@@ -40,32 +140,40 @@ function stableBodyChange(transaction: Transaction, byLine: ReadonlyMap<number, 
 	const after = transaction.newDoc.lineAt(newFrom);
 	if (from === to && /^\n+$/u.test(inserted)) return paragraphSplit(transaction, before, from) &&
 		splitStaysParagraph(transaction, after.number, transaction.newDoc.lineAt(newTo).number);
-	if (to > before.to || newTo > after.to || !plainBody.test(inserted)) return false;
-	const prefix = byLine.get(before.from);
-	if (!prefix) return plainParagraph(before, after);
-	return stableListBody(transaction, prefix.to, before, after, from);
+	if (!isCleanSingleLineSpan(transaction, before, after, from, to, newTo, inserted)) return false;
+	if (!isSingleLineBlockStructureStable(transaction.startState.doc, transaction.newDoc, from, to, newFrom, newTo)) {
+		return false;
+	}
+	return stableSingleLineNonSplitEdit(transaction, byLine, before, after, from);
 }
 
 function splitStaysParagraph(transaction: Transaction, first: number, last: number): boolean {
 	for (let number = first; number <= last; number++) {
-		const text = transaction.newDoc.line(number).text;
-		if (text !== '' && !/^\p{L}/u.test(text)) return false;
+		const line = transaction.newDoc.line(number);
+		if (line.text !== '' && !safeOrdinaryLine(line)) return false;
 	}
 	return true;
 }
 
 function stableListBody(transaction: Transaction, prefixEnd: number, before: Line, after: Line, from: number): boolean {
-	return from >= prefixEnd && plainBody.test(transaction.startState.doc.sliceString(prefixEnd, before.to)) &&
-		plainBody.test(transaction.newDoc.sliceString(transaction.changes.mapPos(prefixEnd, -1), after.to));
+	if (from < prefixEnd) return false;
+	const oldBody = transaction.startState.doc.sliceString(prefixEnd, before.to);
+	const newBody = transaction.newDoc.sliceString(transaction.changes.mapPos(prefixEnd, -1), after.to);
+	return isSafeEditedListBody(oldBody, newBody);
+}
+
+function hasDisallowedOwnershipEffects(transaction: Transaction): boolean {
+	return transaction.effects.some(effect => !effect.is(compositionStarted) && !effect.is(compositionEnded));
 }
 
 function preservesNumberedOwnership(transaction: Transaction, prefixes: readonly { from: number; to: number }[]): boolean {
-	if (transaction.effects.length) return false;
+	if (hasDisallowedOwnershipEffects(transaction)) return false;
 	if (validatedOpaqueReplacement(transaction)) return !prefixes.some(prefix => transaction.changes.touchesRange(prefix.from, prefix.to));
 	const byLine = new Map(prefixes.map(prefix => [prefix.from, prefix]));
 	let stable = true;
 	transaction.changes.iterChanges((from, to, newFrom, newTo, inserted) => {
-		stable = stable && stableBodyChange(transaction, byLine, from, to, newFrom, newTo, inserted.toString());
+		if (!stable) return;
+		stable = stableBodyChange(transaction, byLine, from, to, newFrom, newTo, inserted.toString());
 	});
 	return stable;
 }

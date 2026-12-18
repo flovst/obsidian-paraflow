@@ -23,7 +23,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 .cm-editor .cm-tooltip-below:is(.paraflow-math-tooltip, .paraflow-footnote-tooltip-host) .cm-tooltip-arrow { top: -4px; }
 .cm-editor .cm-tooltip-below:is(.paraflow-math-tooltip, .paraflow-footnote-tooltip-host) .cm-tooltip-arrow::before { border-bottom-width: 4px; }
 
-.markdown-source-view.mod-cm6.is-live-preview:not(:is(.cm-table-widget *)),
+:where(.markdown-source-view).mod-cm6.is-live-preview:not(.cm-table-widget .markdown-source-view),
 .markdown-reading-view {
 	--paraflow-source-color: color-mix(in srgb, var(--text-faint) 80%, var(--background-primary));
 	--paraflow-surface-color: var(--background-secondary);
@@ -38,7 +38,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 }
 
 /* Keep replacement buffers inside the heading line box without removing caret anchors. */
-.markdown-source-view.mod-cm6.is-live-preview:not(.markdown-embed *):not(.cm-table-widget *)
+:where(.markdown-source-view.mod-cm6).is-live-preview:not(.markdown-embed .markdown-source-view):not(.cm-table-widget .markdown-source-view)
 	> .cm-editor.paraflow-headings-active
 	> .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content
 	> .paraflow-heading-line > img.cm-widgetBuffer {
@@ -112,7 +112,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	width: 1em;
 	height: 1em;
 }
-.markdown-reading-view .paraflow-display-callout .callout-content p:not(:is(li *, .markdown-embed *)) {
+.markdown-reading-view .paraflow-display-callout .callout-content :where(p):not(li p, .markdown-embed p) {
 	line-height: var(--paraflow-line-height, 1.6);
 }
 :is(.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-callout-active .cm-callout,
@@ -130,7 +130,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	margin-block-start: var(--paraflow-callout-gap, calc(.8 * var(--font-text-size, 1rem)));
 }
 :is(.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-callout-active .cm-callout blockquote,
-	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed *) {
+	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed blockquote) {
 	border: 0;
 	position: relative;
 	margin-inline: 0;
@@ -141,7 +141,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	font-style: var(--paraflow-quote-font-style, normal);
 }
 :is(.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-callout-active .cm-callout blockquote,
-	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed *)::before {
+	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed blockquote)::before {
 	content: '';
 	position: absolute;
 	inset-block: 0;
@@ -166,7 +166,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	line-height: var(--paraflow-list-line-height, var(--paraflow-line-height, 1.6));
 }
 /* Callouts are excluded from imported paragraph CSS; restore their shared list rhythm. */
-.markdown-reading-view .paraflow-display-callout :where(.callout-content) li > p:not(.markdown-embed *) {
+.markdown-reading-view .paraflow-display-callout :where(.callout-content) li > :where(p):not(.markdown-embed p) {
 	line-height: inherit;
 	margin-block-start: var(--paraflow-p-margin-top, var(--paraflow-block-gap, .8em));
 	margin-block-end: var(--paraflow-p-margin-bottom, var(--paraflow-block-gap, .8em));
@@ -289,7 +289,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	}
 }
 
-.markdown-source-view.mod-cm6.is-live-preview:not(:is(.cm-table-widget *)) {
+:where(.markdown-source-view).mod-cm6.is-live-preview:not(.cm-table-widget .markdown-source-view) {
  --paraflow-line-height: var(--line-height-normal, 1.6);
  --paraflow-blank-line-height: 0.65em;
  --paraflow-block-gap: 0.8em;
@@ -442,7 +442,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor.paraflow-gap-selection-presentation-active
-	.cm-content[contenteditable]:not(.cm-table-widget *)::selection,
+	:where(.cm-content)[contenteditable]:not(.cm-table-widget .cm-content)::selection,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor.paraflow-gap-selection-presentation-active
 	.cm-content[contenteditable] :not(:is(.cm-table-widget, .cm-table-widget *, .paraflow-html-table-editor, .paraflow-html-table-editor *))::selection {
@@ -763,7 +763,7 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 }
 
 /* Source delimiters are text; the code body retains its native paint. */
-.markdown-source-view.mod-cm6:not(.is-live-preview):not(.cm-table-widget *)
+:where(.markdown-source-view).mod-cm6:not(.is-live-preview):not(.cm-table-widget .markdown-source-view)
  > .cm-editor > .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content
  > .cm-line .cm-formatting-code.cm-inline-code {
 	background: transparent;

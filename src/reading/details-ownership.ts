@@ -31,14 +31,25 @@ export function readingDetailsBodyBlocks(body: HTMLElement, source: string, firs
 		if (selector) blocks.push({ from: node.from, to: node.to, selector });
 	}
 	const elements = [...body.children].filter(element => !element.matches('.paraflow-reading-blank-paragraphs')) as HTMLElement[];
+	const newlines: number[] = [];
+	for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) newlines.push(i);
+	const lineAt = (position: number): number => {
+		let lo = 0, hi = newlines.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (newlines[mid]! < position) lo = mid + 1;
+			else hi = mid;
+		}
+		return lo;
+	};
 	const result: ReadingDetailsBlock[] = [];
 	let next = 0;
 	for (const block of blocks.sort((a, b) => a.from - b.from)) {
 		const found = elements.findIndex((element, index) => index >= next &&
 			(element.matches(block.selector) || element.className.startsWith('el-') && element.querySelector(block.selector)));
 		if (found < 0) continue;
-		result.push({ from: firstLine + source.slice(0, block.from).split('\n').length - 1,
-			to: firstLine + source.slice(0, block.to).split('\n').length - 1, element: elements[found]! });
+		result.push({ from: firstLine + lineAt(block.from),
+			to: firstLine + lineAt(block.to), element: elements[found]! });
 		next = found + 1;
 	}
 	return result;

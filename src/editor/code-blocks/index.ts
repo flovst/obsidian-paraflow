@@ -3,12 +3,12 @@ import { Prec, RangeSet, StateEffect, StateField, type EditorState, type Extensi
 import { syntaxTree } from '@codemirror/language';
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { discoverCodeBlocks, type CodeBlockOptions } from './model.js';
-import { type CodeBlock } from './source-scan.js';
+import { codeBlockId, recordCodeDocChange, type CodeBlock } from './source-scan.js';
 import { createRenderedContainerCodeBlocks } from './rendered-containers.js';
 import { createCodeMarkerExtension } from './markers.js';
 import { codeDraftStart } from './draft-state.js';
 import { containerBlockFrame, wrapContainerBlock, type ContainerFrame } from '../callout/container-surface.js';
-import { projectQuoteContent } from '../callout/projection.js';
+import { projectQuoteContent, recordCalloutLineage } from '../callout/projection.js';
 import { listBlockInset } from '../paragraph/list-block-geometry.js';
 import { createCodeKeyboardExit } from './keyboard-exit.js';
 import {createNativeDecorationOwnership,nativeBlockOwnership,isNativeReplacement} from '../runtime/native-decoration-ownership.js';
@@ -22,41 +22,61 @@ export { CODE_BLOCK_CSS } from './styles.js';
 export type { CodeBlockOptions } from './model.js';
 
 const offsets=new WeakMap<EditorView,Map<number,number>>();
+const flairToDomCache=new WeakMap<(view:EditorView)=>HTMLElement,boolean>();
 
-function scrollBlock(view: EditorView, id: number, offset: number, lines?: readonly HTMLElement[]): void {
-	let values=offsets.get(view);
-	if(!values) {values=new Map();offsets.set(view,values);}
-	values.set(id,offset);
-	for(const line of lines ?? view.contentDOM.querySelectorAll<HTMLElement>(`.paraflow-code-line[data-paraflow-code-block="${id}"]`)) {
-		line.scrollLeft=offset;
+function isCodeFlairWidget(widget:{toDOM:(view:EditorView)=>HTMLElement}):boolean {
+	const fn=widget.toDOM;
+	if(typeof fn!=='function')return false;
+	let cached=flairToDomCache.get(fn);
+	if(cached===undefined) {
+		cached=Function.prototype.toString.call(fn).includes('code-block-flair');
+		flairToDomCache.set(fn,cached);
+	}
+	return cached;
+}
+
+function scrollBlock(view: EditorView, stableId: number, blockFrom: number | undefined, offset: number, lines?: readonly HTMLElement[]): void {
+	if(blockFrom!==undefined) {
+		let values=offsets.get(view);
+		if(!values) {values=new Map();offsets.set(view,values);}
+		values.set(blockFrom,offset);
+	}
+	for(const line of lines ?? view.contentDOM.querySelectorAll<HTMLElement>(`.paraflow-code-line[data-paraflow-code-id="${stableId}"]`)) {
+		if(line.scrollLeft!==offset)line.scrollLeft=offset;
 		// Keep the inset container frame at the viewport edge while code scrolls beneath it.
 		const actual=offset ? `${line.scrollLeft}px` : '';
-		if(line.style.getPropertyValue('--paraflow-code-scroll-offset')!==actual)
-			line.style.setProperty('--paraflow-code-scroll-offset',actual);
+		if(line.style.getPropertyValue('--paraflow-code-scroll-offset')!==actual) {
+			if(actual)line.style.setProperty('--paraflow-code-scroll-offset',actual);
+			else line.style.removeProperty('--paraflow-code-scroll-offset');
+		}
 	}
 }
 
 class CodeScrollWidget extends WidgetType {
 	private static mounted=new WeakMap<HTMLElement,{bar:HTMLElement;widget:CodeScrollWidget;release:()=>void}>();
-	constructor(readonly id: number, readonly frame: ContainerFrame | null, readonly listDepth = 0, readonly listInset?: string) {super();}
+	constructor(readonly id: number, readonly resolveFrom: (view:EditorView,id:number)=>number|undefined, readonly frame: ContainerFrame | null, readonly listDepth = 0, readonly listInset?: string) {super();}
 	private sameLayout(other: CodeScrollWidget):boolean {return this.frame?.key===other.frame?.key && this.listDepth===other.listDepth && this.listInset===other.listInset;}
 	eq(other: CodeScrollWidget): boolean {return this.id===other.id && this.sameLayout(other);}
 	updateDOM(dom:HTMLElement):boolean {
 		const mounted=CodeScrollWidget.mounted.get(dom);
 		if(!mounted || !this.sameLayout(mounted.widget))return false;
-		mounted.bar.dataset.paraflowCodeBlock=String(this.id);
+		const id=String(this.id);
+		if(mounted.bar.dataset.paraflowCodeId!==id)mounted.bar.dataset.paraflowCodeId=id;
 		mounted.widget=this;
 		return true;
 	}
 	toDOM(view: EditorView): HTMLElement {
 		const bar=createDetachedEl(view.dom.ownerDocument, 'div');
-		bar.className='paraflow-code-scroll';bar.setAttribute('data-paraflow-code-block',String(this.id));
+		bar.className='paraflow-code-scroll';bar.setAttribute('data-paraflow-code-id',String(this.id));
 		bar.style.setProperty('--paraflow-code-list-depth', String(this.listDepth));
 		if(this.listInset)bar.style.setProperty('--paraflow-code-list-inset',this.listInset);
 		bar.hidden=true;
 		bar.setAttribute('aria-label','横向滚动代码');bar.setAttribute('role','region');bar.tabIndex=0;
 		const track=createDetachedEl(view.dom.ownerDocument, 'div');track.className='paraflow-code-scroll-track';bar.append(track);
-		const scroll=()=>scrollBlock(view,Number(bar.dataset.paraflowCodeBlock),bar.scrollLeft);
+		const scroll=()=>{
+			const stableId=Number(bar.dataset.paraflowCodeId);
+			scrollBlock(view,stableId,this.resolveFrom(view,stableId),bar.scrollLeft);
+		};
 		bar.addEventListener('scroll',scroll);
 		const dom=blockWidgetShell(wrapContainerBlock(view,bar,this.frame));dom.hidden=true;
 		if(dom!==bar)dom.classList.add('paraflow-code-scroll-container');
@@ -80,37 +100,55 @@ class CodeExtentWidget extends WidgetType {
 	ignoreEvent(): boolean {return true;}
 }
 
-function decorate(state: EditorState, blocks: CodeBlock[], options: CodeBlockOptions): DecorationSet {
+const cachedBlockDecorations = new WeakMap<CodeBlock, { key: string; ranges: Range<Decoration>[] }>();
+const sharedExtentWidget = new CodeExtentWidget();
+const quoteLinePrefixPattern = /^(?:[ \t]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)*[ \t]*>/u;
+
+function decorate(state: EditorState, blocks: CodeBlock[], options: CodeBlockOptions, resolveFrom: (view:EditorView,id:number)=>number|undefined): DecorationSet {
+	if(!blocks.length)return Decoration.none;
+	const draft=state.facet(codeDraftStart);
 	const ranges: Range<Decoration>[]=[];
 	for(const block of blocks) {
-		if(block.from===state.facet(codeDraftStart))continue;
-		const frame = containerBlockFrame(state,block.from,state.doc.lineAt(block.from).to);
+		if(block.from===draft)continue;
+		const stableId=codeBlockId(block);
+		const openingLine=state.doc.lineAt(block.from);
+		const frame = quoteLinePrefixPattern.test(openingLine.text) ? containerBlockFrame(state,block.from,openingLine.to) : null;
+		const cacheKey = `${options.codeLineNumbers ? 1 : 0}:${options.codeWordWrap ? 1 : 0}:${frame?.key ?? ''}`;
+		const cached = !frame ? cachedBlockDecorations.get(block) : undefined;
+		if(cached?.key === cacheKey) {
+			ranges.push(...cached.ranges);
+			continue;
+		}
+		const blockRanges: Range<Decoration>[]=[];
 		const fencedList = !block.indented && !!block.listDepth;
 		const listInset = fencedList ? listBlockInset(Math.max(0,block.listDepth!-(frame?.rails.cards.at(-1)?.listDepth ?? 0)),block.listTask,block.listOrderedTask) : undefined;
+		const digits = options.codeLineNumbers ? String(block.lines.length).length : 0;
 		for(const line of block.lines) {
-			const attributes: Record<string,string>={'data-paraflow-code-block':String(block.from)};
+			const attributes: Record<string,string>={'data-paraflow-code-id':String(stableId)};
 			const style: string[] = [];
 			if (block.indented) style.push(`--paraflow-code-list-depth:${block.listDepth ?? 0}`);
 			if(listInset)style.push(`--paraflow-code-list-inset:${listInset}`);
 			if(options.codeLineNumbers) {
 				attributes['data-paraflow-line']=String(line.number);
-				style.push(`--paraflow-code-number-digits:${String(block.lines.length).length}`);
+				style.push(`--paraflow-code-number-digits:${digits}`);
 			}
-			attributes.style = style.join(';');
-			ranges.push(Decoration.line({class:'paraflow-code-line'+(block.indented ? ' paraflow-code-indented' +
+			if (style.length) attributes.style = style.join(';');
+			blockRanges.push(Decoration.line({class:'paraflow-code-line'+(block.indented ? ' paraflow-code-indented' +
 				(line.number === 1 ? ' paraflow-code-start' : '') + (line.number === block.lines.length ? ' paraflow-code-end' : '') : '')+
 				(fencedList ? ' paraflow-code-fenced-list' : '')+(options.codeWordWrap ? ' paraflow-code-wrap' : ''),attributes}).range(line.from));
-			const lineFrame = containerBlockFrame(state, line.from, line.to);
+			const lineFrame = frame ? containerBlockFrame(state, line.from, line.to) : null;
 			const prefixFrom = lineFrame ? projectQuoteContent(state, line.from, line.to, lineFrame.rails.cards.at(-1)!.depth)!.toSource(0) : line.from;
-			if (line.contentFrom !== undefined && prefixFrom < line.contentFrom) ranges.push(Decoration.replace({}).range(prefixFrom, line.contentFrom));
-			if(!options.codeWordWrap && line.to>(line.contentFrom??prefixFrom))ranges.push(Decoration.widget({widget:new CodeExtentWidget(),side:1}).range(line.to));
+			if (line.contentFrom !== undefined && prefixFrom < line.contentFrom) blockRanges.push(Decoration.replace({}).range(prefixFrom, line.contentFrom));
+			if(!options.codeWordWrap && line.to>(line.contentFrom??prefixFrom))blockRanges.push(Decoration.widget({widget:sharedExtentWidget,side:1}).range(line.to));
 		}
-		if(!options.codeWordWrap && block.lines.length)ranges.push(Decoration.widget({widget:new CodeScrollWidget(block.from,frame,block.listDepth,listInset),block:true,side:block.closed ? -1 : 1}).range(block.barAt));
+		if(!options.codeWordWrap && block.lines.length)blockRanges.push(Decoration.widget({widget:new CodeScrollWidget(stableId,resolveFrom,frame,block.listDepth,listInset),block:true,side:block.closed ? -1 : 1}).range(block.barAt));
+		if(!frame)cachedBlockDecorations.set(block,{key:cacheKey,ranges:blockRanges});
+		ranges.push(...blockRanges);
 	}
 	return Decoration.set(ranges,true);
 }
 
-interface BlockMeasure {id:number; lines:HTMLElement[]; width:number; offset:number; overflowing:boolean; extents:Array<{element:HTMLElement; width:number}>; frameBorders:Array<{element:HTMLElement; left:string; right:string}>; bar:HTMLElement | null}
+interface BlockMeasure {stableId:number; blockFrom:number; lines:HTMLElement[]; width:number; offset:number; overflowing:boolean; extents:Array<{element:HTMLElement; width:number}>; frameBorders:Array<{element:HTMLElement; left:string; right:string}>; bar:HTMLElement | null}
 
 function codeLineAt(block: CodeBlock, position: number): CodeBlock['lines'][number] | undefined {
 	let low=0,high=block.lines.length;
@@ -145,32 +183,91 @@ export function createCodeBlockExtension(config: {
 	loadPrism?: ()=>Promise<CodePrism>;
 }): Extension {
 	const activate=StateEffect.define<boolean>();
+	const resolveFrom=(view:EditorView,stableId:number):number|undefined=>view.state.field(field).byStableId.get(stableId)?.from;
 	const field=StateField.define({
 		create(state) {
 			const blocks=discoverCodeBlocks(state);
-			return {active:false,blocks,byId:new Map(blocks.map(block=>[block.from,block])),options:{...config.getOptions()},decorations:Decoration.none};
+			return {active:false,blocks,byId:new Map(blocks.map(block=>[block.from,block])),byStableId:new Map(blocks.map(block=>[codeBlockId(block),block])),options:{...config.getOptions()},decorations:Decoration.none,layoutDecorations:Decoration.none};
 		},
 		update(value,tr) {
+			if(tr.docChanged) {
+				recordCodeDocChange(tr.startState.doc,tr.newDoc,tr.changes);
+				recordCalloutLineage(tr);
+			}
 			const active=tr.effects.find(effect=>effect.is(activate))?.value ?? value.active;
 			const options=config.getOptions();
+			const draft=tr.state.facet(codeDraftStart);
 			const syntaxChanged=syntaxTree(tr.startState)!==syntaxTree(tr.state);
-			if(!tr.docChanged && !syntaxChanged && tr.state.facet(codeDraftStart)===tr.startState.facet(codeDraftStart) && active===value.active && options.codeLineNumbers===value.options.codeLineNumbers && options.codeWordWrap===value.options.codeWordWrap)return value;
+			const sameConfig=draft===tr.startState.facet(codeDraftStart) && active===value.active && options.codeLineNumbers===value.options.codeLineNumbers && options.codeWordWrap===value.options.codeWordWrap;
+			if(!tr.docChanged && !syntaxChanged && sameConfig)return value;
 			const blocks=tr.docChanged || syntaxChanged ? discoverCodeBlocks(tr.state) : value.blocks;
-			return {active,blocks,byId:blocks===value.blocks ? value.byId : new Map(blocks.map(block=>[block.from,block])),options:{...options},decorations:active ? decorate(tr.state,blocks,options) : Decoration.none};
+			if((blocks===value.blocks || (blocks.length===value.blocks.length && blocks.every((b,i)=>b===value.blocks[i]))) && sameConfig && (!tr.docChanged || !blocks.some(block=>quoteLinePrefixPattern.test(tr.state.doc.lineAt(block.from).text)))) {
+				return blocks===value.blocks ? value : {...value,blocks};
+			}
+			if(tr.docChanged && sameConfig && draft===null && blocks.length===value.blocks.length) {
+				let canMapDecorations=true;
+				for(let i=0;i<blocks.length;i++) {
+					const prev=value.blocks[i]!,next=blocks[i]!;
+					if(codeBlockId(prev)!==codeBlockId(next) ||
+						tr.changes.touchesRange(prev.from,prev.to) ||
+						next.from!==tr.changes.mapPos(prev.from) ||
+						!sameCodeLayout(prev,next) ||
+						quoteLinePrefixPattern.test(tr.state.doc.lineAt(next.from).text)) {
+						canMapDecorations=false;
+						break;
+					}
+				}
+				if(canMapDecorations) {
+					const decorations=active && value.decorations.size ? value.decorations.map(tr.changes) : Decoration.none;
+					const layoutDecorations=decorations.size && value.layoutDecorations.size ? value.layoutDecorations.map(tr.changes) : Decoration.none;
+					return {active,blocks,byId:new Map(blocks.map(block=>[block.from,block])),byStableId:new Map(blocks.map(block=>[codeBlockId(block),block])),options:{...options},decorations,layoutDecorations};
+				}
+			}
+			const decorations=active ? decorate(tr.state,blocks,options,resolveFrom) : Decoration.none;
+			const layoutDecorations=decorations.size ? projectLineLayout(decorations,'paraflow-code-line','padding-inline-start:var(--paraflow-code-line-padding-start)') : Decoration.none;
+			return {active,blocks,byId:blocks===value.blocks ? value.byId : new Map(blocks.map(block=>[block.from,block])),byStableId:blocks===value.blocks ? value.byStableId : new Map(blocks.map(block=>[codeBlockId(block),block])),options:{...options},decorations,layoutDecorations};
 		},
 		provide: value=>[EditorView.decorations.from(value,state=>state.decorations),
-			Prec.lowest(EditorView.decorations.from(value,state=>projectLineLayout(state.decorations,'paraflow-code-line','padding-inline-start:var(--paraflow-code-line-padding-start)')))],
+			Prec.lowest(EditorView.decorations.from(value,state=>state.layoutDecorations))],
 	});
 	return [createSharedMathParser(), createCodeParserSource(), config.loadPrism ? createCodeSyntaxColors({...config,loadPrism:config.loadPrism}) : [],createNativeDecorationOwnership(),nativeBlockOwnership.of((state,view)=>{
 		if(!config.isActive(view))return null;
-		const blocks=discoverCodeBlocks(state).filter(block=>!block.indented&&block.from!==state.facet(codeDraftStart));
-		const openings=new Set(blocks.map(block=>state.doc.lineAt(block.from).to));
-		const virtualOpenings=blocks.filter(block=>!block.lines.length).map(block=>state.doc.lineAt(block.from));
+		const allBlocks=discoverCodeBlocks(state);
+		if(!allBlocks.length)return null;
+		const draft=state.facet(codeDraftStart);
+		let hasFenced=false,hasVirtual=false,minFrom=Infinity,maxTo=-1;
+		for(let i=0;i<allBlocks.length;i++) {
+			const b=allBlocks[i]!;
+			if(b.indented || b.from===draft)continue;
+			hasFenced=true;
+			if(!b.lines.length)hasVirtual=true;
+			if(b.from<minFrom)minFrom=b.from;
+			if(b.to>maxTo)maxTo=b.to;
+		}
+		if(!hasFenced)return null;
 		return (from,to,decoration)=>{
+			if(to<minFrom || from>maxTo)return false;
 			const widget=(decoration.spec as {widget?:{toDOM:(view:EditorView)=>HTMLElement}}).widget;
 			// The native empty replacement otherwise hides the caret's font-metric glyph.
-			if(!widget&&isNativeReplacement(decoration)&&virtualOpenings.some(line=>line.from===from&&line.to===to))return true;
-			return from===to&&openings.has(from)&&!!widget&&Function.prototype.toString.call(widget.toDOM).includes('code-block-flair');
+			if(!widget) {
+				if(!hasVirtual || !isNativeReplacement(decoration))return false;
+				let lo=0,hi=allBlocks.length;
+				while(lo<hi) {const mid=(lo+hi)>>>1;if(allBlocks[mid]!.from<from)lo=mid+1;else hi=mid;}
+				for(let i=lo;i<allBlocks.length;i++) {
+					const b=allBlocks[i]!;
+					if(b.from>to)break;
+					if(b.indented || b.from===draft || b.lines.length>0)continue;
+					const line=state.doc.lineAt(b.from);
+					if(line.from===from && line.to===to)return true;
+				}
+				return false;
+			}
+			if(from!==to || !isCodeFlairWidget(widget))return false;
+			let lo=0,hi=allBlocks.length;
+			while(lo<hi) {const mid=(lo+hi)>>>1;if(allBlocks[mid]!.from<=from)lo=mid+1;else hi=mid;}
+			const candidate=lo>0 ? allBlocks[lo-1] : undefined;
+			if(!candidate || candidate.indented || candidate.from===draft || from>candidate.to)return false;
+			return state.doc.lineAt(candidate.from).to===from;
 		};
 	}),createCodeBodySelection(config.isActive),createCodeKeyboardExit(config.isActive),createCodeMarkerExtension(config.isActive,config.getOptions),field,ViewPlugin.fromClass(class {
 		private destroyed=false;
@@ -183,8 +280,18 @@ export function createCodeBlockExtension(config: {
 		private visibility: IntersectionObserver | null=null;
 		private visibilityDocument:Document | null=null;
 		private visible=true;
+		private pendingDocGeometry=false;
 		private contextChanged=():void=>this.schedule();
 		private fontsChanged=():void=>{this.naturalWidths.clear();this.schedule();};
+		private syncContextMenuAttr=(event:MouseEvent):void=>{
+			if(event.type==='mousedown' && event.button!==2)return;
+			const target=event.target as Element | null;
+			if(!target?.closest || !this.view.contentDOM.contains(target))return;
+			const widget=target.closest<HTMLElement>('.paraflow-code-heading[data-paraflow-code-id],.paraflow-code-ending[data-paraflow-code-id],.paraflow-code-scroll[data-paraflow-code-id]');
+			if(!widget)return;
+			const block=this.view.state.field(field).byStableId.get(Number(widget.dataset.paraflowCodeId));
+			if(block)widget.dataset.paraflowCodeBlock=String(block.from);
+		};
 		constructor(readonly view: EditorView) {
 			this.rendered=createRenderedContainerCodeBlocks(view.contentDOM,{isActive:()=>this.visible && config.isActive(view),getOptions:config.getOptions});
 			this.observeVisibility();
@@ -224,9 +331,13 @@ export function createCodeBlockExtension(config: {
 						mapped=false;
 						continue;
 					}
-					if(mapped && this.visible && next.to>=this.view.viewport.from && from<=this.view.viewport.to &&
-						containerBlockFrame(update.startState,block.from,update.startState.doc.lineAt(block.from).to)?.key!==
-						containerBlockFrame(update.state,from,update.state.doc.lineAt(from).to)?.key)mapped=false;
+					if(mapped && this.visible && next.to>=this.view.viewport.from && from<=this.view.viewport.to) {
+						const oldOpening=update.startState.doc.lineAt(block.from);
+						const newOpening=update.state.doc.lineAt(from);
+						const oldFrameKey=quoteLinePrefixPattern.test(oldOpening.text) ? containerBlockFrame(update.startState,block.from,oldOpening.to)?.key : undefined;
+						const newFrameKey=quoteLinePrefixPattern.test(newOpening.text) ? containerBlockFrame(update.state,from,newOpening.to)?.key : undefined;
+						if(oldFrameKey!==newFrameKey)mapped=false;
+					}
 					const width=this.naturalWidths.get(block.from),offset=scroll?.get(block.from);
 					if(width)widths.set(from,width);
 					if(offset!==undefined)positions.set(from,offset);
@@ -235,7 +346,9 @@ export function createCodeBlockExtension(config: {
 			}
 			if(before.options.codeLineNumbers!==after.options.codeLineNumbers)this.naturalWidths.clear();
 			this.rendered.refresh();
-			this.syncActivation();
+			if(config.isActive(this.view)!==after.active || !update.docChanged || update.transactions.some(tr=>tr.reconfigured || tr.effects.length>0)) {
+				this.syncActivation();
+			}
 			if(!after.active || !after.decorations.size) {
 				if(this.contextDocument)this.releaseContext();
 				return;
@@ -245,8 +358,14 @@ export function createCodeBlockExtension(config: {
 			const rowsChanged=!mapped && before!==after && (!RangeSet.eq([before.decorations],[after.decorations],from,to) ||
 				before.blocks.some(block=>block.to>=from && block.from<=to && update.changes.touchesRange(block.from,block.to)));
 			const movedHead=update.startState.selection.main.head!==update.state.selection.main.head;
+			if(update.docChanged)this.pendingDocGeometry=!rowsChanged;
+			let externalGeometry=!update.docChanged && (update.viewportChanged || update.geometryChanged);
+			if(externalGeometry && !update.viewportChanged && this.pendingDocGeometry) {
+				this.pendingDocGeometry=false;
+				externalGeometry=false;
+			}
 			// CM reports geometryChanged for every document edit, including IME preedit.
-			if(rowsChanged || update.viewportMoved || (!update.docChanged && (update.viewportChanged || update.geometryChanged)) || update.focusChanged || update.transactions.some(tr=>tr.reconfigured) ||
+			if(rowsChanged || update.viewportMoved || externalGeometry || update.focusChanged || update.transactions.some(tr=>tr.reconfigured) ||
 				(movedHead && after.active && !after.options.codeWordWrap && this.view.hasFocus && hasCodeCaret(after.blocks,update.state.selection.main.head)))this.schedule();
 		}
 		private bindContext(): boolean {
@@ -255,20 +374,37 @@ export function createCodeBlockExtension(config: {
 			if(owner===this.contextDocument && ancestors.length===this.contextAncestors.length && ancestors.every((node,index)=>node===this.contextAncestors[index]))return false;
 			this.releaseContext();this.contextDocument=owner;this.contextAncestors=ancestors;
 			const win=owner.defaultView!;
-			// CM temporarily locks content height during redraw. Only the settled style matters.
-			let contentStyle=this.view.contentDOM.style.cssText;
+			// CM temporarily locks content min-height during redraw; vertical min-height never alters code line widths.
+			const horizontalContentStyle=()=>this.view.contentDOM.style.cssText.replace(/(?:^|;\s*)min-height\s*:[^;]*/giu,'').trim();
+			const layoutClassTokens=(raw:string|null)=>(raw??'').split(/\s+/u).filter(token=>token.length>0 &&
+				token!=='cm-focused' && token!=='paraflow-composing' && token!=='paraflow-table-focus-pending' &&
+				!token.startsWith('paraflow-selection-') && !token.startsWith('paraflow-pointer-')).sort().join(' ');
+			let contentStyle=horizontalContentStyle();
 			this.contextObserver=new win.MutationObserver(records=>{
-				const current=this.view.contentDOM.style.cssText;
+				const current=horizontalContentStyle();
 				const changed=current!==contentStyle;
 				contentStyle=current;
-				if(changed || records.some(record=>record.type!=='attributes' ||
-					!(record.target===this.view.contentDOM && record.attributeName==='style') &&
-					record.oldValue!==(record.target as Element).getAttribute(record.attributeName!)))this.schedule();
+				if(changed || records.some(record=>{
+					if(record.type!=='attributes') {
+						return record.target.nodeName==='STYLE' ||
+							(record.type==='characterData' && record.target.parentNode?.nodeName==='STYLE') ||
+							[...record.addedNodes,...record.removedNodes].some(node=>node.nodeName==='STYLE' || node.nodeName==='LINK');
+					}
+					if(record.target===this.view.contentDOM && record.attributeName==='style')return false;
+					if(owner.head.contains(record.target) && record.target.nodeName!=='STYLE' && record.target.nodeName!=='LINK')return false;
+					const nextValue=(record.target as Element).getAttribute(record.attributeName!);
+					if(record.target===this.view.dom && record.attributeName==='class') {
+						return layoutClassTokens(record.oldValue)!==layoutClassTokens(nextValue);
+					}
+					return record.oldValue!==nextValue;
+				}))this.schedule();
 			});
 			this.contextObserver.observe(owner.head,{childList:true,subtree:true,characterData:true,attributes:true,attributeOldValue:true});
 			for(const node of ancestors)this.contextObserver.observe(node,{attributes:true,attributeFilter:['class','style'],attributeOldValue:true});
 			for(const node of [this.view.contentDOM,this.view.scrollDOM])this.contextObserver.observe(node,{attributes:true,attributeFilter:['class','style'],attributeOldValue:true});
 			win.addEventListener('resize',this.contextChanged);
+			win.addEventListener('mousedown',this.syncContextMenuAttr,true);
+			win.addEventListener('contextmenu',this.syncContextMenuAttr,true);
 			win.visualViewport?.addEventListener('resize',this.contextChanged);
 			owner.fonts?.addEventListener('loadingdone',this.fontsChanged);
 			this.schedule();
@@ -278,6 +414,8 @@ export function createCodeBlockExtension(config: {
 			this.contextObserver?.disconnect();
 			const win=this.contextDocument?.defaultView;
 			win?.removeEventListener('resize',this.contextChanged);
+			win?.removeEventListener('mousedown',this.syncContextMenuAttr,true);
+			win?.removeEventListener('contextmenu',this.syncContextMenuAttr,true);
 			win?.visualViewport?.removeEventListener('resize',this.contextChanged);
 			this.contextDocument?.fonts?.removeEventListener('loadingdone',this.fontsChanged);
 			this.contextDocument=null;this.contextAncestors=[];this.contextObserver=null;
@@ -294,9 +432,11 @@ export function createCodeBlockExtension(config: {
 			}
 		}
 		private schedule(): void {
-			if(this.destroyed || !this.visible || !this.contextDocument)return;
-			const {from,to}=this.view.viewport;
-			if(!this.view.state.field(field).blocks.some(block=>block.lines.length && block.to>=from && block.from<=to))return;
+			if(this.destroyed || !this.visible || !this.contextDocument || !this.view.dom.isConnected)return;
+			const blocks=this.view.state.field(field).blocks;
+			if(!blocks.length)return;
+			if(!this.view.visibleRanges.some(({from,to})=>blocks.some(block=>block.lines.length && block.to>=from && block.from<=to)))return;
+			this.pendingDocGeometry=false;
 			this.view.requestMeasure({key:this,read:view=>this.measure(view),write:measurements=>{
 				if(this.destroyed)return;
 				let insetChanged=false;
@@ -319,9 +459,9 @@ export function createCodeBlockExtension(config: {
 						const track=entry.bar.firstElementChild as HTMLElement;
 						const width=`${entry.width}px`;
 						if(track.style.width!==width)track.style.width=width;
-						entry.bar.scrollLeft=entry.offset;
+						if(entry.bar.scrollLeft!==entry.offset)entry.bar.scrollLeft=entry.offset;
 					}
-					scrollBlock(this.view,entry.id,entry.offset,entry.lines);
+					scrollBlock(this.view,entry.stableId,entry.blockFrom,entry.offset,entry.lines);
 				}
 				if(insetChanged)this.schedule();
 			}});
@@ -333,18 +473,19 @@ export function createCodeBlockExtension(config: {
 			if(!state.active || !state.decorations.size)return [];
 			const result: BlockMeasure[]=[];
 			const mounted=new Map<number,HTMLElement[]>();
-			for(const line of view.contentDOM.querySelectorAll<HTMLElement>('.paraflow-code-line[data-paraflow-code-block]')) {
-				const id=Number(line.dataset.paraflowCodeBlock);
+			for(const line of view.contentDOM.querySelectorAll<HTMLElement>('.paraflow-code-line[data-paraflow-code-id]')) {
+				const id=Number(line.dataset.paraflowCodeId);
 				const lines=mounted.get(id);if(lines)lines.push(line);else mounted.set(id,[line]);
 			}
 			const bars=new Map<number,HTMLElement>();
-			if(mounted.size)for(const bar of view.contentDOM.querySelectorAll<HTMLElement>('.paraflow-code-scroll[data-paraflow-code-block]'))bars.set(Number(bar.dataset.paraflowCodeBlock),bar);
-			for(const [id,mountedLines] of mounted) {
-				const block=state.byId.get(id)!;
+			if(mounted.size)for(const bar of view.contentDOM.querySelectorAll<HTMLElement>('.paraflow-code-scroll[data-paraflow-code-id]'))bars.set(Number(bar.dataset.paraflowCodeId),bar);
+			for(const [stableId,mountedLines] of mounted) {
+				const block=state.byStableId.get(stableId);
+				if(!block)continue;
 				// Hidden editors have no layout width; retain their last valid overflow geometry.
 				const lines=mountedLines.filter(line=>line.clientWidth>0);
 				if(!lines.length)continue;
-				const bar=bars.get(id) ?? null;
+				const bar=bars.get(stableId) ?? null;
 				const style=view.dom.ownerDocument.defaultView!.getComputedStyle(lines[0]!);
 				// Container frames are painted outside layout; reserve their actual themed borders.
 				const frameBorders=lines.filter(line=>line.classList.contains('paraflow-callout-line')).map(element=>{
@@ -383,7 +524,7 @@ export function createCodeBlockExtension(config: {
 						else if(caret.right>rect.right-8)offset=Math.min(maximum,offset+caret.right-rect.right+8);
 					}
 				}
-				result.push({id:block.from,lines:mountedLines,width,offset,overflowing:maximum>0,extents:extents.map(extent=>({element:extent.element,width:width-extent.natural})),frameBorders,bar});
+				result.push({stableId,blockFrom:block.from,lines:mountedLines,width,offset,overflowing:maximum>0,extents:extents.map(extent=>({element:extent.element,width:width-extent.natural})),frameBorders,bar});
 			}
 			return result;
 		}

@@ -2,6 +2,7 @@ import { EditorSelection, Prec, type EditorState, type Extension } from '@codemi
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { parser } from '@lezer/markdown';
 import { discoverMath } from './math/syntax.js';
+import { markdownText, sourceMarkdownTreeFromDoc } from './runtime/source-markdown.js';
 import type { PasteMode } from '../enhancement-settings.js';
 
 const commandModes = new WeakMap<Event, PasteMode>();
@@ -12,8 +13,8 @@ type ClipboardWindow = Window & { DataTransfer: typeof DataTransfer; File: typeo
 /** Complete a newly pasted fence without changing the clipboard or existing source. */
 export function closePastedCodeFences(state: EditorState, text: string): string {
 	const { from, to } = state.selection.main;
-	const source = state.doc.toString();
-	const original = parser.parse(source);
+	const source = markdownText(state.doc);
+	const original = sourceMarkdownTreeFromDoc(state.doc);
 	let rawContext = false;
 	original.iterate({ enter(node) {
 		if (['FencedCode', 'CodeBlock', 'HTMLBlock'].includes(node.name) && node.from < from && from < node.to) rawContext = true;

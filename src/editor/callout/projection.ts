@@ -1,7 +1,8 @@
+import { isSingleLineBlockStructureStable, markdownText } from '../runtime/source-markdown.js';
 import { sameExitGaps } from '../structured-list/empty-exit-rhythm.js';
 import { pendingMath, pendingMathAt, pendingMathRanges, type PendingMathRange } from '../math/candidate-ranges.js';
 import { defineLanguageFacet, ensureSyntaxTree, Language, languageDataProp, syntaxTree } from '@codemirror/language';
-import { EditorSelection, EditorState, Facet, StateField, type Text } from '@codemirror/state';
+import { EditorSelection, EditorState, Facet, Prec, StateField, type ChangeDesc, type Extension, type Text, type Transaction } from '@codemirror/state';
 import type { SyntaxNode, Tree } from '@lezer/common';
 import { GFM, parser } from '@lezer/markdown';
 import { paragraphProjectionField } from '../paragraph/projection.js';
@@ -9,7 +10,7 @@ import {emptyBodies,emptyBodyState,createdBodyOwnership,createdBodyOwnershipStat
 import { containerListGrammar, metadataGrammar, nativeInlineGrammarFor } from '../markdown-grammar.js';
 import { hasNativeOwnership } from './syntax.js';
 import { mathSyntaxTree } from '../math/semantic-tree.js';
-import { mathRangeIndex } from '../math/syntax.js';
+import { acceptedMath, mathRangeIndex } from '../math/syntax.js';
 import { mathQuotePrefix } from '../math/quote-prefix.js';
 import { quoteDraftMasks, maskQuoteDraftSource } from './quote-draft.js';
 import { scanMathRanges } from '../math/range-scanner.js';
@@ -21,6 +22,100 @@ import {bodyTabParser} from './body-tab-parser.js';
 import { containerBodyContext, sameContainerBody } from './source-context.js';
 import { detailsMarkdownSource, detailsSourceMasks } from '../rendered-blocks/details-source.js';
 export {quotePrefix} from './prefix.js';
+
+export interface CalloutDocLineage {
+	readonly prevDoc: Text;
+	readonly prevState: EditorState;
+	readonly changes: ChangeDesc;
+	readonly plainSingleLineChars: boolean;
+}
+
+interface StoredCalloutDocLineage {
+	readonly prevDocRef: WeakRef<Text>;
+	readonly prevStateRef: WeakRef<EditorState>;
+	readonly changes: ChangeDesc;
+	readonly plainSingleLineChars: boolean;
+}
+
+const structuralEditChars = /[\n>`~$<\t]/u;
+const docLineage = new WeakMap<Text, StoredCalloutDocLineage>();
+
+function hasOnlyPlainSingleLineChanges(prevDoc: Text, newDoc: Text, changes: ChangeDesc): boolean {
+	let safe = true;
+	changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+		if (!safe) return;
+		const oldSlice = fromA < toA ? prevDoc.sliceString(fromA, toA) : '';
+		const newSlice = fromB < toB ? newDoc.sliceString(fromB, toB) : '';
+		if (structuralEditChars.test(oldSlice) || structuralEditChars.test(newSlice)) { safe = false; return; }
+		const oldLine = prevDoc.lineAt(fromA);
+		const newLine = newDoc.lineAt(fromB);
+		if (toA > oldLine.to || toB > newLine.to) safe = false;
+	});
+	return safe;
+}
+
+export function isPlainSingleLineCalloutTransaction(transaction: Transaction): boolean {
+	if (!transaction.docChanged) return true;
+	if (transaction.startState.facet(codeDraft) !== transaction.state.facet(codeDraft)) return false;
+	if (transaction.startState.facet(quoteDraftMasks).length > 0 || transaction.state.facet(quoteDraftMasks).length > 0) return false;
+	return hasOnlyPlainSingleLineChanges(transaction.startState.doc, transaction.newDoc, transaction.changes);
+}
+
+/** Record doc lineage without evaluating transaction.state or pinning predecessor states. */
+export function recordCalloutLineage(transaction: Transaction): void {
+	if (!transaction.docChanged || docLineage.has(transaction.newDoc)) return;
+	docLineage.delete(transaction.startState.doc);
+	docLineage.set(transaction.newDoc, {
+		prevDocRef: new WeakRef(transaction.startState.doc),
+		prevStateRef: new WeakRef(transaction.startState),
+		changes: transaction.changes,
+		plainSingleLineChars: hasOnlyPlainSingleLineChanges(transaction.startState.doc, transaction.newDoc, transaction.changes),
+	});
+}
+
+export const calloutLineageExtension: Extension = Prec.highest(EditorState.transactionFilter.of(transaction => {
+	recordCalloutLineage(transaction);
+	return transaction;
+}));
+
+export function getCalloutLineage(doc: Text): CalloutDocLineage | undefined {
+	const stored = docLineage.get(doc);
+	if (!stored) return undefined;
+	const prevDoc = stored.prevDocRef.deref();
+	const prevState = stored.prevStateRef.deref();
+	if (!prevDoc || !prevState) {
+		docLineage.delete(doc);
+		return undefined;
+	}
+	return {
+		prevDoc,
+		prevState,
+		changes: stored.changes,
+		plainSingleLineChars: stored.plainSingleLineChars,
+	};
+}
+
+export function isPlainSingleLineLineage(state: EditorState, lineage: CalloutDocLineage): boolean {
+	return lineage.plainSingleLineChars &&
+		lineage.prevState.facet(codeDraft) === state.facet(codeDraft) &&
+		lineage.prevState.facet(quoteDraftMasks).length === 0 &&
+		state.facet(quoteDraftMasks).length === 0;
+}
+
+export interface ProvenQuoteContainerSpan {
+	readonly from: number;
+	readonly to: number;
+	readonly depth: number;
+}
+
+type ProvenContainersResolver = (state: EditorState) => readonly ProvenQuoteContainerSpan[] | null;
+function provenResolverStore(): { current?: ProvenContainersResolver } {
+	const fn = provenResolverStore as unknown as { box?: { current?: ProvenContainersResolver } };
+	return fn.box ??= {};
+}
+export function registerProvenContainersResolver(resolver: ProvenContainersResolver): void {
+	provenResolverStore().current = resolver;
+}
 
 const languageData = defineLanguageFacet();
 const grammar = parser.configure([GFM, containerListGrammar, {
@@ -64,26 +159,85 @@ interface BodyCandidate {
 	readonly depth: number;
 	readonly rowFrom: number;
 	readonly rowTo: number;
+	readonly lines: readonly ProjectedLine[];
+	readonly pureFastReuse: boolean;
+	readonly hadAcceptedMath: boolean;
 	readonly inputs: BodyInputs;
 	readonly state: EditorState;
 }
 const bodyKey = (from: number, to: number, depth: number): string => `${from}:${to}:${depth}`;
 
+function hasStableSingleLineChanges(prevDoc: Text, newDoc: Text, changes: ChangeDesc): boolean {
+	let minFromA = Infinity, maxToA = -1, minFromB = Infinity, maxToB = -1;
+	changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+		if (fromA < minFromA) minFromA = fromA;
+		if (toA > maxToA) maxToA = toA;
+		if (fromB < minFromB) minFromB = fromB;
+		if (toB > maxToB) maxToB = toB;
+	});
+	if (minFromA > maxToA) return true;
+	return isSingleLineBlockStructureStable(prevDoc, newDoc, minFromA, maxToA, minFromB, maxToB);
+}
+
 /** Retain only requested, untouched bodies; global source mappings are rebuilt by each caller. */
 export const quoteContentReuse = StateField.define<Map<string, BodyCandidate>>({
 	create: () => new Map(),
 	update(value, transaction) {
+		recordCalloutLineage(transaction);
 		if (!transaction.docChanged) return value;
+		const plain = isPlainSingleLineCalloutTransaction(transaction) &&
+			hasStableSingleLineChanges(transaction.startState.doc, transaction.newDoc, transaction.changes);
 		const mapped = new Map<string, BodyCandidate>();
 		for (const candidate of value.values()) {
 			if (transaction.changes.touchesRange(candidate.rowFrom, candidate.rowTo)) continue;
 			const from = transaction.changes.mapPos(candidate.from, 1), to = transaction.changes.mapPos(candidate.to, -1);
-			mapped.set(bodyKey(from, to, candidate.depth), {...candidate, from, to,
-				rowFrom: transaction.changes.mapPos(candidate.rowFrom, 1), rowTo: transaction.changes.mapPos(candidate.rowTo, -1)});
+			const rowFrom = transaction.changes.mapPos(candidate.rowFrom, 1), rowTo = transaction.changes.mapPos(candidate.rowTo, -1);
+			mapped.set(bodyKey(from, to, candidate.depth), {
+				...candidate,
+				from,
+				to,
+				rowFrom,
+				rowTo,
+				pureFastReuse: candidate.pureFastReuse && plain &&
+					to - from === candidate.to - candidate.from &&
+					rowTo - rowFrom === candidate.rowTo - candidate.rowFrom,
+			});
 		}
 		return mapped;
 	},
 });
+
+function getParagraphTabs(state: EditorState): readonly number[] {
+	let tabs = paragraphTabs.get(state.doc);
+	if (tabs) return tabs;
+	const lineage = getCalloutLineage(state.doc);
+	if (lineage && isPlainSingleLineLineage(state, lineage) &&
+		hasStableSingleLineChanges(lineage.prevDoc, state.doc, lineage.changes)) {
+		const prevTabs = paragraphTabs.get(lineage.prevDoc);
+		if (prevTabs) {
+			if (prevTabs.length === 0) {
+				paragraphTabs.set(state.doc, prevTabs);
+				return prevTabs;
+			}
+			let touchesTabLine = false;
+			let firstChange = Infinity;
+			lineage.changes.iterChangedRanges((fromA) => {
+				if (fromA < firstChange) firstChange = fromA;
+				const line = lineage.prevDoc.lineAt(fromA);
+				if (prevTabs.some(at => line.from <= at && at <= line.to)) touchesTabLine = true;
+			});
+			if (!touchesTabLine) {
+				tabs = prevTabs.map(at => at < firstChange ? at : lineage.changes.mapPos(at, 1));
+				paragraphTabs.set(state.doc, tabs);
+				return tabs;
+			}
+		}
+	}
+	const found = quotedTabStarts(markdownText(state.doc));
+	tabs = [...found.paragraphs, ...found.blocks].sort((a, b) => a - b);
+	paragraphTabs.set(state.doc, tabs);
+	return tabs;
+}
 
 function sameBodyInputs(a: BodyInputs, b: BodyInputs): boolean {
 	const numbers = (left: readonly number[], right: readonly number[]) => left.length === right.length && left.every((value, index) => value === right[index]);
@@ -129,18 +283,59 @@ export function projectQuoteContent(state: EditorState, from: number, to: number
 	return projection;
 }
 
+function tryFastReuseCandidate(
+	state: EditorState,
+	candidates: Map<string, BodyCandidate> | undefined,
+	key: string,
+	from: number,
+	to: number,
+): CalloutProjection | null {
+	const candidate = candidates?.get(key);
+	if (!candidate || !candidate.pureFastReuse || candidate.hadAcceptedMath || candidate.lines.length === 0) return null;
+	const { inputs, rowFrom, rowTo } = candidate;
+	if (inputs.pending.length || inputs.draft !== null || inputs.quotes.length || inputs.tabs.length || inputs.empty.length || inputs.created.length) return null;
+	if (state.facet(acceptedMath).some(m => m.from <= to && m.to >= from)) return null;
+	if (pendingMathRanges(state).some(r => r.from <= to && r.to >= from)) return null;
+	const sourceDraft = state.facet(codeDraft);
+	if (sourceDraft && from <= sourceDraft.from && sourceDraft.from <= to) return null;
+	if (state.facet(quoteDraftMasks).some(r => from <= r.from && r.to <= to)) return null;
+	if (getParagraphTabs(state).some(at => from <= at && at <= to)) return null;
+	if (emptyBodies(state).some(a => rowFrom <= a && a <= rowTo)) return null;
+	if (createdBodyOwnership(state).some(b => rowFrom <= b.lineFrom && b.lineFrom <= rowTo)) return null;
+	const delta = rowFrom - candidate.lines[0]!.from;
+	const lines = delta === 0 ? candidate.lines : candidate.lines.map(l => ({ ...l, from: l.from + delta }));
+	if (delta !== 0) candidates!.set(key, { ...candidate, lines });
+	const parsed = candidate.state;
+	return {
+		depth: candidate.depth,
+		end: to,
+		lines,
+		state: parsed,
+		toSource(position) {
+			const line = parsed.doc.lineAt(position);
+			const projected = lines[line.number - 1]!;
+			return projected.from + projected.prefix.length + position - line.from;
+		},
+	};
+}
+
 function buildQuoteContent(state: EditorState, from: number, to: number, depth: number): CalloutProjection | null {
 	if (from > to) return null;
+	const candidates = state.field(quoteContentReuse, false), key = bodyKey(from, to, depth);
+	const reused = tryFastReuseCandidate(state, candidates, key, from, to);
+	if (reused) return reused;
 	const first = state.doc.lineAt(from).number;
 	const last = state.doc.lineAt(to).number;
 	const lines: ProjectedLine[] = [];
 	let virtualFrom = 0;
+	let hadLazyLine = false;
 	for (let number = first; number <= last; number += 1) {
 		const line = state.doc.line(number);
 		let prefix = mathQuotePrefix(state, line.from, depth);
 		if (prefix === null) {
-			const container = containerAt(state, line.from);
-			if (!container || quoteDepth(container) < depth) return null;
+			hadLazyLine = true;
+			const container = containerSpanAt(state, line.from);
+			if (!container || container.depth < depth) return null;
 			// A parser-proven lazy continuation may omit some or all ancestor markers.
 			for (let partial = depth - 1; partial >= 0 && prefix === null; partial -= 1) prefix = quotePrefix(line.text, partial);
 		}
@@ -168,8 +363,7 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
 		const line = projectedLineAt(lines,range.from)!;
 		return range.from < line.from + line.prefix.length ? [] : [{ from: toVirtual(range.from), to: toVirtual(range.to) }];
 	});
-	let tabs=paragraphTabs.get(state.doc);
-	if(!tabs){const found=quotedTabStarts(state.sliceDoc());tabs=[...found.paragraphs,...found.blocks].sort((a,b)=>a-b);paragraphTabs.set(state.doc,tabs);}
+	const tabs = getParagraphTabs(state);
 	const tabMasks=tabs.filter(at=>from<=at&&at<=to).map(at=>({from:toVirtual(at),to:toVirtual(at)+1,fill:' ' as const}));
 	const byStart = new Map(lines.map(line => [line.from, line]));
 	const created = createdBodyOwnership(state).flatMap(body => {
@@ -182,12 +376,12 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
                 ownerFrom:owner?.virtualFrom??null,ownerPrefix:owner?body.ownerPrefix.slice(owner.prefix.length):''}];
         });
 	const inputs: BodyInputs = {source, pending, draft, quotes, tabs: tabMasks.map(mask => mask.from), empty: drafts, created};
-	const candidates = state.field(quoteContentReuse, false), key = bodyKey(from, to, depth), candidate = candidates?.get(key);
+	const candidate = candidates?.get(key);
 	let parsed: EditorState;
 	if (candidate && sameBodyInputs(candidate.inputs, inputs)) parsed = candidate.state;
 	else {
 		const masks = [...codeDraftMask(source, draft), ...quotes,...tabMasks, ...detailsSourceMasks(source)].sort((a, b) => a.from - b.from);
-		const normalized = maskCodeSource(source, masks);
+		const normalized = masks.length ? maskCodeSource(source, masks) : source;
 		const projectedLanguage = new Language(languageData, bodyTabParser(codeDraftParser(grammar.configure(nativeInlineGrammarFor(scanMathRanges(normalized).expressions, pending)), masks),inputs.tabs), [], 'paraflow-callout-content');
 		const virtual = EditorState.create({ doc: source, extensions: [projectedLanguage,projectedContent.of(true),pendingMath.of(pending),codeDraft.of(draft),quoteDraftMasks.of(quotes),
 			emptyBodyState.init(()=>drafts),createdBodyOwnershipState.init(()=>created),paragraphProjectionField] });
@@ -195,7 +389,20 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
 		// Publish the completed parse context before consumers read syntaxTree(state).
 		parsed = virtual.update({}).state;
 	}
-	candidates?.set(key, {from, to, depth, rowFrom: state.doc.line(first).from, rowTo: state.doc.line(last).to, inputs, state: parsed});
+	const rowFrom = state.doc.line(first).from, rowTo = state.doc.line(last).to;
+	const hadAcceptedMath = state.facet(acceptedMath).some(m => m.from <= to && m.to >= from) || source.includes('$$');
+	candidates?.set(key, {
+		from,
+		to,
+		depth,
+		rowFrom,
+		rowTo,
+		lines,
+		pureFastReuse: !hadLazyLine && !hadAcceptedMath,
+		hadAcceptedMath,
+		inputs,
+		state: parsed,
+	});
 	return {
 		depth, end: to, lines, state: parsed,
 		toSource(position) {
@@ -214,10 +421,9 @@ function quoteDepth(node: SyntaxNode): number {
 	return depth;
 }
 
-function isCallout(node: SyntaxNode, state: EditorState): boolean {
-	if (node.name !== 'Blockquote') return false;
-	const text = state.doc.lineAt(node.from).text;
-	const prefix = quotePrefix(text, quoteDepth(node));
+function isCalloutHeaderAt(state: EditorState, lineFrom: number, depth: number): boolean {
+	const text = state.doc.lineAt(lineFrom).text;
+	const prefix = quotePrefix(text, depth);
 	return prefix !== null && /^\[![^\]\r\n]+\][+-]?(?:\s|$)/u.test(text.slice(prefix.length));
 }
 
@@ -230,14 +436,40 @@ export function contentSyntaxTree(state: EditorState): Tree {
 export function documentContentTree(state: EditorState, pending: readonly PendingMathRange[] = []): Tree {
 	const draft = state.facet(codeDraft), quotes = state.facet(quoteDraftMasks), cached = trees.get(state.doc);
 	if (cached && (cached.ranges === pending || !cached.ranges.length && !pending.length) && cached.draft === draft && cached.quotes === quotes) return cached.tree;
-	const source = state.doc.toString();
-	const tree = documentGrammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions, pending)).parse(detailsMarkdownSource(maskQuoteDraftSource(maskCodeSource(source, codeDraftMask(source, draft)), quotes)));
+	const source = markdownText(state.doc);
+	const codeMasks = draft ? codeDraftMask(source, draft) : [];
+	let masked = codeMasks.length ? maskCodeSource(source, codeMasks) : source;
+	if (quotes.length) masked = maskQuoteDraftSource(masked, quotes);
+	if (/<details\b/iu.test(masked)) masked = detailsMarkdownSource(masked);
+	const tree = documentGrammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions, pending)).parse(masked);
 	trees.set(state.doc, { ranges: pending, draft, quotes, tree });
 	return tree;
 }
 
-function containerAt(state: EditorState, position: number): SyntaxNode | null {
+function quoteMarkOffsetOnFirstLine(state: EditorState, cardFrom: number, depth: number): number {
+	const line = state.doc.lineAt(cardFrom);
+	const outer = depth > 1 ? quotePrefix(line.text, depth - 1) : '';
+	if (outer === null) return cardFrom;
+	const markerIndex = line.text.indexOf('>', outer.length);
+	return markerIndex < 0 ? cardFrom : line.from + markerIndex;
+}
+
+function containerSpanAt(state: EditorState, position: number): { from: number; to: number; depth: number; callout: boolean } | null {
 	if (!hasQuoteMarker(state.doc)) return null;
+	const resolver = provenResolverStore().current;
+	if (!state.facet(projectedContent) && pendingMathRanges(state).length === 0 && resolver) {
+		const spans = resolver(state);
+		if (spans) {
+			let best: ProvenQuoteContainerSpan | null = null;
+			for (const span of spans) {
+				if (span.from > position) break;
+				if (span.to >= position && (!best || span.depth >= best.depth)) {
+					if (position >= quoteMarkOffsetOnFirstLine(state, span.from, span.depth)) best = span;
+				}
+			}
+			return best ? { from: best.from, to: best.to, depth: best.depth, callout: isCalloutHeaderAt(state, best.from, best.depth) } : null;
+		}
+	}
 	const tree = contentSyntaxTree(state);
 	const candidate: { node: SyntaxNode | null } = { node: null };
 	tree.iterate({ from: position, to: position, enter(node) {
@@ -249,25 +481,45 @@ function containerAt(state: EditorState, position: number): SyntaxNode | null {
 	for (let node: SyntaxNode | null = candidate.node; node; node = node.parent) {
 		if (node.name === 'ListItem' && state.doc.lineAt(node.from).number === state.doc.lineAt(candidate.node.from).number) return null;
 	}
-	return candidate.node;
+	const depth = quoteDepth(candidate.node);
+	return {
+		from: candidate.node.from,
+		to: candidate.node.to,
+		depth,
+		callout: isCalloutHeaderAt(state, candidate.node.from, depth),
+	};
 }
 
 const quoteMarkers = new WeakMap<Text, boolean>();
 export function hasQuoteMarker(doc: Text): boolean {
 	let found = quoteMarkers.get(doc);
-	if (found === undefined) {
-		found = doc.toString().includes('>');
-		quoteMarkers.set(doc, found);
+	if (found !== undefined) return found;
+	const lineage = getCalloutLineage(doc);
+	if (lineage) {
+		const prev = quoteMarkers.get(lineage.prevDoc);
+		if (prev !== undefined && lineage.plainSingleLineChars) {
+			quoteMarkers.set(doc, prev);
+			return prev;
+		}
 	}
+	found = false;
+	const iter = doc.iter();
+	while (!iter.next().done) {
+		if (iter.value.includes('>')) {
+			found = true;
+			break;
+		}
+	}
+	quoteMarkers.set(doc, found);
 	return found;
 }
 
 /** Only the proven quote container is projected; native syntax and geometry stay intact. */
 export function projectCallout(state: EditorState, selection = state.selection.main): CalloutProjection | null {
-	const container = containerAt(state, selection.head);
+	const container = containerSpanAt(state, selection.head);
 	if (!container) return null;
-	const depth = quoteDepth(container);
-	const first = state.doc.lineAt(container.from).number + (isCallout(container, state) ? 1 : 0);
+	const depth = container.depth;
+	const first = state.doc.lineAt(container.from).number + (container.callout ? 1 : 0);
 	const last = state.doc.lineAt(container.to).number;
 	if (first > last) return null;
 	const projection = projectQuoteContent(state, state.doc.line(first).from, state.doc.line(last).to, depth);

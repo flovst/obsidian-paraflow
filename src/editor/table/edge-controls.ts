@@ -14,10 +14,22 @@ function observeHost(host:HTMLElement,root:HTMLElement,control:TableEdgeControls
   const schedule=()=>{if(state.frame!==null)return;state.frame=win.requestAnimationFrame(()=>{state.frame=null;for(const item of state.controls)item.position();});};
   state.resize=win.ResizeObserver?new win.ResizeObserver(schedule):null;
   // A preceding block can move the table while the content's minimum height stays unchanged.
-  const observe=()=>{state.resize?.disconnect();state.resize?.observe(host);if(content){state.resize?.observe(content);for(const child of content.children)state.resize?.observe(child);}};
-  observe();
-  if(content){state.children=new win.MutationObserver(()=>{observe();schedule();});state.children.observe(content,{childList:true});}
-  hosts.set(host,state);host.classList.add('paraflow-table-edge-host');
+  state.resize?.observe(host);
+  if(content){
+   state.resize?.observe(content);
+   for(const child of content.children)state.resize?.observe(child);
+   state.children=new win.MutationObserver(records=>{
+    let changed=false;
+    for(let i=0;i<records.length;i++){
+     const r=records[i]!;
+     for(let j=0;j<r.removedNodes.length;j++){const n=r.removedNodes[j]!;if(n.nodeType===1){state.resize?.unobserve(n as Element);changed=true;}}
+     for(let j=0;j<r.addedNodes.length;j++){const n=r.addedNodes[j]!;if(n.nodeType===1){state.resize?.observe(n as Element);changed=true;}}
+    }
+    if(changed)schedule();
+   });
+   state.children.observe(content,{childList:true});
+  }
+  hosts.set(host,state);if(!host.classList.contains('paraflow-table-edge-host'))host.classList.add('paraflow-table-edge-host');
  }
  entry.controls.add(control);
 }
@@ -62,7 +74,7 @@ export class TableEdgeControls {
  position=():void=>{
   const table=this.widget.querySelector('table');
   if(table!==this.table){this.table=table;this.resize?.disconnect();if(table){this.resize?.observe(table);this.resize?.observe(this.widget);}}
-  if(!table||!this.widget.isConnected||!this.isActive()){this.row.hidden=this.column.hidden=true;return;}
+  if(!table||!this.widget.isConnected||!this.isActive()){if(!this.row.hidden)this.row.hidden=true;if(!this.column.hidden)this.column.hidden=true;return;}
   const win=this.document.defaultView!,box=table.getBoundingClientRect(),widget=this.widget.getBoundingClientRect();
   const viewport=this.host.getBoundingClientRect(),scale=this.host.offsetWidth?viewport.width/this.host.offsetWidth:1;
   const edge=(Number.parseFloat(win.getComputedStyle(table).fontSize)||16)*.35*(table.offsetWidth?box.width/table.offsetWidth:1);
@@ -75,13 +87,15 @@ export class TableEdgeControls {
   }
   const place=(element:HTMLElement,x1:number,y1:number,x2:number,y2:number)=>{
    x1=Math.max(x1,viewport.left);x2=Math.min(x2,viewport.right);y1=Math.max(y1,top);y2=Math.min(y2,bottom);
-   element.hidden=!box.width||!box.height||x2<=x1||y2<=y1;
+   const nextHidden=!box.width||!box.height||x2<=x1||y2<=y1;
+   if(element.hidden!==nextHidden)element.hidden=nextHidden;
+   if(nextHidden)return;
    const coordinates={left:`${(x1-viewport.left)/scale-this.host.clientLeft+this.host.scrollLeft}px`,top:`${(y1-viewport.top)/scale-this.host.clientTop+this.host.scrollTop}px`,width:`${Math.max(0,x2-x1)/scale}px`,height:`${Math.max(0,y2-y1)/scale}px`};
    for(const [property,value] of Object.entries(coordinates))if(element.style.getPropertyValue(property)!==value)element.style.setProperty(property,value);
   };
   place(this.column,Math.max(box.left,clipLeft),box.top-edge,Math.min(box.right,clipRight),box.top+edge);
   place(this.row,box.left-edge,box.top,box.left+edge,box.bottom);
-  if(box.left<clipLeft)this.row.hidden=true;
+  if(box.left<clipLeft&&!this.row.hidden)this.row.hidden=true;
  };
  destroy():void {if(!controls.delete(this))return;this.resize?.disconnect();if(this.frame!==null)this.document.defaultView!.cancelAnimationFrame(this.frame);this.frame=null;this.document.removeEventListener('scroll',this.position,true);this.document.removeEventListener('contextmenu',this.contextMenu,true);this.document.defaultView!.removeEventListener('resize',this.position);for(const element of [this.row,this.column]){owners.delete(element);widgets.delete(element);element.remove();}releaseHost(this.host,this);}
 }

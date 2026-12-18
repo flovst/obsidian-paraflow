@@ -24,7 +24,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 .cm-editor .cm-tooltip-below:is(.paraflow-math-tooltip, .paraflow-footnote-tooltip-host) .cm-tooltip-arrow { top: -4px; }
 .cm-editor .cm-tooltip-below:is(.paraflow-math-tooltip, .paraflow-footnote-tooltip-host) .cm-tooltip-arrow::before { border-bottom-width: 4px; }
 
-.markdown-source-view.mod-cm6.is-live-preview:not(:is(.cm-table-widget *)),
+:where(.markdown-source-view).mod-cm6.is-live-preview:not(.cm-table-widget .markdown-source-view),
 .markdown-reading-view {
 	--paraflow-source-color: color-mix(in srgb, var(--text-faint) 80%, var(--background-primary));
 	--paraflow-surface-color: var(--background-secondary);
@@ -39,7 +39,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 }
 
 /* Keep replacement buffers inside the heading line box without removing caret anchors. */
-.markdown-source-view.mod-cm6.is-live-preview:not(.markdown-embed *):not(.cm-table-widget *)
+:where(.markdown-source-view.mod-cm6).is-live-preview:not(.markdown-embed .markdown-source-view):not(.cm-table-widget .markdown-source-view)
 	> .cm-editor.paraflow-headings-active
 	> .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content
 	> .paraflow-heading-line > img.cm-widgetBuffer {
@@ -113,7 +113,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	width: 1em;
 	height: 1em;
 }
-.markdown-reading-view .paraflow-display-callout .callout-content p:not(:is(li *, .markdown-embed *)) {
+.markdown-reading-view .paraflow-display-callout .callout-content :where(p):not(li p, .markdown-embed p) {
 	line-height: var(--paraflow-line-height, 1.6);
 }
 :is(.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-callout-active .cm-callout,
@@ -131,7 +131,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	margin-block-start: var(--paraflow-callout-gap, calc(.8 * var(--font-text-size, 1rem)));
 }
 :is(.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-callout-active .cm-callout blockquote,
-	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed *) {
+	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed blockquote) {
 	border: 0;
 	position: relative;
 	margin-inline: 0;
@@ -142,7 +142,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	font-style: var(--paraflow-quote-font-style, normal);
 }
 :is(.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-callout-active .cm-callout blockquote,
-	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed *)::before {
+	.markdown-reading-view blockquote.paraflow-display-quote):not(.markdown-embed blockquote)::before {
 	content: '';
 	position: absolute;
 	inset-block: 0;
@@ -167,7 +167,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	line-height: var(--paraflow-list-line-height, var(--paraflow-line-height, 1.6));
 }
 /* Callouts are excluded from imported paragraph CSS; restore their shared list rhythm. */
-.markdown-reading-view .paraflow-display-callout :where(.callout-content) li > p:not(.markdown-embed *) {
+.markdown-reading-view .paraflow-display-callout :where(.callout-content) li > :where(p):not(.markdown-embed p) {
 	line-height: inherit;
 	margin-block-start: var(--paraflow-p-margin-top, var(--paraflow-block-gap, .8em));
 	margin-block-end: var(--paraflow-p-margin-bottom, var(--paraflow-block-gap, .8em));
@@ -290,7 +290,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	}
 }
 
-.markdown-source-view.mod-cm6.is-live-preview:not(:is(.cm-table-widget *)) {
+:where(.markdown-source-view).mod-cm6.is-live-preview:not(.cm-table-widget .markdown-source-view) {
  --paraflow-line-height: var(--line-height-normal, 1.6);
  --paraflow-blank-line-height: 0.65em;
  --paraflow-block-gap: 0.8em;
@@ -443,7 +443,7 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor.paraflow-gap-selection-presentation-active
-	.cm-content[contenteditable]:not(.cm-table-widget *)::selection,
+	:where(.cm-content)[contenteditable]:not(.cm-table-widget .cm-content)::selection,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor.paraflow-gap-selection-presentation-active
 	.cm-content[contenteditable] :not(:is(.cm-table-widget, .cm-table-widget *, .paraflow-html-table-editor, .paraflow-html-table-editor *))::selection {
@@ -764,7 +764,7 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 }
 
 /* Source delimiters are text; the code body retains its native paint. */
-.markdown-source-view.mod-cm6:not(.is-live-preview):not(.cm-table-widget *)
+:where(.markdown-source-view).mod-cm6:not(.is-live-preview):not(.cm-table-widget .markdown-source-view)
  > .cm-editor > .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content
  > .cm-line .cm-formatting-code.cm-inline-code {
 	background: transparent;
@@ -820,7 +820,7 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content[contenteditable] :where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line:not(.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line):not(.paraflow-list-owned-line--native-depth)
+	.cm-content[contenteditable] :where(.paraflow-structured-list-active .HyperMD-list-line, .paraflow-callout-line).HyperMD-list-line:not(.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line):not(.paraflow-list-owned-line--native-depth)
 	.cm-hmd-list-indent,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
@@ -854,14 +854,14 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content[contenteditable] :where(.paraflow-structured-list-active *, .paraflow-callout-line *).cm-hmd-list-indent
+	.cm-content[contenteditable] :where(.paraflow-structured-list-active .cm-hmd-list-indent, .paraflow-callout-line .cm-hmd-list-indent).cm-hmd-list-indent
 	.cm-indent::before {
 	content: none;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line:not(.paraflow-code-line, .paraflow-math-source-block) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line, .paraflow-callout-line).HyperMD-list-line:not(.paraflow-code-line, .paraflow-math-source-block) {
 	padding-block: var(--paraflow-list-row-padding, .3em);
 	line-height: var(--paraflow-list-line-height, var(--paraflow-line-height));
 }
@@ -874,67 +874,67 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-1:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line-1, .paraflow-callout-line).HyperMD-list-line-1:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: 0;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-2:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line-2, .paraflow-callout-line).HyperMD-list-line-2:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: 1;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-3:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line-3, .paraflow-callout-line).HyperMD-list-line-3:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: 2;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-4:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line-4, .paraflow-callout-line).HyperMD-list-line-4:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: 3;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-5:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line-5, .paraflow-callout-line).HyperMD-list-line-5:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: 4;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-6:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .HyperMD-list-line-6, .paraflow-callout-line).HyperMD-list-line-6:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: 5;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).paraflow-list-marker-line:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .paraflow-list-marker-line, .paraflow-callout-line).paraflow-list-marker-line:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-native-depth: var(--paraflow-list-depth);
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-1:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-1, .paraflow-callout-line).HyperMD-list-line-1:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-2:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-2, .paraflow-callout-line).HyperMD-list-line-2:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-3:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-3, .paraflow-callout-line).HyperMD-list-line-3:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-4:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-4, .paraflow-callout-line).HyperMD-list-line-4:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-5:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-5, .paraflow-callout-line).HyperMD-list-line-5:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-6:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-6, .paraflow-callout-line).HyperMD-list-line-6:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).paraflow-list-marker-line:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
+	:where(.paraflow-structured-list-active .paraflow-list-marker-line, .paraflow-callout-line).paraflow-list-marker-line:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) {
 	--paraflow-list-layout-depth: var(--paraflow-native-depth);
 	--paraflow-list-layout-hanging: var(--paraflow-live-list-hanging-indent);
 }
@@ -1076,25 +1076,25 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content:not(.cm-table-widget *) > :is(.paraflow-list-marker-line, .paraflow-list-owned-line)[data-paraflow-list-rhythm~="base-gap-before"],
+	.cm-content:not(.cm-table-widget .cm-content) > :is(.paraflow-list-marker-line, .paraflow-list-owned-line)[data-paraflow-list-rhythm~="base-gap-before"],
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content:not(.cm-table-widget *) > :is(.paraflow-list-marker-line, .paraflow-list-owned-line)[data-paraflow-list-rhythm~="base-blank-before"][data-paraflow-list-rhythm] {
+	.cm-content:not(.cm-table-widget .cm-content) > :is(.paraflow-list-marker-line, .paraflow-list-owned-line)[data-paraflow-list-rhythm~="base-blank-before"][data-paraflow-list-rhythm] {
 	padding-block-end: 0;
 }
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content:not(.cm-table-widget *) > [data-paraflow-after="list-item"]
+	.cm-content:not(.cm-table-widget .cm-content) > [data-paraflow-after="list-item"]
 	+ :is(.paraflow-list-marker-line, .paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content:not(.cm-table-widget *) > [data-paraflow-after="list-item"]
+	.cm-content:not(.cm-table-widget .cm-content) > [data-paraflow-after="list-item"]
 	+ :is(.paraflow-paragraph-folded-row, .paraflow-callout-gap-tail)
 	+ :is(.paraflow-list-marker-line, .paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content:not(.cm-table-widget *) > :is(.paraflow-list-marker-line, .paraflow-list-owned-line)
+	.cm-content:not(.cm-table-widget .cm-content) > :is(.paraflow-list-marker-line, .paraflow-list-owned-line)
 	+ .paraflow-list-owned-blank-line
 	+ :is(.paraflow-list-marker-line, .paraflow-list-owned-line) {
 	padding-block-start: 0;
@@ -1210,7 +1210,7 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	.cm-content[contenteditable] > .paraflow-list-marker-line .cm-formatting-list:not(.cm-table-widget *),
+	.cm-content[contenteditable] > .paraflow-list-marker-line .cm-formatting-list:not(.cm-table-widget .cm-formatting-list),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
 	.cm-content[contenteditable] .cm-formatting-list[data-paraflow-children~="list-separator"],
@@ -1447,25 +1447,25 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 /* Native and projected rows share the inline padding owner; row tokens retain their geometry. */
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-1:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-1, .paraflow-callout-line).HyperMD-list-line-1:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-2:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-2, .paraflow-callout-line).HyperMD-list-line-2:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-3:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-3, .paraflow-callout-line).HyperMD-list-line-3:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-4:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-4, .paraflow-callout-line).HyperMD-list-line-4:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-5:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-5, .paraflow-callout-line).HyperMD-list-line-5:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).HyperMD-list-line-6:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .HyperMD-list-line-6, .paraflow-callout-line).HyperMD-list-line-6:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
-	:where(.paraflow-structured-list-active *, .paraflow-callout-line).paraflow-list-marker-line:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
+	:where(.paraflow-structured-list-active .paraflow-list-marker-line, .paraflow-callout-line).paraflow-list-marker-line:not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
 	.paraflow-list-owned-line-1:not(.paraflow-math-source-block),
@@ -1510,7 +1510,7 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 	.paraflow-html-break-hint,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor .cm-content[contenteditable] .cm-line
-	.paraflow-html-break-hint * {
+	.paraflow-html-break-hint :where(span) {
 	font-family: var(--font-text);
 	font-size: 1em;
 	font-style: normal;
@@ -1527,7 +1527,7 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 	.paraflow-html-break-hint,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor
-	.paraflow-html-break-hint *,
+	.paraflow-html-break-hint :where(span),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor.paraflow-inline-active .cm-content[contenteditable] .cm-line
 	.paraflow-inline-source-active,
@@ -1680,10 +1680,11 @@ body[data-paraflow-theme="builtin-classic"] .markdown-source-view.mod-cm6.is-liv
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor.paraflow-table-display-active.paraflow-paragraph-editing-active > .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content > .cm-html-embed > table.paraflow-display-table { margin-block:0; }
 .markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) { width:100%; table-layout:auto; border-collapse:collapse; line-height:var(--paraflow-line-height,var(--line-height-normal,1.6)); }
 .markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > :is(td,th) { border:1px solid var(--paraflow-border-color); padding:6px 13px; line-height:inherit; vertical-align:middle; }
-.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > th:not([style*="font-weight" i],:is(table,thead,tbody,tfoot,tr)[style*="font-weight" i] *) { font-weight:var(--font-bold,700); }
-.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > th:not([style*="background" i],:is(table,thead,tbody,tfoot,tr)[style*="background" i] *) { background-color:var(--paraflow-table-header-background,var(--paraflow-surface-color,var(--background-secondary))); }
-.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > td:not([style*="background" i],:is(table,thead,tbody,tfoot,tr)[style*="background" i] *) { background-color:var(--paraflow-table-base-background,var(--background-primary)); }
-.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor > tbody > tr:nth-child(even) > td,table.paraflow-editable-table > :where(thead,tbody,tfoot) > tr > td[data-pf-stripe="0"]):not([style*="background" i],:is(table,thead,tbody,tfoot,tr)[style*="background" i] *) { background-color:var(--paraflow-table-stripe-background,var(--paraflow-surface-color,var(--background-secondary))); }
+.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > :where(th):not([style*="font-weight" i],table[style*="font-weight" i] th,thead[style*="font-weight" i] th,tbody[style*="font-weight" i] th,tfoot[style*="font-weight" i] th,tr[style*="font-weight" i] th) { font-weight:var(--font-bold,700); }
+.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > :where(th):not([style*="background" i],table[style*="background" i] th,thead[style*="background" i] th,tbody[style*="background" i] th,tfoot[style*="background" i] th,tr[style*="background" i] th) { background-color:var(--paraflow-table-header-background,var(--paraflow-surface-color,var(--background-secondary))); }
+.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > :where(td):not([style*="background" i],table[style*="background" i] td,thead[style*="background" i] td,tbody[style*="background" i] td,tfoot[style*="background" i] td,tr[style*="background" i] td) { background-color:var(--paraflow-table-base-background,var(--background-primary)); }
+.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) table.table-editor > tbody > tr:nth-child(even) > :where(td):not([style*="background" i],table[style*="background" i] td,thead[style*="background" i] td,tbody[style*="background" i] td,tfoot[style*="background" i] td,tr[style*="background" i] td),
+.markdown-source-view.mod-cm6:where(.is-live-preview) :where(.paraflow-table-display-active) table.paraflow-editable-table > :where(thead,tbody,tfoot) > tr > :where(td)[data-pf-stripe="0"]:not([style*="background" i],table[style*="background" i] td,thead[style*="background" i] td,tbody[style*="background" i] td,tfoot[style*="background" i] td,tr[style*="background" i] td) { background-color:var(--paraflow-table-stripe-background,var(--paraflow-surface-color,var(--background-secondary))); }
 .markdown-source-view.mod-cm6.is-live-preview .paraflow-table-wrap-active :is(table.table-editor,table.paraflow-editable-table) > :where(thead,tbody,tfoot) > tr > :is(td,th) { white-space:normal; overflow-wrap:anywhere; word-break:normal; }
 .markdown-source-view.mod-cm6.is-live-preview .paraflow-table-wrap-active :is(table.table-editor,table.paraflow-editable-table) :is(.table-cell-wrapper,.cm-scroller,.cm-content,.cm-line) { white-space:normal; overflow-wrap:inherit; word-break:normal; }
 .markdown-source-view.mod-cm6.is-live-preview .paraflow-table-wrap-active :is(table.table-editor,table.paraflow-editable-table) .cm-content { white-space:break-spaces; }
@@ -1736,7 +1737,7 @@ table.paraflow-display-table > :is(thead, tbody, tfoot) > tr > .paraflow-display
   width: clamp(0px, calc(100% - 2em), 2em);
   height: 1px;
 }
-.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active) :where(.paraflow-structured-list-active *, .paraflow-callout-line):is(.HyperMD-list-line-1, .HyperMD-list-line-2, .HyperMD-list-line-3, .HyperMD-list-line-4, .HyperMD-list-line-5, .HyperMD-list-line-6, .paraflow-list-marker-line):not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) { --paraflow-list-origin-offset: calc(0px - var(--paraflow-live-list-content-offset) - var(--paraflow-live-list-hanging-indent)); }
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active) :where(.paraflow-structured-list-active .HyperMD-list-line-1, .paraflow-structured-list-active .HyperMD-list-line-2, .paraflow-structured-list-active .HyperMD-list-line-3, .paraflow-structured-list-active .HyperMD-list-line-4, .paraflow-structured-list-active .HyperMD-list-line-5, .paraflow-structured-list-active .HyperMD-list-line-6, .paraflow-structured-list-active .paraflow-list-marker-line, .paraflow-callout-line):is(.HyperMD-list-line-1, .HyperMD-list-line-2, .HyperMD-list-line-3, .HyperMD-list-line-4, .HyperMD-list-line-5, .HyperMD-list-line-6, .paraflow-list-marker-line):not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line) { --paraflow-list-origin-offset: calc(0px - var(--paraflow-live-list-content-offset) - var(--paraflow-live-list-hanging-indent)); }
 .paraflow-list-origin-spacer {
   display: inline-block;
   inline-size: 0;
@@ -2202,7 +2203,8 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 .paraflow-footnote-tooltip p { margin: 0; }
 .paraflow-footnote-tooltip .paraflow-footnote-tooltip-hint { margin-top: .5em; font-size: .85em; opacity: .7; }
 .cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source * { font-size: 0; }
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source a { font-size: 0; }
 .paraflow-footnote-reference,
 .markdown-reading-view sup.paraflow-reading-footnote-reference {
   font-size: .72em;
@@ -2227,7 +2229,8 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 }
 .cm-editor .cm-content .cm-line.paraflow-footnote-row .paraflow-footnote-definition-owner :is(.cm-footref, .cm-hmd-footnote),
 .cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source * {
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source a {
   font-weight: 600;
   color: var(--text-muted);
   font-size: inherit;
@@ -2238,7 +2241,8 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 }
 .cm-editor .cm-content .cm-line .paraflow-footnote-reference-owner :is(.cm-footref, .cm-hmd-footnote),
 .cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source * {
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source a {
   font-size: inherit;
   line-height: inherit;
   vertical-align: baseline;
@@ -2255,8 +2259,9 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
   font-size: inherit;
   line-height: inherit;
 }
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker * { color: var(--paraflow-source-color, var(--text-faint)); }
+.cm-editor .cm-content[contenteditable] .cm-line span.paraflow-footnote-marker,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker a { color: var(--paraflow-source-color, var(--text-faint)); }
 .paraflow-footnote-marker-hidden { visibility: hidden; }
 .paraflow-footnote-reference[data-footnote-status="missing"],
 .paraflow-footnote-reference[data-footnote-status="duplicate"],
@@ -2317,7 +2322,7 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 .paraflow-html-table-editor[data-pf-track-hover] :is(td,th) { cursor:inherit; }
 .paraflow-html-table-editor[data-pf-track-drag="row"] { --paraflow-track-drag-cursor:ns-resize; }
 .paraflow-html-table-editor[data-pf-track-drag="column"] { --paraflow-track-drag-cursor:ew-resize; }
-.paraflow-html-table-editor[data-pf-track-drag],.paraflow-html-table-editor[data-pf-track-drag] * { cursor:var(--paraflow-track-drag-cursor); user-select:none; }
+.paraflow-html-table-editor[data-pf-track-drag],.paraflow-html-table-editor[data-pf-track-drag] :where(table,thead,tbody,tfoot,tr,th,td,a,button,span,p,div) { cursor:var(--paraflow-track-drag-cursor); user-select:none; }
 .cm-table-widget.paraflow-table-controls .is-selected::after,
 .cm-table-widget.paraflow-table-controls.is-selected table::after,
 .markdown-source-view.mod-cm6 .cm-table-widget.paraflow-table-controls .is-selected::after,
@@ -2383,8 +2388,12 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 @media print { .paraflow-table-toolbar,.paraflow-table-size-popup { display:none; } }
 
 
-.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line :is(.paraflow-comment-visible, .paraflow-comment-visible *) { color: var(--paraflow-source-color, var(--text-faint)); }
-.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line :is(.paraflow-comment-hidden, .paraflow-comment-hidden *) { font-size: 0; }
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line .paraflow-comment-visible,
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line .paraflow-comment-visible span,
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line .paraflow-comment-visible a { color: var(--paraflow-source-color, var(--text-faint)); }
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line .paraflow-comment-hidden,
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line .paraflow-comment-hidden span,
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor .cm-content[contenteditable] .cm-line .paraflow-comment-hidden a { font-size: 0; }
 
 
 .paraflow-inline-body--subscript, .paraflow-inline-body--superscript,
@@ -2397,7 +2406,7 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 .markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line.paraflow-math-pending,
 .markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line.paraflow-math-pending .cm-math,
 .markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line .paraflow-math-draft,
-.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line .paraflow-math-draft * {
+.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line .paraflow-math-draft span {
   color: var(--text-normal);
   background: transparent;
   text-decoration: none;
@@ -2413,21 +2422,21 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
   display: none;
 }
 .cm-editor.paraflow-math-active .paraflow-math-source,
-.cm-editor.paraflow-math-active .paraflow-math-source * {
+.cm-editor.paraflow-math-active .paraflow-math-source span {
   font-family: var(--font-monospace);
   font-size: inherit;
   font-style: normal;
   font-weight: normal;
   color: var(--paraflow-math-body-color, var(--text-normal));
 }
-.cm-editor.paraflow-math-active .paraflow-math-command,
-.cm-editor.paraflow-math-active .paraflow-math-command * { color: var(--paraflow-math-command-color); }
-.cm-editor.paraflow-math-active .paraflow-math-punctuation,
-.cm-editor.paraflow-math-active .paraflow-math-punctuation * { color: var(--paraflow-math-punctuation-color); }
-.cm-editor.paraflow-math-active .paraflow-math-number,
-.cm-editor.paraflow-math-active .paraflow-math-number * { color: var(--paraflow-math-number-color); }
-.cm-editor.paraflow-math-active .paraflow-math-delimiter,
-.cm-editor.paraflow-math-active .paraflow-math-boundary { color: var(--paraflow-source-color, var(--text-faint)); }
+.cm-editor.paraflow-math-active span.paraflow-math-command,
+.cm-editor.paraflow-math-active .paraflow-math-command span { color: var(--paraflow-math-command-color); }
+.cm-editor.paraflow-math-active span.paraflow-math-punctuation,
+.cm-editor.paraflow-math-active .paraflow-math-punctuation span { color: var(--paraflow-math-punctuation-color); }
+.cm-editor.paraflow-math-active span.paraflow-math-number,
+.cm-editor.paraflow-math-active .paraflow-math-number span { color: var(--paraflow-math-number-color); }
+.cm-editor.paraflow-math-active span.paraflow-math-delimiter,
+.cm-editor.paraflow-math-active span.paraflow-math-boundary { color: var(--paraflow-source-color, var(--text-faint)); }
 .cm-editor.paraflow-math-active .cm-line.paraflow-math-source-block {
   position: relative;
   box-sizing: border-box;
@@ -2548,7 +2557,7 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
   color: color-mix(in srgb, var(--paraflow-math-command-color) 60%, var(--paraflow-math-body-color));
   border-radius: .15em;
 }
-.cm-editor.paraflow-math-active .paraflow-math-source-inline * {
+.cm-editor.paraflow-math-active .paraflow-math-source-inline span {
   color: inherit;
 }
 .cm-editor.paraflow-math-active .paraflow-math-source-inline .paraflow-math-command { color: var(--paraflow-math-command-color); }
@@ -2598,7 +2607,13 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-content[contenteditable] .cm-line.HyperMD-list-line-nobullet.paraflow-body-paragraph{padding-block:0}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .paraflow-list-continuation-line{padding-block:0}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line{padding-block-start:0}
-.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line.paraflow-list-pending-marker{padding-block-start:calc(2 * var(--paraflow-list-row-padding,.3em))}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content > .cm-line.paraflow-list-compact-edge:is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head){
+ --paraflow-semantic-gap-height:calc(2 * var(--paraflow-list-row-padding,.3em));
+ --paraflow-block-gap:var(--paraflow-semantic-gap-height);
+}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line.paraflow-list-pending-marker,
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-line.paraflow-list-compact-edge + .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line{padding-block-start:calc(2 * var(--paraflow-list-row-padding,.3em))}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content > .cm-line.paraflow-list-compact-edge + .paraflow-block-boundary-gap{--paraflow-semantic-gap-height:calc(2 * var(--paraflow-list-row-padding,.3em))}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .paraflow-list-body-separator:not(.paraflow-list-paragraph-separator) + .cm-line.paraflow-list-empty-body-line.paraflow-list-continuation-line{padding-block-start:var(--paraflow-list-row-padding,.3em)}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) :is(.HyperMD-list-line,.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line)[data-paraflow-list-rhythm~="continuation-before"][data-paraflow-list-rhythm]{padding-block-end:0}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .paraflow-list-continuation-line[data-paraflow-list-rhythm~="continuation-end"][data-paraflow-list-rhythm]{
@@ -2780,11 +2795,11 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
 .paraflow-rendered-block-fence { height: 0; min-height: 0; padding: 0; margin: 0; }
 .paraflow-rendered-block-fence.paraflow-rendered-block-empty { height: auto; padding: .5em; }
 .paraflow-rendered-source-text,
-.paraflow-rendered-source-text * { font-family: inherit; font-weight: normal; font-style: normal; color: var(--text-normal); }
-.paraflow-html-tag, .paraflow-html-tag * { color: var(--paraflow-html-tag-color, #4078f2); }
-.paraflow-html-attribute, .paraflow-html-attribute * { color: var(--paraflow-html-attribute-color, #a626a4); }
-.paraflow-html-string, .paraflow-html-string * { color: var(--paraflow-html-string-color, #50a14f); }
-.paraflow-html-punctuation, .paraflow-html-punctuation *, .paraflow-html-comment, .paraflow-html-comment * { color: var(--paraflow-source-color, var(--text-faint)); }
+.paraflow-rendered-source-text :where(span, a) { font-family: inherit; font-weight: normal; font-style: normal; color: var(--text-normal); }
+.paraflow-html-tag, .paraflow-html-tag :where(span, a) { color: var(--paraflow-html-tag-color, #4078f2); }
+.paraflow-html-attribute, .paraflow-html-attribute :where(span, a) { color: var(--paraflow-html-attribute-color, #a626a4); }
+.paraflow-html-string, .paraflow-html-string :where(span, a) { color: var(--paraflow-html-string-color, #50a14f); }
+.paraflow-html-punctuation, .paraflow-html-punctuation :where(span, a), .paraflow-html-comment, .paraflow-html-comment :where(span, a) { color: var(--paraflow-source-color, var(--text-faint)); }
 .theme-dark .paraflow-rendered-source-html {
   --paraflow-html-tag-color: #61afef;
   --paraflow-html-attribute-color: #c678dd;

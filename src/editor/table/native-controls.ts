@@ -11,7 +11,7 @@ export class NativeTableControls {
  private document:Document;
  constructor(private readonly root:HTMLElement,private readonly hidden:()=>boolean,private readonly isActive:()=>boolean=()=>true){this.document=root.ownerDocument;this.document.addEventListener('pointerdown',this.outerPointerDown,true);}
  private outerHandle(event:PointerEvent):{handle:HTMLElement;axis:'row'|'column'}|null {
-  if(!this.isActive()||event.defaultPrevented)return null;
+  if(!this.isActive()||event.defaultPrevented||!this.widgets.size)return null;
   const target=event.target as Element;if(target.closest?.('.paraflow-table-toolbar,.paraflow-table-menu,.paraflow-table-size-popup,.menu,.modal,.modal-container,input,textarea,button,select,.table-row-drag-handle,.table-col-drag-handle'))return null;
   const win=this.root.ownerDocument.defaultView!;
   const viewport=this.root.querySelector('.cm-scroller')!.getBoundingClientRect();
@@ -36,6 +36,14 @@ export class NativeTableControls {
   }
   return null;
  }
+ get hasMountedWidgets():boolean {return this.widgets.size>0;}
+ get hasDisconnectedWidget():boolean {for(const widget of this.widgets.keys())if(!widget.isConnected||!this.root.contains(widget))return true;return false;}
+ repairClasses(enabled=true):void {
+  if(!enabled||!this.widgets.size)return;
+  for(const widget of this.widgets.keys()){
+   if(widget.isConnected&&!widget.classList.contains('paraflow-table-controls'))widget.classList.add('paraflow-table-controls');
+  }
+ }
  private outerPointerDown=(event:PointerEvent):void=>{
   if(event.button!==0||!event.isPrimary)return;const hit=this.outerHandle(event);if(!hit)return;
   event.preventDefault();event.stopPropagation();const win=this.root.ownerDocument.defaultView!;
@@ -53,10 +61,13 @@ export class NativeTableControls {
    this.document=this.root.ownerDocument;
    this.document.addEventListener('pointerdown',this.outerPointerDown,true);
   }
-  const current=new Set(enabled?this.root.querySelectorAll<HTMLElement>('.cm-table-widget'):[]);
+  const hasWidgets=enabled&&this.root.getElementsByClassName('cm-table-widget').length>0;
+  if(!hasWidgets&&!this.widgets.size)return;
+  const current=new Set(hasWidgets?this.root.querySelectorAll<HTMLElement>('.cm-table-widget'):[]);
   for(const [widget,controls] of this.widgets)if(!current.has(widget)){controls?.destroy();this.edges.get(widget)?.destroy();this.edges.delete(widget);widget.classList.remove('paraflow-table-controls');this.widgets.delete(widget);}
   for(const widget of current){
-   widget.classList.add('paraflow-table-controls');let controls=this.widgets.get(widget)??null;
+   if(!widget.classList.contains('paraflow-table-controls'))widget.classList.add('paraflow-table-controls');
+   let controls=this.widgets.get(widget)??null;
    if(this.hidden()){controls?.destroy();controls=null;}
    else if(!controls&&widget.querySelector('table'))controls=new TableAddControls(widget,()=>widget.querySelector('table')!,axis=>{widget.querySelector<HTMLElement>(axis==='row'?'.table-row-btn':'.table-col-btn')!.click();},this.isActive);
    this.widgets.set(widget,controls);

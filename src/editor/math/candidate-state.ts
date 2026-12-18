@@ -1,6 +1,7 @@
 import { EditorState, StateEffect, StateField, type ChangeSet, type ChangeSpec, type Extension, type Transaction } from '@codemirror/state';
 import { invertedEffects, isolateHistory } from '@codemirror/commands';
-import { acceptedMath, discoverMath, discoverParsedMath, mathRangeIndex, type MathExpression } from './syntax.js';
+import { codeDraft } from '../code-blocks/draft-state.js';
+import { acceptedMath, discoverMath, discoverParsedMath, mathFastShift, mathRangeIndex, resolveFastShift, type MathExpression } from './syntax.js';
 import { scanMathRanges } from './range-scanner.js';
 import { mathCandidatesActive, pendingMath, type PendingMathRange } from './candidate-ranges.js';
 import { createSharedMathParser } from './shared-parser.js';
@@ -8,6 +9,7 @@ import { createRangeQuery } from './range-query.js';
 export { pendingMathRanges } from './candidate-ranges.js';
 
 interface MathCandidates { readonly active: boolean; readonly dirty: boolean; readonly ranges: readonly PendingMathRange[]; readonly accepted: readonly MathExpression[] }
+const coordinateOnlyCandidates = new WeakSet<MathCandidates>();
 const restorePending = StateEffect.define<Pick<MathCandidates, 'ranges' | 'accepted'>>({ map: (value, changes) => ({
     ranges: value.ranges.map(range => ({ from: changes.mapPos(range.from, 1), to: changes.mapPos(range.to, -1) })),
     accepted: value.accepted.map(math => ({ ...math, from: changes.mapPos(math.from, 1), to: changes.mapPos(math.to, -1), contentFrom: changes.mapPos(math.contentFrom, -1), contentTo: changes.mapPos(math.contentTo, 1) })),
@@ -141,8 +143,44 @@ export function createMathCandidateExtension(isActive: (state: EditorState) => b
         update(value, tr) {
             const changes = sourceChanges(tr, value.ranges);
             const active = isActive(tr.state), dirty = !active && (value.dirty || !changes.empty);
-            if (changes.empty && active === value.active && !tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending)))
+            const hasControlEffect = tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending) || effect.is(retainMathSource));
+            if (changes.empty && active === value.active && !hasControlEffect)
                 return value;
+            if (active === value.active && dirty === value.dirty && !hasControlEffect &&
+                !tr.isUserEvent('input.paste') && !tr.isUserEvent('input.math-create')) {
+                const shift = tr.state.field(mathFastShift, false) ??
+                    (!tr.startState.facet(codeDraft) ? resolveFastShift(tr.startState.doc, tr.newDoc, changes) : null);
+                if (shift && shift.before === tr.startState.doc &&
+                    !value.accepted.some(m => m.from <= shift.to && m.to >= shift.from) &&
+                    !value.ranges.some(r => r.from <= shift.to && r.to >= shift.from)) {
+                    const anyAcceptedShifted = shift.delta !== 0 && value.accepted.length > 0 &&
+                        value.accepted[value.accepted.length - 1]!.from >= shift.from;
+                    const anyRangesShifted = shift.delta !== 0 && value.ranges.length > 0 &&
+                        value.ranges[value.ranges.length - 1]!.from >= shift.from;
+                    if (!anyAcceptedShifted && !anyRangesShifted) {
+                        coordinateOnlyCandidates.add(value);
+                        return value;
+                    }
+                    const accepted = !anyAcceptedShifted
+                        ? value.accepted
+                        : value.accepted.map(m => m.from < shift.from ? m : {
+                            from: m.from + shift.delta,
+                            to: m.to + shift.delta,
+                            contentFrom: m.contentFrom + shift.delta,
+                            contentTo: m.contentTo + shift.delta,
+                            display: m.display,
+                        });
+                    const ranges = !anyRangesShifted
+                        ? value.ranges
+                        : value.ranges.map(r => r.from < shift.from ? r : {
+                            from: r.from + shift.delta,
+                            to: r.to + shift.delta,
+                        });
+                    const next: MathCandidates = { active, dirty, ranges, accepted };
+                    coordinateOnlyCandidates.add(next);
+                    return next;
+                }
+            }
             const found = candidates(tr.state), closed = discoverParsedMath(tr.state), paired = exactMath(closed);
             const restored = tr.effects.find(effect => effect.is(restorePending));
             const mapped = (restored?.value.ranges ?? value.ranges.map(range => ({ from: changes.mapPos(range.from, 1), to: changes.mapPos(range.to, -1) })));
@@ -208,9 +246,10 @@ export function createMathCandidateExtension(isActive: (state: EditorState) => b
         provide: field => [pendingMath.from(field, value => value.active ? value.ranges : []), acceptedMath.from(field, value => value.active ? value.accepted : []), mathCandidatesActive.from(field, value => value.active)],
     });
     return [field, createSharedMathParser(), invertedEffects.of(tr => {
-        if (!tr.docChanged && !tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending))) return [];
+        const hasControlEffect = tr.effects.some(effect => effect.is(confirmMath) || effect.is(restorePending));
+        if (!tr.docChanged && !hasControlEffect) return [];
         const before = tr.startState.field(field), after = tr.state.field(field);
-        if (before === after) return [];
+        if (before === after || (!hasControlEffect && coordinateOnlyCandidates.has(after))) return [];
         // Coordinate-only mapping needs no history snapshot. In particular, cancelling an
         // edge composition must remove its empty history event rather than retain this effect.
         const ranges = before.ranges.map(range => ({from: tr.changes.mapPos(range.from, 1), to: tr.changes.mapPos(range.to, -1)}));
@@ -225,7 +264,8 @@ export function createMathCandidateExtension(isActive: (state: EditorState) => b
     }),
         EditorState.transactionFilter.of(tr => {
             const before = tr.startState.field(field);
-            if (before.active || !before.dirty || !isActive(tr.state) || tr.state.readOnly)
+            if (before.active || !before.dirty) return tr;
+            if (!isActive(tr.state) || tr.state.readOnly)
                 return tr;
             const changes = mathConversionChanges(tr.state, discoverParsedMath(tr.state));
             return [tr, { changes, effects: confirmMath.of(null), annotations: isolateHistory.of('full'), sequential: true }];

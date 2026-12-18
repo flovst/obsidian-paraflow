@@ -8,9 +8,11 @@ const owners = new WeakMap<HTMLElement, Owner>();
 
 /** Reading, section and export render registrations can share the same diagram. */
 export function enhanceReadingMermaid(root: HTMLElement, source: string | null = null, render?: MermaidThemeRenderer, owns: (element: Element) => boolean = () => true): () => void {
-	const diagrams = [...(root.matches('.mermaid') ? [root] : []), ...root.querySelectorAll<HTMLElement>('.mermaid')]
+	if (!root.classList.contains('mermaid') && root.getElementsByClassName('mermaid').length === 0) return () => {};
+	const diagrams = [...(root.classList.contains('mermaid') ? [root] : []), ...root.querySelectorAll<HTMLElement>('.mermaid')]
 		.filter(element => !element.closest('.markdown-embed'));
-	const bodies = source === null ? [] : mermaidBodies(source);
+	if (!diagrams.length) return () => {};
+	const bodies = !render || source === null ? [] : mermaidBodies(source);
 	const acquired: HTMLElement[] = [];
 	for (const [index, diagram] of diagrams.entries()) {
 		if (!owns(diagram)) continue;

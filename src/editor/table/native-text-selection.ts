@@ -45,6 +45,7 @@ export class NativeTableTextSelection {
   this.pending={widget:cell.closest<HTMLElement>('.cm-table-widget')!,row:(cell.parentElement as HTMLTableRowElement).rowIndex,column:cell.cellIndex,
    text:content.textContent??'',...offsets,backward:selection.anchorNode===range.endContainer&&selection.anchorOffset===range.endOffset};
  };
+ hasWork():boolean {return this.pending!==null||this.focusedContent!==null;}
  refresh():void {
   const focused=this.focusedContent;
   if(focused&&!focused.isConnected){

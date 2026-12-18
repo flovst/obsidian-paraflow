@@ -1,5 +1,5 @@
-import { Annotation, Text, type EditorState } from '@codemirror/state';
-import { syntaxTree } from '@codemirror/language';
+import { Annotation, Text, type ChangeDesc, type EditorState } from '@codemirror/state';
+import { language, syntaxTree, syntaxTreeAvailable, type Language } from '@codemirror/language';
 import type { EnhancementSettings } from '../../enhancement-settings.js';
 import { discoverFootnoteDefinitionBoundaries } from '../paragraph/syntax.js';
 import {codeDraft} from './draft-state.js';
@@ -7,12 +7,26 @@ import { acceptedMath, discoverMath, type MathExpression } from '../math/syntax.
 import { pendingMath, type PendingMathRange } from '../math/candidate-ranges.js';
 import { createRangeQuery } from '../math/range-query.js';
 import { maskMathSource } from '../math/source-mask.js';
-import { codeBlocksIn, type CodeBlock } from './source-scan.js';
+import { codeBlocksIn, getCodeDocLineage, reconcileCodeBlockIds, tryMapCodeBlocks, type CodeBlock } from './source-scan.js';
 import { nodeNameTokens } from '../runtime/node-name-tokens.js';
 
 export type CodeBlockOptions = Pick<EnhancementSettings, 'codeWordWrap' | 'codeLineNumbers'> & Partial<Pick<EnhancementSettings, 'codeLanguagePosition'>>;
 export const codeBlockEdit = Annotation.define<boolean>();
-const owned = new WeakMap<Text, { tree: ReturnType<typeof syntaxTree>; draft:number|null; draftTo:number|null; accepted: readonly MathExpression[]; pending: readonly PendingMathRange[]; blocks: CodeBlock[] }>();
+const owned = new WeakMap<Text, {
+	lang: Language | null;
+	tree: ReturnType<typeof syntaxTree>;
+	scannedTo: number;
+	hasIndentedCandidate: boolean;
+	draft: number | null;
+	draftTo: number | null;
+	accepted: readonly MathExpression[];
+	pending: readonly PendingMathRange[];
+	blocks: CodeBlock[];
+}>();
+
+export function peekCachedCodeBlocks(doc: Text): readonly CodeBlock[] | null {
+	return owned.get(doc)?.blocks ?? null;
+}
 
 /** An ordinary opener preserves block separation; blank TeX rows cannot start code. */
 function codeSourceWithoutMath(doc: Text, expressions: readonly MathExpression[]): Text {
@@ -26,12 +40,108 @@ function codeSourceWithoutMath(doc: Text, expressions: readonly MathExpression[]
 	return Text.of(parts.join('').split('\n'));
 }
 
+function confirmedTreeEnd(state: EditorState, treeLen: number): number {
+	const docLen = state.doc.length;
+	if (syntaxTreeAvailable(state, docLen)) return docLen;
+	if (treeLen < docLen && syntaxTreeAvailable(state, treeLen) && !syntaxTreeAvailable(state, treeLen + 1)) {
+		return treeLen;
+	}
+	let lo = 0, hi = docLen;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >>> 1;
+		if (syntaxTreeAvailable(state, mid)) lo = mid;
+		else hi = mid - 1;
+	}
+	return lo;
+}
+
+function treeSpanHasHostIndentedCode(
+	tree: ReturnType<typeof syntaxTree>,
+	from: number,
+	to: number,
+	checkListMarkers: boolean,
+): boolean {
+	if (from >= to) return false;
+	let found = false;
+	tree.iterate({
+		from,
+		to,
+		enter(node) {
+			if (found) return false;
+			if (!node.name.includes('hmd-indented-code') && (!checkListMarkers || !node.name.includes('HyperMD-list-line'))) {
+				return true;
+			}
+			const tokens = nodeNameTokens(node.name);
+			if (tokens.includes('hmd-indented-code') && !tokens.includes('hmd-list-indent')) {
+				found = true;
+				return false;
+			}
+			if (checkListMarkers && tokens.includes('HyperMD-list-line') && !tokens.includes('HyperMD-list-line-nobullet')) {
+				found = true;
+				return false;
+			}
+			return true;
+		},
+	});
+	return found;
+}
+
+function sameShiftedAcceptedMath(
+	prev: readonly MathExpression[],
+	next: readonly MathExpression[],
+	changes: ChangeDesc,
+): boolean {
+	if (prev === next) return true;
+	if (prev.length !== next.length) return false;
+	for (let i = 0; i < prev.length; i++) {
+		const a = prev[i]!, b = next[i]!;
+		if (a.display !== b.display) return false;
+		if (b.from !== changes.mapPos(a.from, 1) && b.from !== changes.mapPos(a.from, -1)) return false;
+		if (b.to !== changes.mapPos(a.to, -1) && b.to !== changes.mapPos(a.to, 1)) return false;
+	}
+	return true;
+}
+
 export function discoverCodeBlocks(state: EditorState): CodeBlock[] {
+	const lang=state.facet(language);
 	const tree=syntaxTree(state);
 	const draft=state.facet(codeDraft);
 	const accepted=state.facet(acceptedMath), pending=state.facet(pendingMath);
 	const cached=owned.get(state.doc);
-	if(cached?.tree===tree&&cached.draft===(draft?.from??null)&&cached.draftTo===(draft?.to??null)&&cached.accepted===accepted&&cached.pending===pending)return cached.blocks;
+	if(cached&&cached.lang===lang&&cached.draft===(draft?.from??null)&&cached.draftTo===(draft?.to??null)&&cached.accepted===accepted&&cached.pending===pending) {
+		if(cached.tree===tree)return cached.blocks;
+		const nextScannedTo = confirmedTreeEnd(state, tree.length);
+		if(cached.scannedTo > 0 && nextScannedTo >= cached.scannedTo && !treeSpanHasHostIndentedCode(tree, cached.scannedTo, nextScannedTo, cached.hasIndentedCandidate)) {
+			cached.tree = tree;
+			cached.scannedTo = nextScannedTo;
+			return cached.blocks;
+		}
+	}
+	const scannedTo = confirmedTreeEnd(state, tree.length);
+	if(!draft&&!pending.length) {
+		const lineage=getCodeDocLineage(state.doc);
+		if(lineage) {
+			const previous=owned.get(lineage.oldDoc);
+			if(previous&&previous.lang===lang&&previous.draft===null&&!previous.pending.length&&sameShiftedAcceptedMath(previous.accepted,accepted,lineage.changes)) {
+				const mapped=tryMapCodeBlocks(lineage.oldDoc,state.doc,lineage.changes,previous.blocks,true);
+				if(mapped) {
+					const mappedScannedTo = Math.min(scannedTo, lineage.changes.mapPos(previous.scannedTo, 1));
+					owned.set(state.doc,{
+						lang,
+						tree,
+						scannedTo: scannedTo >= state.doc.length ? state.doc.length : mappedScannedTo,
+						hasIndentedCandidate: previous.hasIndentedCandidate,
+						draft:null,
+						draftTo:null,
+						accepted,
+						pending,
+						blocks:mapped,
+					});
+					return mapped;
+				}
+			}
+		}
+	}
 	const expressions=discoverMath(state), math=createRangeQuery(expressions);
 	const definitions=discoverFootnoteDefinitionBoundaries(state);
 	const hostMarkerLines = new Set<number>();
@@ -73,6 +183,7 @@ export function discoverCodeBlocks(state: EditorState): CodeBlock[] {
 	for(const definition of definitions) {
 		const first=state.doc.lineAt(definition.from).number;
 		const last=state.doc.lineAt(definition.to).number;
+		if(first===last)continue;
 		const content: string[]=[];
 		for(let number=first;number<=last;number++) {
 			const text=state.doc.line(number).text;
@@ -120,6 +231,9 @@ export function discoverCodeBlocks(state: EditorState): CodeBlock[] {
 		hostBlock.barAt = line.to;
 	}
 	const result=blocks.filter(block=>!math.overlaps(block.from,block.to)).sort((left,right)=>left.from-right.from);
-	owned.set(state.doc,{tree,draft:draft?.from??null,draftTo:draft?.to??null,accepted,pending,blocks:result});
+	const lineage=getCodeDocLineage(state.doc);
+	reconcileCodeBlockIds(lineage ? owned.get(lineage.oldDoc)?.blocks : undefined, result, lineage?.changes);
+	const hasIndentedCandidate = parsed.some(b => b.indented) || hostCodeLines.size > 0;
+	owned.set(state.doc,{lang,tree,scannedTo,hasIndentedCandidate,draft:draft?.from??null,draftTo:draft?.to??null,accepted,pending,blocks:result});
 	return result;
 }

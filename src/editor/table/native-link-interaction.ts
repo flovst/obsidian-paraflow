@@ -12,20 +12,30 @@ interface LinkGesture {cell:HTMLTableCellElement;content:HTMLElement;target:stri
 /** Native table widgets ignore CM handlers and delegate anchor clicks before their cell-focus callback. */
 export class NativeTableLinkInteraction {
 	private gesture:LinkGesture|null=null;
+	private activeDoc:Document|null=null;
 	constructor(private readonly view:EditorView,private readonly options:TableEditingOptions){
 		view.dom.addEventListener('mousedown',this.down,true);view.dom.addEventListener('click',this.click,true);
-		const doc=view.dom.ownerDocument;doc.addEventListener('mousemove',this.move,true);doc.addEventListener('pointercancel',this.cancel,true);doc.addEventListener('dragstart',this.cancel,true);doc.defaultView!.addEventListener('blur',this.cancel);
+	}
+	private bindGesture():void {
+		if(this.activeDoc)return;
+		const doc=this.activeDoc=this.view.dom.ownerDocument;
+		doc.addEventListener('mousemove',this.move,true);doc.addEventListener('pointercancel',this.cancel,true);doc.addEventListener('dragstart',this.cancel,true);doc.defaultView!.addEventListener('blur',this.cancel);
+	}
+	private releaseGesture():void {
+		const doc=this.activeDoc;if(!doc)return;this.activeDoc=null;
+		doc.removeEventListener('mousemove',this.move,true);doc.removeEventListener('pointercancel',this.cancel,true);doc.removeEventListener('dragstart',this.cancel,true);doc.defaultView!.removeEventListener('blur',this.cancel);
 	}
 	owns(target:Element):boolean {const content=target.closest('.table-cell-wrapper');return this.options.isActive(this.view)&&this.options.isActiveView?.(this.view)!==false&&this.options.editLinksOnPlainClick?.()!==false&&this.view.dom.contains(target)&&!!target.closest('.cm-table-widget td,.cm-table-widget th')&&tableLinkTarget(target)!==null&&!!content&&!content.querySelector('.cm-content');}
 	private down=(event:MouseEvent):void=>{
-		this.gesture=null;const target=event.target as Element;
+		this.gesture=null;this.releaseGesture();const target=event.target as Element;
 		if(!this.owns(target)||event.button!==0||event.altKey&&!event.ctrlKey&&!event.metaKey)return;
 		const destination=tableLinkTarget(target);if(destination===null)return;
 		const cell=target.closest<HTMLTableCellElement>('td,th')!,content=target.closest<HTMLElement>('.table-cell-wrapper')!;
 		this.gesture={cell,content,target:destination,x:event.clientX,y:event.clientY,cancelled:false};
+		this.bindGesture();
 	};
 	private move=(event:MouseEvent):void=>{const gesture=this.gesture;if(gesture&&Math.max(Math.abs(event.clientX-gesture.x),Math.abs(event.clientY-gesture.y))>4)gesture.cancelled=true;};
-	private cancel=():void=>{if(this.gesture)this.gesture.cancelled=true;};
+	private cancel=():void=>{if(this.gesture)this.gesture.cancelled=true;this.releaseGesture();};
 	private sourceSelection(gesture:LinkGesture,event:MouseEvent):{anchor:number;head:number}|null {
 		const {cell,content}=gesture,selection=cell.ownerDocument.getSelection()!;
 		let from:number,to:number,backward=false;
@@ -42,6 +52,7 @@ export class NativeTableLinkInteraction {
 		return {anchor:table.from+start+(backward?mapped.to:mapped.from),head:table.from+start+(backward?mapped.from:mapped.to)};
 	}
 	private click=(event:MouseEvent):void=>{
+		this.releaseGesture();
 		const gesture=this.gesture;this.gesture=null;if(!gesture||!gesture.content.contains(event.target as Node)||!this.owns(event.target as Element))return;
 		event.preventDefault();event.stopImmediatePropagation();
 		try{
@@ -55,5 +66,5 @@ export class NativeTableLinkInteraction {
 			const complete=new this.view.dom.ownerDocument.defaultView!.MouseEvent('click',{bubbles:true,cancelable:true});complete.preventDefault();gesture.content.dispatchEvent(complete);
 		}
 	};
-	destroy():void {this.gesture=null;this.view.dom.removeEventListener('mousedown',this.down,true);this.view.dom.removeEventListener('click',this.click,true);const doc=this.view.dom.ownerDocument;doc.removeEventListener('mousemove',this.move,true);doc.removeEventListener('pointercancel',this.cancel,true);doc.removeEventListener('dragstart',this.cancel,true);doc.defaultView!.removeEventListener('blur',this.cancel);}
+	destroy():void {this.releaseGesture();this.gesture=null;this.view.dom.removeEventListener('mousedown',this.down,true);this.view.dom.removeEventListener('click',this.click,true);}
 }

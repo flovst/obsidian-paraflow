@@ -1,4 +1,7 @@
-import { generate, ident, parse, walk } from 'css-tree';
+import parse from 'css-tree/parser';
+import generate from 'css-tree/generator';
+import walk from 'css-tree/walker';
+import { ident } from 'css-tree/utils';
 import { validateTable } from './grid';
 import type { TableCell, TableModel } from './model';
 

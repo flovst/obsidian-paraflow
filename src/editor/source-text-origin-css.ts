@@ -1,7 +1,9 @@
 const source = '.markdown-source-view.mod-cm6:not(.is-live-preview) > .cm-editor.paraflow-source-view';
 export const sourceContentSelector = `:is(${source} > .cm-scroller > .cm-content,${source} > .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content)`;
 const list = '.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)';
-const nativeOrigin = `${list} :where(.paraflow-structured-list-active *, .paraflow-callout-line):is(.HyperMD-list-line-1, .HyperMD-list-line-2, .HyperMD-list-line-3, .HyperMD-list-line-4, .HyperMD-list-line-5, .HyperMD-list-line-6, .paraflow-list-marker-line):not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line)`;
+const listRowClasses = ['.HyperMD-list-line-1', '.HyperMD-list-line-2', '.HyperMD-list-line-3', '.HyperMD-list-line-4', '.HyperMD-list-line-5', '.HyperMD-list-line-6', '.paraflow-list-marker-line'];
+const activeListRowScope = `:where(${listRowClasses.map(cls => `.paraflow-structured-list-active ${cls}`).join(', ')}, .paraflow-callout-line)`;
+const nativeOrigin = `${list} ${activeListRowScope}:is(${listRowClasses.join(', ')}):not(.paraflow-code-line, .paraflow-math-source-block):not(.paraflow-list-owned-line)`;
 
 /** Source rows own paragraph indents, list hanging indents and prefix text origins. */
 export const SOURCE_TEXT_ORIGIN_CSS = `

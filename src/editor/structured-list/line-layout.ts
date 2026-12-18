@@ -6,24 +6,73 @@ import { isGeometryOnly } from '../runtime/line-layout.js';
 const listPadding = 'padding-inline-start: calc(var(--paraflow-container-inset, 0px) + var(--paraflow-live-list-base-indent) + var(--paraflow-list-layout-depth) * var(--paraflow-live-list-indent) + var(--paraflow-live-list-content-offset) + var(--paraflow-list-layout-hanging))';
 const layoutProviders = new WeakSet<(view: EditorView) => DecorationSet>();
 const sourceCache = new WeakMap<EditorView, { state: EditorView['state']; viewport: EditorView['viewport']; ranges: EditorView['visibleRanges']; sets: DecorationSet[] }>();
-const classSetCache = new WeakMap<DecorationSet, boolean>();
-function hasLineClasses(set: DecorationSet): boolean {
-	const cached = classSetCache.get(set);
-	if (cached !== undefined) return cached;
-	let present = false;
-	for (const cursor = set.iter(); cursor.value; cursor.next()) {
-		const spec = cursor.value.spec as LineSpec;
-		if (cursor.from === cursor.to && !spec.widget && !spec.block && classNames(spec)) { present = true; break; }
-	}
-	classSetCache.set(set, present);
-	return present;
+
+const FLAG_MATH_SOURCE_BLOCK = 1;
+const FLAG_LIST_OWNED_1_6 = 2;
+const FLAG_LIST_OWNED = 4;
+const FLAG_CODE_LINE = 8;
+const FLAG_CALLOUT_LINE = 16;
+const FLAG_LIST_MARKER_LINE = 32;
+const FLAG_HYPERMD_LIST_1_6 = 64;
+
+interface LineSpec { widget?: unknown; block?: boolean; class?: string; attributes?: { class?: string } }
+const decorationFlagCache = new WeakMap<Decoration, number>();
+
+const TOKEN_FLAGS = new Map<string, number>([
+	['paraflow-math-source-block', FLAG_MATH_SOURCE_BLOCK],
+	['paraflow-list-owned-line', FLAG_LIST_OWNED],
+	['paraflow-list-owned-line-1', FLAG_LIST_OWNED_1_6],
+	['paraflow-list-owned-line-2', FLAG_LIST_OWNED_1_6],
+	['paraflow-list-owned-line-3', FLAG_LIST_OWNED_1_6],
+	['paraflow-list-owned-line-4', FLAG_LIST_OWNED_1_6],
+	['paraflow-list-owned-line-5', FLAG_LIST_OWNED_1_6],
+	['paraflow-list-owned-line-6', FLAG_LIST_OWNED_1_6],
+	['paraflow-code-line', FLAG_CODE_LINE],
+	['paraflow-callout-line', FLAG_CALLOUT_LINE],
+	['paraflow-list-marker-line', FLAG_LIST_MARKER_LINE],
+	['HyperMD-list-line-1', FLAG_HYPERMD_LIST_1_6],
+	['HyperMD-list-line-2', FLAG_HYPERMD_LIST_1_6],
+	['HyperMD-list-line-3', FLAG_HYPERMD_LIST_1_6],
+	['HyperMD-list-line-4', FLAG_HYPERMD_LIST_1_6],
+	['HyperMD-list-line-5', FLAG_HYPERMD_LIST_1_6],
+	['HyperMD-list-line-6', FLAG_HYPERMD_LIST_1_6],
+]);
+
+function flagsForToken(token: string): number {
+	return TOKEN_FLAGS.get(token) ?? 0;
 }
+
+function parseClassString(raw: string | undefined): number {
+	if (!raw) return 0;
+	let mask = 0;
+	let start = -1;
+	for (let i = 0; i <= raw.length; i++) {
+		const code = i < raw.length ? raw.charCodeAt(i) : 32;
+		const ws = code <= 32;
+		if (!ws && start < 0) start = i;
+		else if (ws && start >= 0) {
+			mask |= flagsForToken(raw.slice(start, i));
+			start = -1;
+		}
+	}
+	return mask;
+}
+
+function flagsForDecoration(decoration: Decoration): number {
+	const cached = decorationFlagCache.get(decoration);
+	if (cached !== undefined) return cached;
+	const spec = decoration.spec as LineSpec;
+	const mask = spec.widget || spec.block ? 0 : (parseClassString(spec.class) | parseClassString(spec.attributes?.class));
+	decorationFlagCache.set(decoration, mask);
+	return mask;
+}
+
 export function registerLineLayoutProvider(provider: (view: EditorView) => DecorationSet): void { layoutProviders.add(provider); }
 export function lineClassSources(view: EditorView): DecorationSet[] {
 	const previous = sourceCache.get(view);
 	if (previous?.state === view.state && previous.viewport === view.viewport && previous.ranges === view.visibleRanges) return previous.sets;
 	const sets = view.state.facet(EditorView.decorations).filter(provider => typeof provider !== 'function' || !layoutProviders.has(provider))
-		.map(provider => typeof provider === 'function' ? provider(view) : provider).filter(set => !isGeometryOnly(set) && hasLineClasses(set));
+		.map(provider => typeof provider === 'function' ? provider(view) : provider).filter(set => set !== Decoration.none && !isGeometryOnly(set));
 	sourceCache.set(view, { state: view.state, viewport: view.viewport, ranges: view.visibleRanges, sets });
 	return sets;
 }
@@ -38,78 +87,95 @@ class ListOriginWidget extends WidgetType {
 	}
 }
 const originWidget = new ListOriginWidget();
+const listPaddingLine = Decoration.line({ attributes: { style: listPadding } });
+const nativeOriginDeco = Decoration.widget({ widget: originWidget, side: -10000 });
 
 interface LayoutCache {
 	sets: readonly DecorationSet[];
 	lists: boolean;
 	callouts: boolean;
+	from: number;
+	to: number;
 	decorations: DecorationSet;
+	origins: Set<number>;
 }
-interface OriginCache { sets: readonly DecorationSet[]; lists: boolean; callouts: boolean; origins: Set<number> }
-const originCache = new WeakMap<EditorView, OriginCache>();
-function sameOriginInputs(previous: OriginCache | undefined, sets: readonly DecorationSet[], lists: boolean, callouts: boolean): previous is OriginCache {
-	return !!previous && previous.lists === lists && previous.callouts === callouts && previous.sets.length === sets.length &&
-		sets.every((set, index) => set === previous.sets[index]);
-}
-interface LineSpec { widget?: unknown; block?: boolean; class?: string; attributes?: { class?: string } }
+const layoutCache = new WeakMap<EditorView, LayoutCache>();
 
-function classNames(spec: LineSpec): string {
-	return `${spec.class ?? ''} ${spec.attributes?.class ?? ''}`.trim();
-}
-
-function classesFor(set: DecorationSet, rows: Map<number, Set<string>>): void {
-	for (const cursor = set.iter(); cursor.value; cursor.next()) {
-		const spec = cursor.value.spec as LineSpec;
-		if (cursor.from !== cursor.to || spec.widget || spec.block) continue;
-		const classes = classNames(spec);
-		if (!classes) continue;
-		const row = rows.get(cursor.from) ?? new Set<string>();
-		rows.set(cursor.from, row);
-		for (const name of classes.split(/\s+/u)) row.add(name);
+function layoutWindow(view: EditorView): { from: number; to: number } {
+	let from = view.viewport.from;
+	let to = view.viewport.to;
+	for (const range of view.visibleRanges) {
+		if (range.from < from) from = range.from;
+		if (range.to > to) to = range.to;
 	}
+	return { from, to };
 }
 
 /** Source origins are owned by the same semantic line decorations as their gutters. */
 export function ownedLineOrigins(view: EditorView, lists: boolean, callouts: boolean): Set<number> {
-	const sets = lineClassSources(view), previous = originCache.get(view);
-	if (sameOriginInputs(previous, sets, lists, callouts)) return previous.origins;
-	const rows = new Map<number, Set<string>>();
-	for (const set of sets) classesFor(set, rows);
-	const owned = new Set<number>();
-	for (const [from, classes] of rows) {
-		if (ownsOrigin(classes, lists, callouts)) owned.add(from);
+	return lineLayout(view, lists, callouts).origins;
+}
+
+function ownsNative(flags: number, lists: boolean, callouts: boolean): boolean {
+	if (flags & (FLAG_LIST_OWNED | FLAG_CODE_LINE)) return false;
+	if (!lists && !(callouts && (flags & FLAG_CALLOUT_LINE))) return false;
+	return (flags & (FLAG_LIST_MARKER_LINE | FLAG_HYPERMD_LIST_1_6)) !== 0;
+}
+
+function collectRowFlags(sets: readonly DecorationSet[], from: number, to: number): Map<number, number> {
+	const rows = new Map<number, number>();
+	for (const set of sets) {
+		set.between(from, to, (at, end, value) => {
+			if (at !== end) return;
+			const mask = flagsForDecoration(value);
+			if (mask) rows.set(at, (rows.get(at) ?? 0) | mask);
+		});
 	}
-	originCache.set(view, { sets, lists, callouts, origins: owned });
-	return owned;
+	return rows;
 }
 
-function ownsOrigin(classes: Set<string>, lists: boolean, callouts: boolean): boolean {
-	return classes.has('paraflow-code-line') || classes.has('paraflow-math-source-block') ||
-		Array.from(classes).some(name => /^paraflow-list-owned-line-[1-6]$/u.test(name)) || ownsNative(classes, lists, callouts);
+function appendRowLayout(
+	at: number,
+	flags: number,
+	lists: boolean,
+	callouts: boolean,
+	origins: Set<number>,
+	lines: ReturnType<Decoration['range']>[],
+): void {
+	if (flags & FLAG_MATH_SOURCE_BLOCK) { origins.add(at); return; }
+	const owned = (flags & FLAG_LIST_OWNED_1_6) !== 0;
+	const native = ownsNative(flags, lists, callouts);
+	const padded = owned || native;
+	if (padded || (flags & FLAG_CODE_LINE)) origins.add(at);
+	if (padded) lines.push(listPaddingLine.range(at));
+	if (native) lines.push(nativeOriginDeco.range(at));
 }
 
-function ownsNative(classes: Set<string>, lists: boolean, callouts: boolean): boolean {
-	if (classes.has('paraflow-list-owned-line') || classes.has('paraflow-code-line')) return false;
-	if (!lists && !(callouts && classes.has('paraflow-callout-line'))) return false;
-	return classes.has('paraflow-list-marker-line') || Array.from(classes).some(name => /^HyperMD-list-line-[1-6]$/u.test(name));
-}
-
-function layoutFor(sets: readonly DecorationSet[], lists: boolean, callouts: boolean): DecorationSet {
-	const rows = new Map<number, Set<string>>();
-	for (const set of sets) classesFor(set, rows);
+function buildLayout(sets: readonly DecorationSet[], from: number, to: number, lists: boolean, callouts: boolean): LayoutCache {
+	const rows = collectRowFlags(sets, from, to);
+	const origins = new Set<number>();
 	const lines: ReturnType<Decoration['range']>[] = [];
-	for (const [from, classes] of rows) {
-		if (classes.has('paraflow-math-source-block')) continue;
-		const owned = Array.from(classes).some(name => /^paraflow-list-owned-line-[1-6]$/u.test(name));
-		const native = ownsNative(classes, lists, callouts);
-		if (owned || native) lines.push(Decoration.line({ attributes: { style: listPadding } }).range(from));
-		if (native) lines.push(Decoration.widget({ widget: originWidget, side: -10000 }).range(from));
+	const sortedFroms = [...rows.keys()].sort((a, b) => a - b);
+	for (const at of sortedFroms) {
+		appendRowLayout(at, rows.get(at)!, lists, callouts, origins, lines);
 	}
-	return Decoration.set(lines, true);
+	return { sets, lists, callouts, from, to, origins, decorations: Decoration.set(lines, false) };
 }
 
-function matches(cache: LayoutCache | undefined, sets: readonly DecorationSet[], lists: boolean, callouts: boolean): cache is LayoutCache {
-	return !!cache && cache.lists === lists && cache.callouts === callouts && cache.sets.length === sets.length &&
+function lineLayout(view: EditorView, lists: boolean, callouts: boolean): LayoutCache {
+	const sets = lineClassSources(view);
+	const { from, to } = layoutWindow(view);
+	const previous = layoutCache.get(view);
+	if (matches(previous, sets, from, to, lists, callouts)) return previous;
+	const layout = buildLayout(sets, from, to, lists, callouts);
+	layoutCache.set(view, layout);
+	return layout;
+}
+
+function matches(cache: LayoutCache | undefined, sets: readonly DecorationSet[], from: number, to: number, lists: boolean, callouts: boolean): cache is LayoutCache {
+	return !!cache && cache.lists === lists && cache.callouts === callouts &&
+		cache.from === from && cache.to === to &&
+		cache.sets.length === sets.length &&
 		sets.every((set, index) => set === cache.sets[index]);
 }
 
@@ -119,16 +185,10 @@ export function createListLineLayout(
 	listEnabled: () => boolean,
 	calloutEnabled: () => boolean,
 ): Extension {
-	const cache = new WeakMap<EditorView, LayoutCache>();
 	const provide = (view: EditorView): DecorationSet => {
 		const lists = listEnabled(), callouts = calloutEnabled();
 		if (!isActive(view) || !lists && !callouts) return Decoration.none;
-		const sets = lineClassSources(view);
-		const previous = cache.get(view);
-		if (matches(previous, sets, lists, callouts)) return previous.decorations;
-		const decorations = layoutFor(sets, lists, callouts);
-		cache.set(view, { sets, lists, callouts, decorations });
-		return decorations;
+		return lineLayout(view, lists, callouts).decorations;
 	};
 	layoutProviders.add(provide);
 	return Prec.lowest(EditorView.decorations.of(provide));

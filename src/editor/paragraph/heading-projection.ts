@@ -17,8 +17,18 @@ import { Decoration, EditorView, keymap, WidgetType, type DecorationSet } from '
 import type { Tree } from '@lezer/common';
 import type { AtxHeadingBlock, ParagraphBlock, SetextHeadingBlock } from './model.js';
 import { confirmedSyntaxEnd, discoverAtxHeadings, discoverParagraphAuthority, type HeadingBodyLine } from './syntax.js';
-import { discoverSetextHeadings } from './setext.js';
-import { classifyCurrentSelectionMode, requireCompositionState } from '../runtime/input-state.js';
+import {
+	recordPartialConfirmedTo,
+	shouldDeferViewportBackgroundTick,
+	viewportParseBudgetExtension,
+} from './viewport-parse-budget.js';
+import { discoverSetextHeadings, isPotentialSetextUnderlineText, mapSetextHeading, propagateSetextHeadings, shiftSetextHeading } from './setext.js';
+import { isNumberingIntentEffect } from '../structured-list/numbering-intent.js';
+import { classifyCurrentSelectionMode, compositionEnded, compositionStarted, requireCompositionState } from '../runtime/input-state.js';
+import { pendingMathRanges } from '../math/candidate-ranges.js';
+import { acceptedMath } from '../math/syntax.js';
+import { codeDraft } from '../code-blocks/draft-state.js';
+import { isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
 
 export const containerHeadingBodyLines = Facet.define<(state: EditorState) => readonly HeadingBodyLine[]>();
 
@@ -69,9 +79,10 @@ export interface HeadingPresentation {
 }
 
 interface HeadingFieldState extends HeadingProjectionState {
+	readonly bodyLineCount: number;
 	readonly enabled: boolean;
 	readonly editEligibleBlocks: () => readonly ParagraphBlock[];
-	readonly tree: Tree;
+	readonly tree: Tree | null;
 	readonly confirmedTo: number;
 }
 
@@ -298,7 +309,7 @@ function sameFocusedHeading(
 
 function projectHeadings(
 	state: EditorState,
-	tree: Tree,
+	tree: Tree | null,
 	complete: boolean,
 	headings: readonly AtxHeadingBlock[],
 	editEligibleBlocks: () => readonly ParagraphBlock[],
@@ -368,8 +379,9 @@ function projectHeadings(
 		atomicRanges: RangeSet.of([...stable.map((heading) =>
 			new HeadingPrefixRangeValue().range(heading.prefixFrom, heading.prefixTo)),
 			...setextHeadings.map(heading => new HeadingPrefixRangeValue().range(heading.contentTo, heading.to))], true),
+		bodyLineCount: bodyLines(state).length,
 		complete,
-		confirmedTo: confirmedSyntaxEnd(state),
+		confirmedTo: complete ? state.doc.length : confirmedSyntaxEnd(state),
 		decorations: Decoration.set(decorations, true),
 		enabled: state.facet(headingProjectionEnabled)(state),
 		editEligibleBlocks,
@@ -409,57 +421,259 @@ const headingProjectionEnabled = Facet.define<
 	combine: (predicates) => (state) => predicates.every((predicate) => predicate(state)),
 });
 
-export const headingProjectionField = StateField.define<HeadingFieldState>({
-	create: build,
-	update(value, transaction) {
-		const tree = syntaxTree(transaction.state);
-		const complete = syntaxTreeAvailable(transaction.state, transaction.state.doc.length);
-		const confirmedTo = confirmedSyntaxEnd(transaction.state);
-		const enabled = transaction.state.facet(headingProjectionEnabled)(transaction.state);
-		if (!enabled && value.enabled === enabled && value.editSession === null && !transaction.docChanged &&
-			!transaction.reconfigured &&
-			value.tree === tree && value.confirmedTo === confirmedTo) return value;
-		if (!transaction.docChanged && !transaction.reconfigured &&
-			value.tree === tree && value.confirmedTo === confirmedTo) {
-			if (!transaction.selection && enabled && value.enabled === enabled) return value;
-			const editSession = enabled
-				? editSessionAfterTransaction(
-					value,
-					transaction,
-					value.headings,
-					value.editEligibleBlocks,
-				)
-				: null;
-			const focusedHeading = enabled
-				? focusedCommittedHeading(transaction.state, value.headings, editSession)
-				: null;
-			if (value.enabled === enabled && editSession === value.editSession &&
-				sameFocusedHeading(focusedHeading, value.focusedHeading)) return value;
-			return projectHeadings(
-				transaction.state,
-				value.tree,
-				value.complete,
-				value.headings,
-				value.editEligibleBlocks,
-				editSession,
-			);
+const headingSensitiveChars = /[\n`~$<>]/u;
+const atxCandidatePattern = /^(?:[ \t]*>[ \t]?)*[ \t]{0,3}#/u;
+
+function mapAtxHeading(heading: AtxHeadingBlock, transaction: Transaction, firstChange: number): AtxHeadingBlock {
+	if (heading.to < firstChange) return heading;
+	return {
+		...heading,
+		from: transaction.changes.mapPos(heading.from, 1),
+		to: transaction.changes.mapPos(heading.to, -1),
+		prefixFrom: transaction.changes.mapPos(heading.prefixFrom, 1),
+		prefixTo: transaction.changes.mapPos(heading.prefixTo, 1),
+		contentFrom: transaction.changes.mapPos(heading.contentFrom, 1),
+	};
+}
+
+function shiftAtxHeading(heading: AtxHeadingBlock, delta: number, afterPos: number): AtxHeadingBlock {
+	if (delta === 0 || heading.to < afterPos) return heading;
+	return {
+		...heading,
+		from: heading.from + delta,
+		to: heading.to + delta,
+		prefixFrom: heading.prefixFrom + delta,
+		prefixTo: heading.prefixTo + delta,
+		contentFrom: heading.contentFrom + delta,
+	};
+}
+
+function isAllowedHeadingFastEffect(effect: StateEffect<unknown>): boolean {
+	return isNumberingIntentEffect(effect) || effect.is(compositionStarted) || effect.is(compositionEnded);
+}
+
+function isSafeHeadingFastSpan(
+	value: HeadingFieldState,
+	transaction: Transaction,
+	fromA: number,
+	toA: number,
+	fromB: number,
+	toB: number,
+	ins: string,
+): boolean {
+	if (headingSensitiveChars.test(ins)) return false;
+	const oldSlice = fromA < toA ? transaction.startState.doc.sliceString(fromA, toA) : '';
+	if (headingSensitiveChars.test(oldSlice)) return false;
+	const oldLine = transaction.startState.doc.lineAt(fromA);
+	const newLine = transaction.newDoc.lineAt(fromB);
+	if (toA > oldLine.to || toB > newLine.to) return false;
+	if (atxCandidatePattern.test(oldLine.text) || atxCandidatePattern.test(newLine.text)) return false;
+	if (isPotentialSetextUnderlineText(oldLine.text) || isPotentialSetextUnderlineText(newLine.text)) return false;
+	const nextOldText = oldLine.number < transaction.startState.doc.lines
+		? transaction.startState.doc.line(oldLine.number + 1).text
+		: undefined;
+	const nextNewText = newLine.number < transaction.newDoc.lines
+		? transaction.newDoc.line(newLine.number + 1).text
+		: undefined;
+	if ((nextOldText !== undefined && isPotentialSetextUnderlineText(nextOldText)) ||
+		(nextNewText !== undefined && isPotentialSetextUnderlineText(nextNewText))) return false;
+	return !value.headings.some(h => h.from <= oldLine.to && oldLine.from <= h.to) &&
+		!value.setextHeadings.some(h => h.from <= oldLine.to && oldLine.from <= h.to);
+}
+
+function spanCoveredByHeadingPrefix(value: HeadingFieldState, fromA: number, toA: number): boolean {
+	if (value.complete) return true;
+	return toA < value.confirmedTo || fromA > value.confirmedTo + 2;
+}
+
+function canFastMapHeadingPrefix(value: HeadingFieldState, transaction: Transaction, enabled: boolean): boolean {
+	if (transaction.reconfigured || enabled !== value.enabled) return false;
+	if (!value.complete && value.confirmedTo < 4096) return false;
+	return value.editSession === null && value.focusedHeading === null;
+}
+
+function shouldDeferHeadingBgTick(value: HeadingFieldState, transaction: Transaction): boolean {
+	return shouldDeferViewportBackgroundTick(
+		transaction,
+		value.confirmedTo,
+		confirmedSyntaxEnd(transaction.state),
+	);
+}
+
+function tryFastMapHeadingState(
+	value: HeadingFieldState,
+	transaction: Transaction,
+	enabled: boolean,
+): HeadingFieldState | null {
+	if (!canFastMapHeadingPrefix(value, transaction, enabled)) return null;
+	if (transaction.effects.some(effect => !isAllowedHeadingFastEffect(effect))) return null;
+	let safe = true;
+	let firstChange = Infinity;
+	let maxToA = -1;
+	let minFromB = Infinity;
+	let maxToB = -1;
+	let oldLineFrom = -1;
+	let spanCount = 0;
+	transaction.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+		if (!safe) return;
+		spanCount++;
+		const olFrom = transaction.startState.doc.lineAt(fromA).from;
+		if (oldLineFrom === -1) oldLineFrom = olFrom;
+		else if (olFrom !== oldLineFrom) { safe = false; return; }
+		if (fromA < firstChange) firstChange = fromA;
+		if (toA > maxToA) maxToA = toA;
+		if (fromB < minFromB) minFromB = fromB;
+		if (toB > maxToB) maxToB = toB;
+		if (!spanCoveredByHeadingPrefix(value, fromA, toA) ||
+			!isSafeHeadingFastSpan(value, transaction, fromA, toA, fromB, toB, inserted.toString())) {
+			safe = false;
 		}
-		const headings = discoverAtxHeadings(transaction.state, bodyLines(transaction.state));
-		const editEligibleBlocks = headingEditEligibleBlocks(transaction.state);
-		// Joined history stores inverse effects newest-to-oldest. The final
-		// snapshot describes the state before the entire undo group.
-		const restored = transaction.effects.filter(effect => effect.is(restoreHeadingEditSession)).at(-1);
-		return projectHeadings(
-			transaction.state,
-			tree,
-			complete,
-			headings,
-			editEligibleBlocks,
-			enabled
-				? restored && (!restored.value || isHeadingEditLineEligible(editEligibleBlocks(), restored.value.lineFrom, restored.value.lineTo))
-					? restored.value : editSessionAfterTransaction(value, transaction, headings, editEligibleBlocks)
-				: null,
-		);
+	});
+	if (!safe || spanCount === 0) return null;
+	if (!isSingleLineBlockStructureStable(
+		transaction.startState.doc, transaction.newDoc, firstChange, maxToA, minFromB, maxToB)) {
+		return null;
+	}
+	// Ensure new selection didn't land on a heading or start a heading edit session
+	const sel = transaction.state.selection;
+	if (sel.ranges.length === 1) {
+		const selLine = transaction.state.doc.lineAt(sel.main.head);
+		if (atxCandidatePattern.test(selLine.text)) return null;
+	}
+	propagateSetextHeadings(transaction);
+	const delta = transaction.newDoc.length - transaction.startState.doc.length;
+	const singleSpan = spanCount === 1;
+	const headings = value.headings.length === 0
+		? value.headings
+		: Object.freeze(singleSpan
+			? value.headings.map(h => shiftAtxHeading(h, delta, maxToA))
+			: value.headings.map(h => mapAtxHeading(h, transaction, firstChange)));
+	const setextHeadings = value.setextHeadings.length === 0
+		? value.setextHeadings
+		: Object.freeze(singleSpan
+			? value.setextHeadings.map(h => shiftSetextHeading(h, delta, maxToA))
+			: value.setextHeadings.map(h => mapSetextHeading(h, transaction, firstChange)));
+	const presentations = value.presentations.length === 0
+		? value.presentations
+		: Object.freeze(singleSpan
+			? value.presentations.map(p => p.to < maxToA ? p : Object.freeze({ ...p, from: p.from + delta, to: p.to + delta }))
+			: value.presentations.map(p => p.to < firstChange ? p : Object.freeze({
+				...p,
+				from: transaction.changes.mapPos(p.from, 1),
+				to: transaction.changes.mapPos(p.to, -1),
+			})));
+	return Object.freeze({
+		atomicRanges: value.atomicRanges.map(transaction.changes),
+		bodyLineCount: value.bodyLineCount,
+		complete: value.complete,
+		confirmedTo: value.complete ? transaction.newDoc.length : transaction.changes.mapPos(value.confirmedTo, 1),
+		decorations: value.decorations.map(transaction.changes),
+		enabled,
+		editEligibleBlocks: headingEditEligibleBlocks(transaction.state),
+		editSession: null,
+		focusedHeading: null,
+		headings,
+		setextHeadings,
+		setextDecorations: value.setextDecorations.map(transaction.changes),
+		presentations,
+		tree: null,
+	});
+}
+
+function headingFacetsUnchangedOnNonDocTx(value: HeadingFieldState, transaction: Transaction): boolean {
+	if (transaction.reconfigured ||
+		transaction.startState.facet(acceptedMath) !== transaction.state.facet(acceptedMath) ||
+		pendingMathRanges(transaction.startState) !== pendingMathRanges(transaction.state) ||
+		transaction.startState.facet(codeDraft) !== transaction.state.facet(codeDraft)) {
+		return false;
+	}
+	return transaction.effects.length === 0 || bodyLines(transaction.state).length === value.bodyLineCount;
+}
+
+function canSkipNonHeadingSelectionUpdate(value: HeadingFieldState, transaction: Transaction, enabled: boolean): boolean {
+	if (!enabled || value.enabled !== enabled || value.editSession !== null || value.focusedHeading !== null) return false;
+	const sel = transaction.state.selection;
+	if (sel.ranges.length !== 1) return false;
+	const line = transaction.state.doc.lineAt(sel.main.head);
+	if (sel.main.anchor < line.from || sel.main.anchor > line.to) return false;
+	return !atxCandidatePattern.test(line.text);
+}
+
+function updateSelectionOnlyHeadingState(
+	value: HeadingFieldState,
+	transaction: Transaction,
+	enabled: boolean,
+): HeadingFieldState {
+	if (!transaction.selection && enabled && value.enabled === enabled) return value;
+	if (!enabled && value.enabled === enabled && value.editSession === null) return value;
+	if (canSkipNonHeadingSelectionUpdate(value, transaction, enabled)) return value;
+	const editSession = enabled
+		? editSessionAfterTransaction(value, transaction, value.headings, value.editEligibleBlocks)
+		: null;
+	const focusedHeading = enabled
+		? focusedCommittedHeading(transaction.state, value.headings, editSession)
+		: null;
+	if (value.enabled === enabled && editSession === value.editSession &&
+		sameFocusedHeading(focusedHeading, value.focusedHeading)) return value;
+	return projectHeadings(
+		transaction.state,
+		value.tree,
+		value.complete,
+		value.headings,
+		value.editEligibleBlocks,
+		editSession,
+	);
+}
+
+function finalizeHeadingState(state: EditorState, next: HeadingFieldState): HeadingFieldState {
+	if (!next.complete) {
+		recordPartialConfirmedTo(state, next.confirmedTo);
+	}
+	return next;
+}
+
+function computeNextHeadingFieldState(value: HeadingFieldState, transaction: Transaction): HeadingFieldState {
+	const enabled = transaction.state.facet(headingProjectionEnabled)(transaction.state);
+	if (transaction.docChanged) {
+		const fastMapped = tryFastMapHeadingState(value, transaction, enabled);
+		if (fastMapped) return fastMapped;
+		propagateSetextHeadings(transaction);
+	} else if (headingFacetsUnchangedOnNonDocTx(value, transaction)) {
+		if (value.complete || shouldDeferHeadingBgTick(value, transaction)) {
+			return updateSelectionOnlyHeadingState(value, transaction, enabled);
+		}
+		const tree = syntaxTree(transaction.state);
+		const confirmedTo = confirmedSyntaxEnd(transaction.state);
+		if (value.tree !== null && value.tree === tree && value.confirmedTo === confirmedTo) {
+			return updateSelectionOnlyHeadingState(value, transaction, enabled);
+		}
+	}
+	const tree = syntaxTree(transaction.state);
+	const complete = syntaxTreeAvailable(transaction.state, transaction.state.doc.length);
+	const headings = discoverAtxHeadings(transaction.state, bodyLines(transaction.state));
+	const editEligibleBlocks = headingEditEligibleBlocks(transaction.state);
+	// Joined history stores inverse effects newest-to-oldest. The final
+	// snapshot describes the state before the entire undo group.
+	const restored = transaction.effects.filter(effect => effect.is(restoreHeadingEditSession)).at(-1);
+	return projectHeadings(
+		transaction.state,
+		tree,
+		complete,
+		headings,
+		editEligibleBlocks,
+		enabled
+			? restored && (!restored.value || isHeadingEditLineEligible(editEligibleBlocks(), restored.value.lineFrom, restored.value.lineTo))
+				? restored.value : editSessionAfterTransaction(value, transaction, headings, editEligibleBlocks)
+			: null,
+	);
+}
+
+export const headingProjectionField = StateField.define<HeadingFieldState>({
+	create(state) {
+		return finalizeHeadingState(state, build(state));
+	},
+	update(value, transaction) {
+		return finalizeHeadingState(transaction.state, computeNextHeadingFieldState(value, transaction));
 	},
 	provide: field => invertedEffects.of(transaction => {
 		if (!transaction.docChanged) return [];
@@ -565,6 +779,7 @@ export function createHeadingProjection(
 				color: `var(--h${level}-color)`, lineHeight: `var(--h${level}-line-height)`,
 			}];
 		}))),
+		viewportParseBudgetExtension,
 		headingProjectionEnabled.of(isStateActive),
 		headingProjectionField,
 		// Line-spanning replacements must be state-direct so CM can build its viewport.

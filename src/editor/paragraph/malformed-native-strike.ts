@@ -58,15 +58,21 @@ export class LiteralStrikeWidget extends WidgetType {
 	private static readonly cleanups = new WeakMap<HTMLElement, () => void>();
 	constructor(private readonly from: number, private readonly text: string, private readonly isOwnerActive: () => boolean) { super(); }
 	eq(other: LiteralStrikeWidget): boolean {
-		return this.from === other.from && this.text === other.text && this.isOwnerActive === other.isOwnerActive;
+		return this.text === other.text && this.isOwnerActive === other.isOwnerActive;
 	}
 	toDOM(view: EditorView): HTMLElement {
 		const element = createDetachedEl(view.dom.ownerDocument, 'span');
 		element.className = 'paraflow-invalid-native-strike';
 		element.dataset.paraflowLiteralStrike = '';
 		element.textContent = this.text;
+		const currentFrom = (): number => {
+			if (view.dom.contains(element)) {
+				try { return view.posAtDOM(element); } catch { /* detached fallback */ }
+			}
+			return this.from;
+		};
 		LiteralStrikeWidget.cleanups.set(element, bindRenderedSourceClick(view, element, (node, offset) =>
-			node === element.firstChild ? this.from + offset : null, this.isOwnerActive));
+			node === element.firstChild ? currentFrom() + offset : null, this.isOwnerActive));
 		return element;
 	}
 	destroy(dom: HTMLElement): void { LiteralStrikeWidget.cleanups.get(dom)!(); LiteralStrikeWidget.cleanups.delete(dom); }

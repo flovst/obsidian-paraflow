@@ -10,7 +10,7 @@ import {deleteTrack,insertTrack,mergeCells,unmergeCell} from './operations';
 import {gridToHtml} from './serialization';
 import {findEditableTableSources,TableEditSession} from './edit-session';
 import type {TableEditingOptions} from './editing-types';
-import {bookmarkRange,rangeFromBookmark,type TableActionTarget,type TextBookmark} from './action-target';
+import {bookmarkRange,rangeFromBookmark,registerHtmlTableDom,unregisterHtmlTableDom,type TableActionTarget,type TextBookmark} from './action-target';
 import {showTableContextMenu} from './html-context-menu';
 import {isTableMenuTarget} from './native-menu';
 import {admittedFragment} from './admitted-dom';
@@ -69,32 +69,60 @@ export class HtmlTableController implements TableActionTarget {
 	private trackDrag:{axis:'row'|'column';first:number;last:number;source:string;geometry:TrackGeometry;cursor:TableTrackDragCursor;preview:TableDragPreview;cue:HTMLElement;point:{x:number;y:number}}|null=null;
 	private dragFrame:number|null=null;
 	private edgeControls:TableEdgeControls|null=null;
+	private gestureDoc:Document|null=null;
+	private selectionDoc:Document|null=null;
 	constructor(readonly view:EditorView,session:TableEditSession,readonly options:TableEditingOptions){
 		this.session=session;this.current=this.anchor={row:0,column:0};this.rectangle=closeSelection(session.table,this.anchor,this.anchor);this.trackRectangle={top:0,left:0,bottom:0,right:0};
-		this.dom=createDetachedEl(view.dom.ownerDocument, 'div');this.dom.className='paraflow-html-table-editor';this.dom.dataset.pfTableFrom=String(session.target.from);this.dom.setAttribute('contenteditable','false');
+		this.dom=createDetachedEl(view.dom.ownerDocument, 'div');this.dom.className='paraflow-html-table-editor';this.dom.setAttribute('contenteditable','false');
+		registerHtmlTableDom(this.dom,()=>this.session.target.from);
 		let owners=selectionOwners.get(view);if(!owners){owners=new Set();selectionOwners.set(view,owners);}owners.add(this);
 		this.render();
 		this.refreshOptions();
 		this.edgeControls=new TableEdgeControls(this.view.dom,this.dom,()=>this.options.isActive(this.view)&&this.options.isActiveView?.(this.view)!==false,this.dom);
 		this.dom.addEventListener('pointerdown',this.pointerDown);this.dom.addEventListener('pointermove',this.pointerMove);
-		this.dom.ownerDocument.addEventListener('pointerup',this.pointerUp);
-		this.dom.ownerDocument.addEventListener('pointermove',this.dragMove,true);
-		this.dom.ownerDocument.addEventListener('scroll',this.scheduleDrag,true);
-		this.dom.ownerDocument.defaultView!.addEventListener('blur',this.cancelDrag);
-		this.dom.ownerDocument.defaultView!.addEventListener('resize',this.cancelDrag);
-		this.dom.ownerDocument.addEventListener('pointercancel',this.cancelDrag);
-		this.dom.ownerDocument.addEventListener('keydown',this.dragKeyDown,true);
 		this.dom.ownerDocument.addEventListener('pointerdown',this.outerPointerDown,true);
-		this.dom.ownerDocument.addEventListener('pointerdown',this.externalSelection,true);
-		this.dom.ownerDocument.addEventListener('focusin',this.externalSelection,true);
-		this.dom.ownerDocument.addEventListener('copy',this.copy,true);
-		this.dom.ownerDocument.addEventListener('selectionchange',this.publishSourceSelection);
 		this.dom.addEventListener('beforeinput',this.beforeInput);this.dom.addEventListener('input',this.input);this.dom.addEventListener('keydown',this.keyDown);
 		this.dom.addEventListener('contextmenu',this.contextMenu);this.dom.addEventListener('paste',this.paste);
 		this.dom.addEventListener('click',this.linkClick,true);
 		this.dom.addEventListener('compositionstart',this.compositionStart);
 		this.dom.addEventListener('compositionend',this.compositionEnd);
 		this.dom.addEventListener('focusin',event=>{if(this.restoringFocus)return;const cell=this.getEventCell(event);if(cell){this.claimSelection();this.current=this.position(cell);if(!this.selecting)this.select(this.current,this.current,false);}});
+	}
+	private bindGestureListeners():void {
+		if(this.gestureDoc||this.destroyed)return;
+		const doc=this.gestureDoc=this.dom.ownerDocument;
+		doc.addEventListener('pointerup',this.pointerUp);
+		doc.addEventListener('pointermove',this.dragMove,true);
+		doc.addEventListener('scroll',this.scheduleDrag,true);
+		doc.defaultView!.addEventListener('blur',this.cancelDrag);
+		doc.defaultView!.addEventListener('resize',this.cancelDrag);
+		doc.addEventListener('pointercancel',this.cancelDrag);
+		doc.addEventListener('keydown',this.dragKeyDown,true);
+	}
+	private releaseGestureListeners():void {
+		const doc=this.gestureDoc;if(!doc)return;this.gestureDoc=null;
+		doc.removeEventListener('pointerup',this.pointerUp);
+		doc.removeEventListener('pointermove',this.dragMove,true);
+		doc.removeEventListener('scroll',this.scheduleDrag,true);
+		doc.defaultView!.removeEventListener('blur',this.cancelDrag);
+		doc.defaultView!.removeEventListener('resize',this.cancelDrag);
+		doc.removeEventListener('pointercancel',this.cancelDrag);
+		doc.removeEventListener('keydown',this.dragKeyDown,true);
+	}
+	private bindSelectionListeners():void {
+		if(this.selectionDoc||this.destroyed)return;
+		const doc=this.selectionDoc=this.dom.ownerDocument;
+		doc.addEventListener('pointerdown',this.externalSelection,true);
+		doc.addEventListener('focusin',this.externalSelection,true);
+		doc.addEventListener('copy',this.copy,true);
+		doc.addEventListener('selectionchange',this.publishSourceSelection);
+	}
+	private releaseSelectionListeners():void {
+		const doc=this.selectionDoc;if(!doc)return;this.selectionDoc=null;
+		doc.removeEventListener('pointerdown',this.externalSelection,true);
+		doc.removeEventListener('focusin',this.externalSelection,true);
+		doc.removeEventListener('copy',this.copy,true);
+		doc.removeEventListener('selectionchange',this.publishSourceSelection);
 	}
 	get positions():CellPosition[]{return this.session.table.cells.filter(cell=>intersects(cell,this.rectangle)).map(({row,column})=>({row,column}));}
 	refreshOptions():void {
@@ -161,16 +189,16 @@ export class HtmlTableController implements TableActionTarget {
 	update(session:TableEditSession):void {
 		// The originating edit renders once with its destination cell after dispatch.
 		const replacement=this.writingSource?.target;
-		if(replacement&&session.target.from===replacement.from&&session.target.source===replacement.source&&session.target.kind===replacement.kind){this.session=session;this.dom.dataset.pfTableFrom=String(session.target.from);return;}
+		if(replacement&&session.target.from===replacement.from&&session.target.source===replacement.source&&session.target.kind===replacement.kind){this.session=session;return;}
 		if(session.target.source===this.session.target.source&&session.target.kind===this.session.target.kind){
-			this.session=session;this.dom.dataset.pfTableFrom=String(session.target.from);
+			this.session=session;
 			const selection=this.view.state.selection.main,active=this.dom.ownerDocument.activeElement;
 			if(active&&this.dom.contains(active)&&(selection.from<session.target.from||selection.to>session.target.to))(active as HTMLElement).blur();
 			return;
 		}
 		this.menu?.close();this.clearPreview();this.cancelDrag();const bookmark=this.textBookmark;
 		const focused=this.dom.contains(this.dom.ownerDocument.activeElement);this.session=session;
-		this.dom.dataset.pfTableFrom=String(session.target.from);this.current={row:Math.min(this.current.row,session.table.rows-1),column:Math.min(this.current.column,session.table.columns-1)};
+		this.current={row:Math.min(this.current.row,session.table.rows-1),column:Math.min(this.current.column,session.table.columns-1)};
 		this.rectangle=closeSelection(session.table,this.current,this.current);this.render();
 		const selection=this.view.state.selection.main;
 		if(focused&&!hasTableFocusRequest(this.view)&&selection.from>=session.target.from&&selection.to<=session.target.to){
@@ -185,7 +213,7 @@ export class HtmlTableController implements TableActionTarget {
 	}
 	private claimSelection(rectangular=false):void {
 		for(const owner of selectionOwners.get(this.view)!)if(owner!==this)owner.releaseSelection();
-		this.ownsSelection=true;
+		this.ownsSelection=true;this.bindSelectionListeners();
 		if(this.restoringFocus)return;
 		const selection=this.view.state.selection;
 		if(!rectangular&&this.session.target.kind==='html'&&selection.ranges.length===1&&selection.main.from>=this.session.target.from&&selection.main.to<=this.session.target.to)return;
@@ -196,7 +224,7 @@ export class HtmlTableController implements TableActionTarget {
 		if(isTableMenuTarget(target))return;
 		if(event.defaultPrevented||!target||this.dom.contains(target)||(target as Element).closest?.('.paraflow-table-toolbar,.paraflow-table-menu,.paraflow-table-size-popup,.modal-container,.modal'))return;
 		if(event.type==='focusin'&&target===this.dom.ownerDocument.body)return;
-		this.ownsSelection=false;
+		this.ownsSelection=false;this.releaseSelectionListeners();
 		if(this.view.contentDOM.contains(target))this.releaseSelection();
 	};
 	private copy=(event:ClipboardEvent):void=>{
@@ -223,7 +251,7 @@ export class HtmlTableController implements TableActionTarget {
 	};
 	releaseSelection():void {
 		this.textAnchor=null;
-		this.ownsSelection=false;this.cancelDrag();this.menu?.close();this.clearPreview();this.selecting=false;this.anchor=this.current;
+		this.ownsSelection=false;this.releaseSelectionListeners();this.cancelDrag();this.menu?.close();this.clearPreview();this.selecting=false;this.anchor=this.current;
 		this.rectangle=closeSelection(this.session.table,this.current,this.current);this.trackRectangle={top:this.current.row,bottom:this.current.row,left:this.current.column,right:this.current.column};this.paintSelection();
 	}
 	selectTracks(axis:'row'|'column'):void {this.textAnchor=null;const rectangle=this.trackRectangle;this.select(axis==='row'?{row:rectangle.top,column:0}:{row:0,column:rectangle.left},axis==='row'?{row:rectangle.bottom,column:this.session.table.columns-1}:{row:this.session.table.rows-1,column:rectangle.right});}
@@ -238,15 +266,16 @@ export class HtmlTableController implements TableActionTarget {
 	private pointerDown=(event:PointerEvent):void=>{
 		const cell=this.getEventCell(event);if(!cell||event.button!==0)return;
 		const link=(event.target as Element).closest('a');this.linkGesture=link?{anchor:link,x:event.clientX,y:event.clientY,cancelled:false}:null;
+		if(this.linkGesture)this.bindGestureListeners();
 		goalXStoreFor(this.view)?.write(null);
 		const position=this.position(cell);this.current=position;
 		const text=event.shiftKey?this.captureText(cell):null;
 		if(text){
-			this.pointerAnchor=position;this.textAnchor=text;this.select(position,position,false);
+			this.pointerAnchor=position;this.bindGestureListeners();this.textAnchor=text;this.select(position,position,false);
 			const caret=this.pointerCaret(cell,event);if(caret){event.preventDefault();this.restoreText({...text,focusNode:caret.startContainer,focusOffset:caret.startOffset});}
 		}
 		else if(event.shiftKey){event.preventDefault();this.textAnchor=null;this.select(this.anchor,position);this.dom.ownerDocument.getSelection()?.removeAllRanges();}
-		else{this.pointerAnchor=position;this.textAnchor=null;this.select(position,position,false);const caret=this.pointerCaret(cell,event);if(caret)this.textAnchor={cell:position,anchorNode:caret.startContainer,anchorOffset:caret.startOffset,focusNode:caret.startContainer,focusOffset:caret.startOffset};}
+		else{this.pointerAnchor=position;this.bindGestureListeners();this.textAnchor=null;this.select(position,position,false);const caret=this.pointerCaret(cell,event);if(caret)this.textAnchor={cell:position,anchorNode:caret.startContainer,anchorOffset:caret.startOffset,focusNode:caret.startContainer,focusOffset:caret.startOffset};}
 	};
 	private pointerCaret(cell:HTMLElement,event:MouseEvent):Range|null {
 		const caret=cell.ownerDocument.caretPositionFromPoint?.(event.clientX,event.clientY);
@@ -271,10 +300,10 @@ export class HtmlTableController implements TableActionTarget {
 			const table=this.dom.querySelector('table')!,point={x:event.clientX,y:event.clientY};
 			const preview=new TableDragPreview(table,Array.from(table.querySelectorAll<HTMLElement>('[aria-selected="true"]')),axis,point);
 			const cue=createDetachedEl(this.dom.ownerDocument, 'div');cue.className='paraflow-table-drag-cue';cue.dataset.pfAxis=axis;cue.hidden=true;preview.dom.append(cue);
-			this.trackDrag={axis,first,last,source:this.session.target.source,geometry:readTrackGeometry(table,this.session.table,axis),cursor:new TableTrackDragCursor(this.dom,axis),preview,cue,point};this.dom.dataset.pfTrackDrag=axis;this.trackDrag.cursor.move(event.target);
+			this.trackDrag={axis,first,last,source:this.session.target.source,geometry:readTrackGeometry(table,this.session.table,axis),cursor:new TableTrackDragCursor(this.dom,axis),preview,cue,point};this.bindGestureListeners();this.dom.dataset.pfTrackDrag=axis;this.trackDrag.cursor.move(event.target);
 	}
 	private outerPointerDown=(event:PointerEvent):void=>{
-		if(event.button!==0)return;const hit=this.outerHit(event);if(!hit)return;
+		if(event.button!==0||!this.dom.isConnected)return;const hit=this.outerHit(event);if(!hit)return;
 		this.startTrackDrag(event,hit.position,hit.axis);event.stopPropagation();
 	};
 	private outerHit(event:TablePointerHit):{axis:'row'|'column';position:CellPosition}|null {
@@ -329,10 +358,10 @@ export class HtmlTableController implements TableActionTarget {
 			else{drag.cue.style.left=`${box.left-left}px`;drag.cue.style.top=`${Math.max(box.top,Math.min(target.boundary-1,box.bottom-2))-top}px`;drag.cue.style.width=`${box.width}px`;}
 		});
 	};
-	private cancelDrag=():void=>{if(this.linkGesture)this.linkGesture.cancelled=true;this.pointerAnchor=null;if(this.dragFrame!==null){this.dom.ownerDocument.defaultView!.cancelAnimationFrame(this.dragFrame);this.dragFrame=null;}this.trackDrag?.cursor.destroy();this.trackDrag?.preview.destroy();this.trackDrag=null;delete this.dom.dataset.pfTrackDrag;delete this.dom.dataset.pfTrackHover;};
+	private cancelDrag=():void=>{this.releaseGestureListeners();if(this.linkGesture)this.linkGesture.cancelled=true;this.pointerAnchor=null;if(this.dragFrame!==null){this.dom.ownerDocument.defaultView!.cancelAnimationFrame(this.dragFrame);this.dragFrame=null;}this.trackDrag?.cursor.destroy();this.trackDrag?.preview.destroy();this.trackDrag=null;delete this.dom.dataset.pfTrackDrag;delete this.dom.dataset.pfTrackHover;};
 	private dragKeyDown=(event:KeyboardEvent):void=>{if(this.trackDrag&&event.key==='Escape'){event.preventDefault();this.cancelDrag();this.select(this.current,this.current,false);}};
 	private pointerUp=(event:PointerEvent):void=>{
-		this.pointerAnchor=null;const drag=this.trackDrag;if(!drag)return;const target=this.dragTarget(drag,{x:event.clientX,y:event.clientY});this.cancelDrag();
+		this.pointerAnchor=null;const drag=this.trackDrag;if(!drag){this.releaseGestureListeners();return;}const target=this.dragTarget(drag,{x:event.clientX,y:event.clientY});this.cancelDrag();
 		if(!target)return;
 		try{
 			if(drag.source!==this.session.target.source)throw new Error('表格操作目标已变化，请重新选择。');
@@ -582,7 +611,7 @@ export class HtmlTableController implements TableActionTarget {
 			if(!mapped)throw new Error('链接文字无法映射到原始表格源码。');
 			source={anchor:tableRawSourcePosition(table,start+mapped.from),head:tableRawSourcePosition(table,start+mapped.to)};
 		}
-		this.ownsSelection=false;this.view.dispatch({selection:source,effects:revealTableSource.of(table),scrollIntoView:true});this.view.focus();
+		this.ownsSelection=false;this.releaseSelectionListeners();this.view.dispatch({selection:source,effects:revealTableSource.of(table),scrollIntoView:true});this.view.focus();
 	}
 	showContextMenu(point:{x:number;y:number},linkTarget:string|null=null):void {this.menu?.close();this.frozenText=this.textBookmark;this.menu=showTableContextMenu(this,this.options,point,()=>{this.frozenText=null;},linkTarget);}
 	showMenu(point:{x:number;y:number}):void {this.showContextMenu(point);}
@@ -598,7 +627,7 @@ export class HtmlTableController implements TableActionTarget {
 		this.view.scrollDOM.scrollTop=scroll;
 		let active=true;const undo=()=>{if(!active)return;active=false;for(const run of restore)run();this.view.scrollDOM.scrollTop=scroll;};this.previewRestore=undo;return undo;
 	}
-	destroy():void {this.destroyed=true;this.dom.ownerDocument.removeEventListener('selectionchange',this.publishSourceSelection);this.edgeControls?.destroy();selectionOwners.get(this.view)?.delete(this);this.menu?.close();this.clearPreview();this.addControls?.destroy();this.cancelDrag();this.dom.ownerDocument.removeEventListener('copy',this.copy,true);this.dom.ownerDocument.removeEventListener('pointerdown',this.outerPointerDown,true);this.dom.ownerDocument.removeEventListener('pointerup',this.pointerUp);this.dom.ownerDocument.removeEventListener('pointermove',this.dragMove,true);this.dom.ownerDocument.removeEventListener('scroll',this.scheduleDrag,true);this.dom.ownerDocument.defaultView!.removeEventListener('blur',this.cancelDrag);this.dom.ownerDocument.defaultView!.removeEventListener('resize',this.cancelDrag);this.dom.ownerDocument.removeEventListener('pointercancel',this.cancelDrag);this.dom.ownerDocument.removeEventListener('keydown',this.dragKeyDown,true);this.dom.ownerDocument.removeEventListener('pointerdown',this.externalSelection,true);this.dom.ownerDocument.removeEventListener('focusin',this.externalSelection,true);}
+	destroy():void {this.destroyed=true;unregisterHtmlTableDom(this.dom);this.releaseSelectionListeners();this.releaseGestureListeners();this.edgeControls?.destroy();selectionOwners.get(this.view)?.delete(this);this.menu?.close();this.clearPreview();this.addControls?.destroy();this.cancelDrag();this.dom.ownerDocument.removeEventListener('pointerdown',this.outerPointerDown,true);}
 	unmerge():void {this.commit(unmergeCell(this.session.table,this.current));}
 	deleteCurrent(axis:'row'|'column',resetCaret=false):void {
 		const change=axis==='row'?{kind:'delete' as const,index:this.current.row,count:1}:undefined,table=deleteTrack(this.session.table,axis,this.current[axis]);

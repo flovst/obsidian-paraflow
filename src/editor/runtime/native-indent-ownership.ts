@@ -1,4 +1,4 @@
-import { ViewPlugin, type EditorView, type DecorationSet } from '@codemirror/view';
+import { ViewPlugin, type EditorView, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { geometryOnlyDecorations } from './line-layout.js';
 
 interface IndentEntry { text: string; size: number; dirty: boolean }
@@ -11,21 +11,35 @@ export interface NativeIndent {
 	decorations?: DecorationSet;
 }
 
-function controller(view: EditorView): NativeIndent | null {
-	const plugins = (view as unknown as { plugins?: { value?: unknown }[] }).plugins ?? [];
-	const matches = plugins.map(plugin => plugin.value).filter((value): value is NativeIndent => {
-		if (!value || typeof value !== 'object') return false;
-		const candidate = value as Partial<NativeIndent>;
-		return candidate.view === view && candidate.indentCache instanceof Map &&
-			typeof candidate.getCached === 'function' && typeof candidate.buildDeco === 'function' &&
-			typeof candidate.updateDomInternal === 'function';
-	});
-	return matches.length === 1 ? matches[0]! : null;
+function isNativeIndentCandidate(view: EditorView, value: unknown): value is NativeIndent {
+	if (!value || typeof value !== 'object') return false;
+	const candidate = value as Partial<NativeIndent>;
+	return candidate.view === view && candidate.indentCache instanceof Map &&
+		typeof candidate.getCached === 'function' && typeof candidate.buildDeco === 'function' &&
+		typeof candidate.updateDomInternal === 'function';
+}
+
+function controllerWithIndex(view: EditorView): { owner: NativeIndent | null; index: number; count: number } {
+	const plugins = (view as unknown as { plugins?: { value?: unknown }[] }).plugins;
+	if (!plugins) return { owner: null, index: -1, count: 0 };
+	let found: NativeIndent | null = null;
+	let foundIndex = -1;
+	for (let i = 0; i < plugins.length; i++) {
+		const value = plugins[i]!.value;
+		if (isNativeIndentCandidate(view, value)) {
+			if (found !== null) return { owner: null, index: -1, count: plugins.length };
+			found = value;
+			foundIndex = i;
+		}
+	}
+	return { owner: found, index: foundIndex, count: plugins.length };
 }
 
 export function createNativeIndentOwnership(eligible: (view: EditorView, row: HTMLElement) => boolean, origins?: (view: EditorView) => Set<number>) {
 	return ViewPlugin.fromClass(class {
 		owner: NativeIndent | null = null;
+		ownerIndex = -1;
+		pluginCount = -1;
 		release: (() => void) | null = null;
 		disposed = false;
 		pending = false;
@@ -33,14 +47,22 @@ export function createNativeIndentOwnership(eligible: (view: EditorView, row: HT
 			this.bind();
 			queueMicrotask(() => { if (!this.disposed) this.bind(); });
 		}
-		update() {
+		update(update: ViewUpdate) {
+			const plugins = (this.view as unknown as { plugins?: { value?: unknown }[] }).plugins;
+			const stable = this.owner !== null && plugins !== undefined &&
+				plugins.length === this.pluginCount &&
+				plugins[this.ownerIndex]?.value === this.owner &&
+				!update.transactions.some(tr => tr.reconfigured);
+			if (stable) return;
 			this.bind();
 			if (this.pending) return;
 			this.pending = true;
 			queueMicrotask(() => { this.pending = false; if (!this.disposed) this.bind(); });
 		}
 		bind() {
-			const next = controller(this.view);
+			const { owner: next, index, count } = controllerWithIndex(this.view);
+			this.ownerIndex = index;
+			this.pluginCount = count;
 			if (next === this.owner) return;
 			this.release?.(); this.owner = next;
 			if (!next) { this.release = null; return; }
@@ -52,30 +74,54 @@ export function createNativeIndentOwnership(eligible: (view: EditorView, row: HT
 	});
 }
 
+const SINGLE_PADDING_PROPS = ['paddingInlineStart'] as const;
+const ORIGIN_PADDING_PROPS = ['paddingInlineStart', 'textIndent'] as const;
+
 /** Native measurement may change its hanging indent, but an owned row keeps its padding. */
 export function ownNativePadding(native: NativeIndent, eligible: (row: HTMLElement) => boolean, origin = false): () => void {
 	const original = native.updateDomInternal;
 	const originalDescriptor = Object.getOwnPropertyDescriptor(native, 'updateDomInternal');
+	const properties = origin ? ORIGIN_PADDING_PROPS : SINGLE_PADDING_PROPS;
 	const update = function (this: NativeIndent) {
-		const releases: (() => void)[] = [];
+		let styles: CSSStyleDeclaration[] | null = null;
+		let props: ('paddingInlineStart' | 'textIndent')[] | null = null;
+		let descriptors: (PropertyDescriptor | undefined)[] | null = null;
 		try {
-			for (const row of this.view.contentDOM.children) {
-				if (!row.instanceOf(HTMLElement) || !eligible(row)) continue;
+			const children = this.view.contentDOM.children;
+			for (let i = 0; i < children.length; i++) {
+				const row = children[i]!;
+				if (!row.instanceOf(HTMLElement)) continue;
+				const classes = row.classList;
+				if (!classes.contains('cm-line') && (classes.contains('cm-embed-block') ||
+					classes.contains('paraflow-block-boundary-gap') ||
+					classes.contains('paraflow-virtual-tail') ||
+					classes.contains('paraflow-virtual-head'))) continue;
+				if (!eligible(row)) continue;
 				const style = row.style;
-				for (const property of origin ? ['paddingInlineStart', 'textIndent'] as const : ['paddingInlineStart'] as const) {
+				for (let p = 0; p < properties.length; p++) {
+					const property = properties[p]!;
 					const descriptor = Object.getOwnPropertyDescriptor(style, property);
 					const value = style[property];
 					Object.defineProperty(style, property, { configurable: true, get: () => value, set: () => {} });
-					releases.push(() => {
-						// CSSStyleDeclaration exposes synthetic own descriptors. Re-defining
-						// one would shadow the native CSSOM setter after the measurement.
-						if (descriptor?.get || descriptor?.set) Object.defineProperty(style, property, descriptor);
-						else Reflect.deleteProperty(style, property);
-					});
+					(styles ??= []).push(style);
+					(props ??= []).push(property);
+					(descriptors ??= []).push(descriptor);
 				}
 			}
 			original.call(this);
-		} finally { for (const release of releases.reverse()) release(); }
+		} finally {
+			if (styles && props && descriptors) {
+				for (let i = styles.length - 1; i >= 0; i--) {
+					const style = styles[i]!;
+					const property = props[i]!;
+					const descriptor = descriptors[i];
+					// CSSStyleDeclaration exposes synthetic own descriptors. Re-defining
+					// one would shadow the native CSSOM setter after the measurement.
+					if (descriptor?.get || descriptor?.set) Object.defineProperty(style, property, descriptor);
+					else Reflect.deleteProperty(style, property);
+				}
+			}
+		}
 	};
 	native.updateDomInternal = update;
 	return () => {
@@ -83,6 +129,13 @@ export function ownNativePadding(native: NativeIndent, eligible: (row: HTMLEleme
 		if (originalDescriptor) Object.defineProperty(native, 'updateDomInternal', originalDescriptor);
 		else Reflect.deleteProperty(native, 'updateDomInternal');
 	};
+}
+
+function sameNumberSet(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+	if (a === b) return true;
+	if (a.size !== b.size) return false;
+	for (const item of a) if (!b.has(item)) return false;
+	return true;
 }
 
 function ownIndentDecorations(native: NativeIndent, origins: () => Set<number>): () => void {
@@ -95,8 +148,9 @@ function ownIndentDecorations(native: NativeIndent, origins: () => Set<number>):
 		reading = true;
 		try {
 			const owned = origins();
-			const value = cache?.raw === raw && cache.origins === owned ? cache.value : geometryOnlyDecorations(raw.update({ filter: from => !owned.has(from) }));
-			cache = { raw, state: native.view.state, origins: owned, value };
+			const sameOrigins = cache !== null && sameNumberSet(cache.origins, owned);
+			const value = cache?.raw === raw && sameOrigins ? cache.value : geometryOnlyDecorations(raw.update({ filter: from => !owned.has(from) }));
+			cache = { raw, state: native.view.state, origins: sameOrigins ? cache!.origins : owned, value };
 			return value;
 		} finally { reading = false; }
 	};

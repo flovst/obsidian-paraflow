@@ -12,6 +12,7 @@ export function createCodeBodySelection(isActive: (view: EditorView) => boolean)
 		if (!isActive(view) || view.composing || isVirtualTailActive(view.state)) return null;
 		const state = view.state, selection = state.selection.main;
 		for (const block of discoverCodeBlocks(state)) {
+			if (selection.from < block.from || selection.to > block.to) continue;
 			if (block.from === state.facet(codeDraftStart)) continue;
 			const from = codeBodyStart(state, block), to = block.lines.at(-1)?.to ?? from;
 			if (from <= selection.from && selection.to <= to) {

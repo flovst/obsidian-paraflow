@@ -4,6 +4,7 @@ import {getParagraphProjectionState} from '../paragraph/projection';
 import {classifyCurrentSelectionMode,requireCompositionState} from '../runtime/input-state';
 import {requireGoalXStore} from '../runtime/navigation-core';
 import {findEditableTableSources} from './edit-session';
+import {resolveHtmlTableFrom} from './action-target';
 import type {TableEditingOptions} from './editing-types';
 import {activateNativeCell} from './focus-handoff';
 import {projectQuoteContent} from '../callout/projection';
@@ -69,7 +70,7 @@ export function enterTableCell(view:EditorView,cell:HTMLTableCellElement,x:numbe
 /** A block exit can enter a rendered table without committing its source edge as a caret. */
 export function enterFollowingTable(view:EditorView,from:number,forward=true,goal?:number):boolean {
  const wrapper=Array.from(view.dom.querySelectorAll<HTMLElement>('.cm-table-widget,.paraflow-html-table-editor'))
-  .find(element=>element.classList.contains('cm-table-widget')?view.posAtDOM(element)===from:Number(element.dataset.pfTableFrom)===from);
+  .find(element=>(element.classList.contains('cm-table-widget')?view.posAtDOM(element):resolveHtmlTableFrom(view,element))===from);
  const table=wrapper?.querySelector('table');
  const x=goal===undefined?undefined:view.contentDOM.getBoundingClientRect().left+goal;
  const cell=table?(x===undefined?(forward?table.querySelector<HTMLTableCellElement>('td,th'):lastTableCell(table)):
@@ -101,7 +102,19 @@ export function createTableKeyboardEntry(options:TableEditingOptions):Extension 
       !view.dom.classList.contains('paraflow-paragraph-editing-active')||
       (event.target as Element).closest('td,th'))return;
    const current=view.state.selection.main;
-   const card=quoteContainers(view.state).filter(card=>card.from<=current.head&&current.head<=card.to).sort((a,b)=>b.depth-a.depth)[0];
+   const forward=event.key==='ArrowDown'||event.key==='ArrowRight',horizontal=event.key==='ArrowLeft'||event.key==='ArrowRight';
+   if(horizontal){
+    const rawLine=view.state.doc.lineAt(current.head);
+    if(forward){
+     if(current.head<rawLine.to)return;
+    }else if(current.head>rawLine.from+1&&!/^[ \t>]|^(?:[-*+]|\d+[.)])[ \t]/u.test(rawLine.text)){
+     return;
+    }
+   }
+   const tables=findEditableTableSources(view.state);
+   if(!tables.length)return;
+   const hasQuoteTables=tables.some(t=>t.container?.kind==='quote')&&view.state.doc.lineAt(current.head).text.includes('>');
+   const card=hasQuoteTables?quoteContainers(view.state).filter(card=>card.from<=current.head&&current.head<=card.to).sort((a,b)=>b.depth-a.depth)[0]:undefined;
    const container=card?projectQuoteContent(view.state,card.kind==='callout'?card.headerTo+1:card.from,card.to,card.depth):null;
    const state=container?.state??view.state;
    const projection=getParagraphProjectionState(state);
@@ -109,10 +122,10 @@ export function createTableKeyboardEntry(options:TableEditingOptions):Extension 
    const mapped=container?.lines.find(line=>line.from<=current.head&&current.head<=line.from+line.prefix.length+line.text.length);
    if(container&&(!mapped||current.head<mapped.from+mapped.prefix.length))return;
    const head=mapped?mapped.virtualFrom+current.head-mapped.from-mapped.prefix.length:current.head,line=state.doc.lineAt(head);
-   const bodyFrom=getStructuredListProjectionState(state)?.rangeIndex.protectedRanges.find(range=>range.from===line.from)?.to??
-    line.from+(bodyTabDelimiterOffset(line.text)===0?1:0);
-   const forward=event.key==='ArrowDown'||event.key==='ArrowRight',horizontal=event.key==='ArrowLeft'||event.key==='ArrowRight';
-   if(horizontal&&head!==(forward?line.to:bodyFrom))return;
+   if(horizontal&&forward&&head!==line.to)return;
+   const bodyFrom=horizontal?getStructuredListProjectionState(state)?.rangeIndex.protectedRanges.find(range=>range.from===line.from)?.to??
+    line.from+(bodyTabDelimiterOffset(line.text)===0?1:0):line.from;
+   if(horizontal&&!forward&&head!==bodyFrom)return;
    const target=keyboardAdjacentTable(state,head,forward);
    if(!target)return;
    const source=container?{...target,from:view.state.doc.lineAt(container.toSource(target.from)).from,to:container.toSource(target.to)}:target;
@@ -127,7 +140,7 @@ export function createTableKeyboardEntry(options:TableEditingOptions):Extension 
     if(forward?candidate.head<=lineTo:candidate.head>=lineFrom)return;
    }
    const wrapper=Array.from(view.dom.querySelectorAll<HTMLElement>('.cm-table-widget,.paraflow-html-table-editor'))
-    .find(element=>element.classList.contains('cm-table-widget')?view.posAtDOM(element)===source.from:Number(element.dataset.pfTableFrom)===source.from);
+    .find(element=>(element.classList.contains('cm-table-widget')?view.posAtDOM(element):resolveHtmlTableFrom(view,element))===source.from);
    const table=wrapper?.querySelector('table');if(!table)return;
    const cells=Array.from(table.querySelectorAll<HTMLTableCellElement>('td,th')).filter(cell=>cell.closest('table')===table);
    const cell=horizontal?(forward?cells[0]:lastTableCell(table)):tableRowCell(table,forward?0:table.rows.length-1,contentLeft+goal);

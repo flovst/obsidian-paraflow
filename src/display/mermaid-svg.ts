@@ -1,9 +1,23 @@
 import createDOMPurify from 'dompurify';
-import * as css from 'css-tree';
+import * as css from '../themes/css-ast.js';
 import type { MermaidThemeRenderer, MermaidThemeResult } from './mermaid-theme.js';
 
 export interface NativeMermaidRenderer {
 	render(id: string, source: string): Promise<{ svg: string; bindFunctions?: (element: HTMLElement) => void }>;
+}
+
+const UNSAFE_CSS_FUNCTIONS = new Set(['expression', 'url', 'image', 'image-set', '-webkit-image-set', 'src']);
+const UNSAFE_CSS_PROPERTIES = new Set(['-moz-binding', 'behavior']);
+const purifiers = new WeakMap<Window, ReturnType<typeof createDOMPurify>>();
+
+function purifierFor(owner: Document): ReturnType<typeof createDOMPurify> {
+	const view = owner.defaultView!;
+	let purifier = purifiers.get(view);
+	if (!purifier) {
+		purifier = createDOMPurify(view);
+		purifiers.set(view, purifier);
+	}
+	return purifier;
 }
 
 function cleanDeclarations(block: css.Block | css.DeclarationList): void {
@@ -12,9 +26,9 @@ function cleanDeclarations(block: css.Block | css.DeclarationList): void {
 		let safe = true;
 		css.walk(node.value, value => {
 			if (value.type === 'Raw' || value.type === 'Url' && !/^#[A-Za-z_][\w:.-]*$/u.test(value.value)) safe = false;
-			if (value.type === 'Function' && ['expression', 'url', 'image', 'image-set', '-webkit-image-set', 'src'].includes(css.ident.decode(value.name).toLowerCase())) safe = false;
+			if (value.type === 'Function' && UNSAFE_CSS_FUNCTIONS.has(css.ident.decode(value.name).toLowerCase())) safe = false;
 		});
-		if (!safe || ['-moz-binding', 'behavior'].includes(css.ident.decode(node.property).toLowerCase())) list.remove(item);
+		if (!safe || UNSAFE_CSS_PROPERTIES.has(css.ident.decode(node.property).toLowerCase())) list.remove(item);
 	});
 }
 
@@ -42,7 +56,7 @@ function scopedStyles(source: string, id: string): string {
 
 /** Preserve diagram CSS and HTML labels while sanitizing their executable content. */
 export function sanitizeMermaidSvg(svg: string, owner: Document): DocumentFragment {
-	const purifier = createDOMPurify(owner.defaultView!);
+	const purifier = purifierFor(owner);
 	const content = purifier.sanitize(svg, {
 		RETURN_DOM_FRAGMENT: true,
 		ADD_TAGS: ['foreignObject'],

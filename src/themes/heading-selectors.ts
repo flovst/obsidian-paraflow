@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 import { contentExclusion } from './css-mapping.js';
 
 /** Give owned headings the exact theme declarations already used by native headings. */

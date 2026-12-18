@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 
 /** A supported var() wins the cascade even when its substituted value is invalid. */
 export function normalizeBackgroundDeclarations(block: css.Block): css.Declaration[] {

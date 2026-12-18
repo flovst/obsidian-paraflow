@@ -1,12 +1,12 @@
 import { LIST_LAYOUT_ROW_SELECTOR } from '../structured-list/layout-css.js';
 import { createDetachedEl, createDetachedSvg } from '../../dom';
 import { codeFolding, foldEffect, foldedRanges, unfoldEffect } from '@codemirror/language';
-import { EditorSelection, EditorState, Prec, RangeSet, StateEffect, StateField, type Extension, type Range as CMRange } from '@codemirror/state';
+import { EditorSelection, EditorState, Prec, RangeSet, StateEffect, StateField, type ChangeDesc, type Extension, type Range as CMRange, type Text, type Transaction } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
-import { calloutCards, quoteContainers, decodeCalloutBlock, calloutTitleBlock, calloutTitleFrom as titleFrom, type CalloutCard } from './presentation-model.js';
-import { quotePrefix } from './projection.js';
+import { calloutCards, quoteContainers, quoteContainerDelta, decodeCalloutBlock, calloutTitleBlock, calloutTitleFrom as titleFrom, type CalloutCard } from './presentation-model.js';
+import { calloutLineageExtension, quotePrefix, recordCalloutLineage } from './projection.js';
 import { mathQuotePrefix } from '../math/quote-prefix.js';
-import { calloutGaps, createCalloutGapProtection } from './gaps.js';
+import { calloutGapsForCards, createCalloutGapProtection, type Gap } from './gaps.js';
 import { containerLayout } from './container-layout.js';
 import { ContainerRails as Rails, containerInset, containerPresentation, containerRailTails, containerSurfaceStyles } from './container-surface.js';
 import { createCalloutNativeOwnership } from './native-ownership.js';
@@ -43,8 +43,12 @@ const initializeFolds = StateEffect.define<readonly number[]>();
 const initializedFolds = StateField.define<ReadonlySet<number>>({
 	create: () => new Set(),
 	update(value, transaction) {
+		recordCalloutLineage(transaction);
 		const effects = transaction.effects.filter(effect => effect.is(initializeFolds));
 		if (!transaction.docChanged && !effects.length) return value;
+		if (!effects.length && quoteContainerDelta(transaction.state).kind === 'outside-shift') {
+			return value.size === 0 ? value : new Set([...value].map(from => transaction.changes.mapPos(from, 1)));
+		}
 		const starts = new Set(calloutCards(transaction.state).map(card => card.from));
 		const next = new Set([...value].map(from => transaction.changes.mapPos(from, 1)).filter(from => starts.has(from)));
 		for (const effect of effects) if (effect.is(initializeFolds)) for (const from of effect.value) next.add(from);
@@ -112,18 +116,27 @@ class HeaderIcon {
 
 class Header extends WidgetType {
 	constructor(readonly card: CalloutCard, readonly icon: HeaderIcon, readonly titleFocused: boolean) { super(); }
-	eq(other: Header): boolean { return this.titleFocused === other.titleFocused && this.card.type === other.card.type && this.card.metadata === other.card.metadata && this.card.from === other.card.from && (titleFrom(this.card) === this.card.headerTo) === (titleFrom(other.card) === other.card.headerTo); }
+	eq(other: Header): boolean {
+		return this.icon === other.icon && this.titleFocused === other.titleFocused && this.card.type === other.card.type &&
+			this.card.metadata === other.card.metadata && (titleFrom(this.card) === this.card.headerTo) === (titleFrom(other.card) === other.card.headerTo);
+	}
 	toDOM(view: EditorView): HTMLElement {
 		const container = createDetachedEl(view.dom.ownerDocument, 'span');
 		container.className = 'paraflow-callout-title';
 		container.append(this.icon.attach(view));
+		const resolveCardFrom = (): number => {
+			if (view.dom.contains(container)) {
+				try { return view.state.doc.lineAt(view.posAtDOM(container)).from; } catch { /* detached fallback */ }
+			}
+			return this.card.from;
+		};
 		if (titleFrom(this.card) === this.card.headerTo && !this.titleFocused) {
 			const placeholder = createDetachedEl(view.dom.ownerDocument, 'span');
 			placeholder.className = 'paraflow-callout-default-title';
 			placeholder.textContent = this.card.type.charAt(0).toUpperCase() + this.card.type.slice(1);
 			placeholder.addEventListener('mousedown', event => {
 				event.preventDefault(); event.stopPropagation();
-				view.dispatch({ selection: { anchor: view.state.doc.lineAt(this.card.from).to } }); view.focus();
+				view.dispatch({ selection: { anchor: view.state.doc.lineAt(resolveCardFrom()).to } }); view.focus();
 			});
 			container.append(placeholder);
 		}
@@ -141,7 +154,9 @@ class Header extends WidgetType {
 		sourceIcon.append(sourcePath); edit.append(sourceIcon);
 		edit.addEventListener('click', event => {
 			event.preventDefault(); event.stopPropagation();
-			view.dispatch({ effects: editMetadata.of(this.card.from), selection: { anchor: this.card.from + quotePrefix(view.state.doc.lineAt(this.card.from).text, this.card.depth)!.length } });
+			const cardFrom = resolveCardFrom();
+			const card = calloutCards(view.state).find(c => c.from === cardFrom) ?? this.card;
+			view.dispatch({ effects: editMetadata.of(card.from), selection: { anchor: card.from + quotePrefix(view.state.doc.lineAt(card.from).text, card.depth)!.length } });
 			view.focus();
 		});
 		container.append(edit);
@@ -153,7 +168,7 @@ class Header extends WidgetType {
 
 class FoldControl extends WidgetType {
 	constructor(readonly from: number, readonly collapsed: boolean) { super(); }
-	eq(other: FoldControl): boolean { return this.from === other.from && this.collapsed === other.collapsed; }
+	eq(other: FoldControl): boolean { return this.collapsed === other.collapsed; }
 	toDOM(view: EditorView): HTMLElement {
 		const fold = createDetachedEl(view.dom.ownerDocument, 'button');
 		fold.type = 'button'; fold.className = 'callout-fold paraflow-callout-fold';
@@ -170,7 +185,11 @@ class FoldControl extends WidgetType {
 		svg.append(path); fold.append(svg);
 		const toggle = (event: Event): void => {
 			event.preventDefault(); event.stopPropagation();
-			const card = calloutCards(view.state).find(card => card.from === this.from)!;
+			const resolvedFrom = view.dom.contains(fold)
+				? (() => { try { return view.state.doc.lineAt(view.posAtDOM(fold)).from; } catch { return this.from; } })()
+				: this.from;
+			const cards = calloutCards(view.state);
+			const card = (cards.find(c => c.from === resolvedFrom) ?? cards.find(c => c.from === this.from))!;
 			let collapsed = false;
 			foldedRanges(view.state).between(card.headerTo, card.to, from => { if (from === card.headerTo) collapsed = true; });
 			view.dispatch({ effects: (collapsed ? unfoldEffect : foldEffect).of({ from: card.headerTo, to: card.to }),
@@ -183,10 +202,20 @@ class FoldControl extends WidgetType {
 	ignoreEvent(): boolean { return true; }
 }
 
+function moveNeedsTitleOrFoldSnap(transaction: Transaction): boolean {
+	const head = transaction.newSelection.main.head;
+	let hasFold = false;
+	foldedRanges(transaction.startState).between(head, head, () => { hasFold = true; });
+	if (hasFold) return true;
+	return head > transaction.startState.selection.main.head &&
+		transaction.newDoc.lineAt(head).text.includes('[!');
+}
+
 function createTitleEditing(options: CalloutPresentationOptions): Extension {
 	const views = new Set<EditorView>();
 	function titleAt(view: EditorView, position: number): CalloutCard | undefined {
 		if (!options.isActive(view) || view.composing) return undefined;
+		if (!view.state.doc.lineAt(Math.max(0, Math.min(position, view.state.doc.length))).text.includes('[!')) return undefined;
 		return calloutCards(view.state).find(card => view.state.field(metadataField) !== card.from &&
 			titleFrom(card) <= position && position <= card.headerTo);
 	}
@@ -212,9 +241,10 @@ function createTitleEditing(options: CalloutPresentationOptions): Extension {
 	}), EditorState.transactionFilter.of(transaction => {
 		const selection = transaction.startState.selection;
 		if (!transaction.docChanged && transaction.isUserEvent('move.character') && transaction.newSelection.ranges.length === 1 && transaction.newSelection.main.empty) {
+			if (!moveNeedsTitleOrFoldSnap(transaction)) return transaction;
+			const head = transaction.newSelection.main.head;
 			const view = [...views].find(candidate => candidate.state === transaction.startState);
 			if (!view || !options.isActive(view) || view.composing) return transaction;
-			const head = transaction.newSelection.main.head;
 			const folded = collapsedCalloutRange(transaction.startState, head);
 			const nextCard = head > selection.main.head && calloutCards(transaction.startState).find(card => !isCalloutMetadataEditing(transaction.startState, card.from) &&
 				card.from <= head && head < titleFrom(card));
@@ -223,9 +253,10 @@ function createTitleEditing(options: CalloutPresentationOptions): Extension {
 			return transaction;
 		}
 		if (!transaction.docChanged || !transaction.isUserEvent('delete') || selection.ranges.length !== 1 || !selection.main.empty) return transaction;
+		if (!transaction.startState.doc.lineAt(selection.main.head).text.includes('[!')) return transaction;
 		const view = [...views].find(candidate => candidate.state === transaction.startState);
 		if (!view || !options.isActive(view) || view.composing) return transaction;
-		const card = calloutCards(view.state).find(candidate => view.state.field(metadataField) !== candidate.from &&
+		const card = calloutCards(transaction.startState).find(candidate => transaction.startState.field(metadataField) !== candidate.from &&
 			candidate.from <= selection.main.head && selection.main.head <= candidate.headerTo);
 		if (!card) return transaction;
 		const boundary = titleFrom(card);
@@ -276,46 +307,159 @@ function containerBoundaryDecorations(state: EditorState): DecorationSet {
 	}), true);
 }
 
-function projectedContainers(view: EditorView): readonly CalloutCard[] {
-	const cards = quoteContainers(view.state);
-	// Whole-block replacements must be direct facets; they, rather than selection, own native rendering.
+interface CalloutClipSpan {
+	readonly from: number;
+	readonly to: number;
+}
+
+const CALLOUT_REQUIRED_MARGIN = 128;
+const CALLOUT_REQUIRED_SEL_MARGIN = 64;
+const CALLOUT_BUILD_MARGIN = 384;
+const CALLOUT_BUILD_SEL_MARGIN = 160;
+
+function mergeLineAlignedSpans(raw: { from: number; to: number }[]): readonly CalloutClipSpan[] {
+	if (raw.length === 0) return [];
+	raw.sort((a, b) => a.from - b.from || a.to - b.to);
+	const merged: { from: number; to: number }[] = [raw[0]!];
+	for (let i = 1; i < raw.length; i++) {
+		const prev = merged[merged.length - 1]!;
+		const cur = raw[i]!;
+		if (cur.from <= prev.to + 1) {
+			if (cur.to > prev.to) prev.to = cur.to;
+		} else {
+			merged.push({ from: cur.from, to: cur.to });
+		}
+	}
+	return merged;
+}
+
+function computeCalloutClipWindows(view: EditorView, viewMargin: number, selMargin: number): readonly CalloutClipSpan[] {
+	const doc = view.state.doc;
+	const docLen = doc.length;
+	const raw: { from: number; to: number }[] = [];
+	for (const vr of view.visibleRanges) {
+		const from = doc.lineAt(Math.max(0, vr.from - viewMargin)).from;
+		const to = doc.lineAt(Math.min(docLen, vr.to + viewMargin)).to;
+		raw.push({ from, to });
+	}
+	for (const r of view.state.selection.ranges) {
+		const from = doc.lineAt(Math.max(0, r.from - selMargin)).from;
+		const to = doc.lineAt(Math.min(docLen, r.to + selMargin)).to;
+		raw.push({ from, to });
+	}
+	if (raw.length === 0) {
+		raw.push({ from: 0, to: doc.lineAt(Math.min(docLen, viewMargin)).to });
+	}
+	return mergeLineAlignedSpans(raw);
+}
+
+function mapCalloutClipWindows(doc: Text, windows: readonly CalloutClipSpan[], changes: ChangeDesc): readonly CalloutClipSpan[] {
+	if (windows.length === 0) return windows;
+	const docLen = doc.length;
+	const raw = windows.map(w => ({
+		from: doc.lineAt(Math.max(0, Math.min(docLen, changes.mapPos(w.from, -1)))).from,
+		to: doc.lineAt(Math.max(0, Math.min(docLen, changes.mapPos(w.to, 1)))).to,
+	}));
+	return mergeLineAlignedSpans(raw);
+}
+
+function windowsCoverRequired(built: readonly CalloutClipSpan[], required: readonly CalloutClipSpan[]): boolean {
+	if (required.length === 0) return true;
+	if (built.length === 0) return false;
+	return required.every(req => built.some(b => b.from <= req.from && req.to <= b.to));
+}
+
+function projectedContainersFromCards(
+	view: EditorView,
+	cards: readonly CalloutCard[],
+	facetDecos: readonly (DecorationSet | ((view: EditorView) => DecorationSet))[],
+): readonly CalloutCard[] {
+	if (cards.length === 0) return cards;
+	const minFrom = cards[0]!.from;
+	let maxTo = 0;
+	for (const c of cards) if (c.to > maxTo) maxTo = c.to;
 	const nativeBlocks: { from: number; to: number }[] = [];
-	for (const decorations of view.state.facet(EditorView.decorations)) {
+	for (const decorations of facetDecos) {
 		if (typeof decorations === 'function') continue;
-		decorations.between(0, view.state.doc.length, (from, to, decoration) => {
+		decorations.between(minFrom, maxTo, (from, to, decoration) => {
 			if ((decoration.spec as { readonly block?: boolean }).block && from < to) nativeBlocks.push({ from, to });
 		});
 	}
-	return cards.filter(card => !nativeBlocks.some(block => block.from <= card.from && block.to >= card.to));
+	return nativeBlocks.length === 0
+		? cards
+		: cards.filter(card => !nativeBlocks.some(block => block.from <= card.from && block.to >= card.to));
 }
 
-function project(view: EditorView, options: CalloutPresentationOptions, icons: Map<number, HeaderIcon>): DecorationSet {
-	if (!options.isActive(view)) {
-		for (const icon of icons.values()) icon.release();
-		icons.clear();
-		return Decoration.none;
+function projectedContainers(view: EditorView): readonly CalloutCard[] {
+	return projectedContainersFromCards(view, quoteContainers(view.state), view.state.facet(EditorView.decorations));
+}
+
+function focusedCalloutTitleFrom(view: EditorView, cards: readonly CalloutCard[], metaFrom: number | null): number | null {
+	if (!view.hasFocus || cards.length === 0) return null;
+	const head = view.state.selection.main.head;
+	for (const card of cards) {
+		if (card.kind !== 'callout' || metaFrom === card.from) continue;
+		const from = titleFrom(card);
+		if (head >= from && head <= card.headerTo) return card.from;
 	}
-	const active = projectedContainers(view);
-	const visible = new Set(active.filter(card => card.kind === 'callout').map(card => card.from));
-	for (const [from, icon] of icons) if (!visible.has(from)) { icon.release(); icons.delete(from); }
-	const editingHeader = (card: CalloutCard): boolean => view.state.field(metadataField) === card.from;
-	const ranges: CMRange<Decoration>[] = [];
-	const listEntries = calloutListEntries(view.state, active);
+	return null;
+}
+
+function sameCardRefs(left: readonly CalloutCard[], right: readonly CalloutCard[]): boolean {
+	if (left === right) return true;
+	if (left.length !== right.length) return false;
+	for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+	return true;
+}
+
+function buildRangesForCards(
+	view: EditorView,
+	options: CalloutPresentationOptions,
+	icons: Map<number, HeaderIcon>,
+	cards: readonly CalloutCard[],
+	windows: readonly CalloutClipSpan[],
+	precomputedGaps?: readonly Gap[],
+): { allRanges: CMRange<Decoration>[]; prefixRanges: CMRange<Decoration>[] } {
+	if (cards.length === 0 || windows.length === 0) return { allRanges: [], prefixRanges: [] };
+	const visibleCards = cards.filter(card => windows.some(w => card.to >= w.from && card.from <= w.to));
+	if (visibleCards.length === 0) return { allRanges: [], prefixRanges: [] };
+	const metaFrom = view.state.field(metadataField);
+	const editingHeader = (card: CalloutCard): boolean => metaFrom === card.from;
+	const allRanges: CMRange<Decoration>[] = [];
+	const prefixRanges: CMRange<Decoration>[] = [];
+	const listEntries = calloutListEntries(view.state, visibleCards);
 	const listLines = new Map(listEntries.flatMap(entry => [[entry.prefix.from, { entry, depth: entry.marker.depth + 1 }] as const,
 		...entry.ownedLines.map(line => [line.range.from, { entry, depth: line.depth + 1 }] as const)]));
-	calloutListDecorations(view.state, listEntries).between(0, view.state.doc.length, (from, to, decoration) => { ranges.push(decoration.range(from, to)); });
-	const gaps = calloutGaps(view.state);
+	const listDecos = calloutListDecorations(view.state, listEntries);
+	for (const w of windows) {
+		listDecos.between(w.from, w.to, (from, to, decoration) => {
+			if (from >= w.from && to <= w.to) allRanges.push(decoration.range(from, to));
+		});
+	}
+	const gaps = precomputedGaps ?? calloutGapsForCards(view.state, visibleCards);
 	const rows = new Map<number, CalloutCard[]>();
 	const collapsedCards = new Set<number>();
-	for (const card of active) {
-		for (let number = view.state.doc.lineAt(card.from).number; number <= view.state.doc.lineAt(card.to).number; number += 1) {
-			const ancestors = rows.get(number) ?? [];
-			ancestors.push(card);
-			rows.set(number, ancestors);
+	const folded = foldedRanges(view.state);
+	const head = view.state.selection.main.head;
+	const hasFocus = view.hasFocus;
+	for (const card of visibleCards) {
+		const cardStartLine = view.state.doc.lineAt(card.from).number;
+		const cardEndLine = view.state.doc.lineAt(card.to).number;
+		for (const w of windows) {
+			if (card.to < w.from || card.from > w.to) continue;
+			const startLine = Math.max(cardStartLine, view.state.doc.lineAt(w.from).number);
+			const endLine = Math.min(cardEndLine, view.state.doc.lineAt(w.to).number);
+			for (let number = startLine; number <= endLine; number += 1) {
+				const ancestors = rows.get(number) ?? [];
+				ancestors.push(card);
+				rows.set(number, ancestors);
+			}
 		}
 		if (card.kind === 'quote') continue;
+		const headerVisible = windows.some(w => card.from >= w.from && card.headerTo <= w.to);
+		if (!headerVisible) continue;
 		let collapsed = false;
-		foldedRanges(view.state).between(card.headerTo, card.to, from => { if (from === card.headerTo) collapsed = true; });
+		folded.between(card.headerTo, card.to, from => { if (from === card.headerTo) collapsed = true; });
 		if (collapsed) collapsedCards.add(card.from);
 		if (!editingHeader(card)) {
 			const from = titleFrom(card);
@@ -325,17 +469,18 @@ function project(view: EditorView, options: CalloutPresentationOptions, icons: M
 				icon = new HeaderIcon(card.type, card.metadata, options);
 				icons.set(card.from, icon);
 			}
-			const selection = view.state.selection.main;
-			const titleFocused = view.hasFocus && selection.head >= from && selection.head <= card.headerTo;
-			ranges.push(Decoration.replace({ widget: new Header(card, icon, titleFocused), paraflowCalloutPrefix: true }).range(card.from, from));
-			if (from < card.headerTo) ranges.push(Decoration.mark({ class: 'paraflow-callout-title-text' }).range(from, card.headerTo));
-			if (card.fold) ranges.push(Decoration.widget({ widget: new FoldControl(card.from, collapsed), side: 1 }).range(card.headerTo));
+			const titleFocused = hasFocus && head >= from && head <= card.headerTo;
+			const headerReplace = Decoration.replace({ widget: new Header(card, icon, titleFocused), paraflowCalloutPrefix: true }).range(card.from, from);
+			allRanges.push(headerReplace);
+			prefixRanges.push(headerReplace);
+			if (from < card.headerTo) allRanges.push(Decoration.mark({ class: 'paraflow-callout-title-text' }).range(from, card.headerTo));
+			if (card.fold) allRanges.push(Decoration.widget({ widget: new FoldControl(card.from, collapsed), side: 1 }).range(card.headerTo));
 		}
 	}
 	for (const [number, ancestors] of rows) {
 		const card = ancestors[ancestors.length - 1]!;
 		const line = view.state.doc.line(number);
-		ranges.push(Decoration.widget({ widget: new Rails(ancestors,
+		allRanges.push(Decoration.widget({ widget: new Rails(ancestors,
 			containerRailTails(ancestors, line.to), line), side: -1 }).range(line.from));
 		const owner = listLines.get(line.from);
 		const header = card.kind === 'callout' && line.from === card.from;
@@ -344,14 +489,45 @@ function project(view: EditorView, options: CalloutPresentationOptions, icons: M
 		const ownedGap = blank ? gaps.find(candidate => candidate.from <= line.from && (line.to < candidate.to || candidate.edge === 'trailing' && line.to === candidate.to)) : undefined;
 		const gap = ownedGap !== undefined;
 		const gapTail = ownedGap && (ownedGap.edge !== undefined || ownedGap.from === card.headerTo || view.state.doc.lineAt(ownedGap.from).number + 1 < number);
-		ranges.push(Decoration.line({ class: `${card.kind === 'callout' ? 'callout' : 'paraflow-quote-line'} paraflow-callout-line${owner && !blank ? ' paraflow-callout-list-row' : ''}${header ? ' paraflow-callout-first' : ''}${header && collapsedCards.has(card.from) ? ' paraflow-callout-collapsed' : ''}${header && !editingHeader(card) ? ' paraflow-callout-header-projected' : ''}${line.to === card.to ? ' paraflow-callout-last' : ''}${gap ? ' paraflow-callout-gap' : ''}${gapTail ? ' paraflow-callout-gap-tail' : ''}`,
+		allRanges.push(Decoration.line({ class: `${card.kind === 'callout' ? 'callout' : 'paraflow-quote-line'} paraflow-callout-line${owner && !blank ? ' paraflow-callout-list-row' : ''}${header ? ' paraflow-callout-first' : ''}${header && collapsedCards.has(card.from) ? ' paraflow-callout-collapsed' : ''}${header && !editingHeader(card) ? ' paraflow-callout-header-projected' : ''}${line.to === card.to ? ' paraflow-callout-last' : ''}${gap ? ' paraflow-callout-gap' : ''}${gapTail ? ' paraflow-callout-gap-tail' : ''}`,
 			attributes: { 'data-callout': card.type, 'data-callout-metadata': card.metadata,
 				...(ownedGap && !gapTail && ownedGap.before && ownedGap.after ? { 'data-paraflow-before': ownedGap.before, 'data-paraflow-after': ownedGap.after } : {}),
 				style: `--paraflow-callout-depth:${card.depth - 1};--paraflow-callout-list-inset:${listBlockInset(card.listDepth ?? 0, card.listTask, card.listOrderedTask)};--paraflow-callout-list-depth:${owner?.depth ?? 0};--paraflow-container-callouts:${ancestors.filter(ancestor => ancestor.kind === 'callout').length};--paraflow-callout-ends:${ancestors.filter(ancestor => ancestor.kind === 'callout' && ancestor.to === line.to).length}` } }).range(line.from));
 		if (header && !editingHeader(card)) continue;
-		if (prefix) ranges.push(Decoration.replace({ paraflowCalloutPrefix: true }).range(line.from, line.from + prefix.length));
+		if (prefix) {
+			const prefixReplace = Decoration.replace({ paraflowCalloutPrefix: true }).range(line.from, line.from + prefix.length);
+			allRanges.push(prefixReplace);
+			prefixRanges.push(prefixReplace);
+		}
 	}
-	return Decoration.set(ranges, true);
+	return { allRanges, prefixRanges };
+}
+
+function projectFull(
+	view: EditorView,
+	options: CalloutPresentationOptions,
+	icons: Map<number, HeaderIcon>,
+	activeCards?: readonly CalloutCard[],
+): { decorations: DecorationSet; prefixAtomicRanges: DecorationSet; cards: readonly CalloutCard[]; windows: readonly CalloutClipSpan[] } {
+	if (!options.isActive(view)) {
+		for (const icon of icons.values()) icon.release();
+		icons.clear();
+		return { decorations: Decoration.none, prefixAtomicRanges: Decoration.none, cards: [], windows: [] };
+	}
+	const active = activeCards ?? projectedContainers(view);
+	const validStarts = new Set(active.filter(card => card.kind === 'callout').map(card => card.from));
+	for (const [from, icon] of icons) if (!validStarts.has(from)) { icon.release(); icons.delete(from); }
+	const windows = computeCalloutClipWindows(view, CALLOUT_BUILD_MARGIN, CALLOUT_BUILD_SEL_MARGIN);
+	if (active.length === 0) {
+		return { decorations: Decoration.none, prefixAtomicRanges: Decoration.none, cards: active, windows };
+	}
+	const { allRanges, prefixRanges } = buildRangesForCards(view, options, icons, active, windows);
+	return {
+		decorations: Decoration.set(allRanges, true),
+		prefixAtomicRanges: Decoration.set(prefixRanges, true),
+		cards: active,
+		windows,
+	};
 }
 
 function blockText(element: Element): string {
@@ -367,7 +543,14 @@ export function createCalloutPresentation(options: CalloutPresentationOptions): 
 		create: () => ({ active: false, decorations: Decoration.none }),
 		update(value, transaction) {
 			const active = options.isActiveState?.(transaction.state) !== false && (transaction.effects.find(effect => effect.is(activateBoundaries))?.value ?? value.active);
-			return !transaction.docChanged && active === value.active ? value : { active, decorations: active ? containerBoundaryDecorations(transaction.state) : Decoration.none };
+			if (!active) return value.active ? { active: false, decorations: Decoration.none } : value;
+			if (!transaction.docChanged && value.active) return value;
+			if (value.active && transaction.docChanged && quoteContainerDelta(transaction.state).kind === 'outside-shift') {
+				return value.decorations === Decoration.none
+					? value
+					: { active: true, decorations: value.decorations.map(transaction.changes) };
+			}
+			return { active: true, decorations: containerBoundaryDecorations(transaction.state) };
 		},
 		provide: field => EditorView.decorations.from(field, value => value.decorations),
 	});
@@ -375,31 +558,183 @@ export function createCalloutPresentation(options: CalloutPresentationOptions): 
 		private destroyed = false;
 		private pending = false;
 		private icons = new Map<number, HeaderIcon>();
+		private wasActive: boolean;
+		private lastRawCards: readonly CalloutCard[];
+		private lastFacetDecos: readonly (DecorationSet | ((view: EditorView) => DecorationSet))[];
+		private lastCards: readonly CalloutCard[];
+		private clippedWindows: readonly CalloutClipSpan[];
+		private lastMetadataFrom: number | null;
+		private lastFolded: ReturnType<typeof foldedRanges>;
+		private lastFocusedTitleFrom: number | null;
 		decorations: DecorationSet;
+		prefixAtomicRanges: DecorationSet;
 		constructor(readonly view: EditorView) {
-			this.decorations = project(view, options, this.icons);
+			this.wasActive = options.isActive(view);
+			this.lastRawCards = quoteContainers(view.state);
+			this.lastFacetDecos = view.state.facet(EditorView.decorations);
+			const initialCards = projectedContainersFromCards(view, this.lastRawCards, this.lastFacetDecos);
+			const initial = projectFull(view, options, this.icons, initialCards);
+			this.decorations = initial.decorations;
+			this.prefixAtomicRanges = initial.prefixAtomicRanges;
+			this.lastCards = initial.cards;
+			this.clippedWindows = initial.windows;
+			this.lastMetadataFrom = view.state.field(metadataField);
+			this.lastFolded = foldedRanges(view.state);
+			this.lastFocusedTitleFrom = focusedCalloutTitleFrom(view, initial.cards, this.lastMetadataFrom);
 			view.dom.addEventListener('mousedown', this.pointer, true);
-			this.syncBoundaries();
+			this.syncBoundaries(initial.cards);
 		}
 		update(update: ViewUpdate): void {
-			if (update.docChanged) this.icons = new Map([...this.icons].map(([from, icon]) => [update.changes.mapPos(from, 1), icon]));
-			this.decorations = project(this.view, options, this.icons); this.syncBoundaries();
+			const isActive = options.isActive(this.view);
+			if (!isActive) {
+				if (this.wasActive) {
+					for (const icon of this.icons.values()) icon.release();
+					this.icons.clear();
+					this.decorations = Decoration.none;
+					this.prefixAtomicRanges = Decoration.none;
+					this.wasActive = false;
+					this.lastCards = [];
+					this.clippedWindows = [];
+					this.lastFocusedTitleFrom = null;
+				}
+				this.syncBoundaries([]);
+				return;
+			}
+			const rawCards = quoteContainers(this.view.state);
+			const facetDecos = this.view.state.facet(EditorView.decorations);
+			const activeCards = (this.wasActive && rawCards === this.lastRawCards && facetDecos === this.lastFacetDecos)
+				? this.lastCards
+				: projectedContainersFromCards(this.view, rawCards, facetDecos);
+			this.lastRawCards = rawCards;
+			this.lastFacetDecos = facetDecos;
+			const metaFrom = this.view.state.field(metadataField);
+			const folded = foldedRanges(this.view.state);
+			const focusedTitleFrom = focusedCalloutTitleFrom(this.view, activeCards, metaFrom);
+			const requiredWindows = computeCalloutClipWindows(this.view, CALLOUT_REQUIRED_MARGIN, CALLOUT_REQUIRED_SEL_MARGIN);
+
+			if (this.wasActive && !update.docChanged && windowsCoverRequired(this.clippedWindows, requiredWindows)) {
+				if (sameCardRefs(activeCards, this.lastCards) &&
+					metaFrom === this.lastMetadataFrom &&
+					folded === this.lastFolded &&
+					focusedTitleFrom === this.lastFocusedTitleFrom) {
+					this.syncBoundaries(activeCards);
+					return;
+				}
+			}
+
+			if (update.docChanged) {
+				if (this.icons.size > 0) {
+					this.icons = new Map([...this.icons].map(([from, icon]) => [update.changes.mapPos(from, 1), icon]));
+				}
+				const mappedWindows = mapCalloutClipWindows(this.view.state.doc, this.clippedWindows, update.changes);
+				const hasExplicitFoldEffect = update.transactions.some(tr =>
+					tr.effects.some(e => e.is(foldEffect) || e.is(unfoldEffect)));
+				if (this.wasActive &&
+					windowsCoverRequired(mappedWindows, requiredWindows) &&
+					update.transactions.length === 1 &&
+					!hasExplicitFoldEffect &&
+					metaFrom === null &&
+					this.lastMetadataFrom === null &&
+					focusedTitleFrom === null &&
+					this.lastFocusedTitleFrom === null &&
+					activeCards.length === this.lastCards.length) {
+					if (activeCards.length === 0) {
+						this.decorations = Decoration.none;
+						this.prefixAtomicRanges = Decoration.none;
+						this.clippedWindows = mappedWindows;
+						this.lastFolded = folded;
+						this.syncBoundaries(activeCards);
+						return;
+					}
+					if (activeCards.length === rawCards.length &&
+						this.lastCards.length === quoteContainers(update.startState).length) {
+						const delta = quoteContainerDelta(this.view.state);
+						if (delta.kind === 'outside-shift') {
+							this.decorations = this.decorations.map(update.changes);
+							this.prefixAtomicRanges = this.prefixAtomicRanges.map(update.changes);
+							this.clippedWindows = mappedWindows;
+							this.lastCards = activeCards;
+							this.lastFolded = folded;
+							this.syncBoundaries(activeCards);
+							return;
+						}
+						if (delta.kind === 'interior-body') {
+							let maxPrevTo = -1;
+							let minNextFrom = Infinity;
+							const dirtyCards: CalloutCard[] = [];
+							for (const c of activeCards) {
+								if (c.to < delta.dirtyFrom) {
+									if (c.to > maxPrevTo) maxPrevTo = c.to;
+								} else if (c.from > delta.dirtyTo) {
+									if (c.from < minNextFrom) minNextFrom = c.from;
+								} else {
+									dirtyCards.push(c);
+								}
+							}
+							const dirtyCalloutStarts = new Set(dirtyCards.filter(c => c.kind === 'callout').map(c => c.from));
+							for (const [from, icon] of this.icons) {
+								if (from > maxPrevTo && from < minNextFrom && !dirtyCalloutStarts.has(from)) {
+									icon.release();
+									this.icons.delete(from);
+								}
+							}
+							const { allRanges, prefixRanges } = buildRangesForCards(this.view, options, this.icons, dirtyCards, mappedWindows);
+							const filterFrom = Math.max(0, maxPrevTo);
+							const filterTo = Math.min(this.view.state.doc.length, minNextFrom);
+							const keepOutside = (from: number, to: number): boolean => to <= maxPrevTo || from >= minNextFrom;
+							this.decorations = this.decorations.map(update.changes).update({
+								filterFrom,
+								filterTo,
+								filter: keepOutside,
+								add: allRanges,
+								sort: true,
+							});
+							this.prefixAtomicRanges = this.prefixAtomicRanges.map(update.changes).update({
+								filterFrom,
+								filterTo,
+								filter: keepOutside,
+								add: prefixRanges,
+								sort: true,
+							});
+							this.clippedWindows = mappedWindows;
+							this.lastCards = activeCards;
+							this.lastFolded = folded;
+							this.syncBoundaries(activeCards);
+							return;
+						}
+					}
+				}
+			}
+
+			const rebuilt = projectFull(this.view, options, this.icons, activeCards);
+			this.decorations = rebuilt.decorations;
+			this.prefixAtomicRanges = rebuilt.prefixAtomicRanges;
+			this.clippedWindows = rebuilt.windows;
+			this.wasActive = true;
+			this.lastCards = rebuilt.cards;
+			this.lastMetadataFrom = metaFrom;
+			this.lastFolded = folded;
+			this.lastFocusedTitleFrom = focusedTitleFrom;
+			this.syncBoundaries(rebuilt.cards);
 		}
 		destroy(): void {
 			this.destroyed = true; this.view.dom.removeEventListener('mousedown', this.pointer, true);
 			for (const icon of this.icons.values()) icon.release();
 			this.icons.clear();
 		}
-		syncBoundaries(): void {
+		syncBoundaries(currentActiveCards?: readonly CalloutCard[]): void {
 			const active = options.isActive(this.view) && options.isActiveState?.(this.view.state) !== false;
-			const uninitialized = (): readonly CalloutCard[] => projectedContainers(this.view).filter(card => card.kind === 'callout' && !this.view.state.field(initializedFolds).has(card.from));
-			if (this.pending || (this.view.state.field(boundaries).active === active && (!active || !uninitialized().length))) return;
+			const initialized = this.view.state.field(initializedFolds);
+			const uninitialized = (cards?: readonly CalloutCard[]): readonly CalloutCard[] =>
+				(cards ?? projectedContainers(this.view)).filter(card => card.kind === 'callout' && !initialized.has(card.from));
+			if (this.pending || (this.view.state.field(boundaries).active === active && (!active || !uninitialized(currentActiveCards).length))) return;
 			this.pending = true;
 			queueMicrotask(() => {
 				this.pending = false;
 				if (this.destroyed) return;
 				const active = options.isActive(this.view) && options.isActiveState?.(this.view.state) !== false;
-				const cards = active ? uninitialized() : [];
+				const nowInit = this.view.state.field(initializedFolds);
+				const cards = active ? projectedContainers(this.view).filter(card => card.kind === 'callout' && !nowInit.has(card.from)) : [];
 				this.view.dispatch({ effects: [activateBoundaries.of(active), activateQuoteDraft.of(active), initializeFolds.of(cards.map(card => card.from)),
 					...cards.filter(card => card.fold === '-' && card.headerTo < card.to).map(card => foldEffect.of({ from: card.headerTo, to: card.to }))] });
 			});
@@ -467,10 +802,8 @@ export function createCalloutPresentation(options: CalloutPresentationOptions): 
 			handoffRenderedSourceGesture(this.view, event, position, () => options.isActive(this.view), folds);
 		};
 	}, { decorations: instance => instance.decorations,
-		provide: extension => EditorView.atomicRanges.of(view => view.plugin(extension)?.decorations.update({
-			filter: (_from, _to, decoration) => (decoration.spec as { paraflowCalloutPrefix?: boolean }).paraflowCalloutPrefix === true,
-		}) ?? Decoration.none) });
-	return [createEmptyBodies(),createQuoteDraftState(state=>options.isActiveState?.(state)!==false),containerPresentation.of(options), createCalloutNativeOwnership(options), codeFolding(), metadataField, initializedFolds, boundaries, createTitleEditing(options), createRenderedSourceClickExtension(),
+		provide: extension => EditorView.atomicRanges.of(view => view.plugin(extension)?.prefixAtomicRanges ?? Decoration.none) });
+	return [calloutLineageExtension, createEmptyBodies(),createQuoteDraftState(state=>options.isActiveState?.(state)!==false),containerPresentation.of(options), createCalloutNativeOwnership(options), codeFolding(), metadataField, initializedFolds, boundaries, createTitleEditing(options), createRenderedSourceClickExtension(),
 		containerBodyLineProviders.of((state, position) => options.isActiveState?.(state) === false ? null : calloutBodyLine(state, position)),
 		emptyVisualLineAnchor.of((state, position) => {
 			if (options.isActiveState?.(state) === false) return null;

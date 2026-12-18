@@ -8,8 +8,18 @@ const SOURCE_PREVIEW_GAP = 8;
 
 function standaloneImageSource(text: string): boolean {
 	const body = text.replace(/^\s*(?:>\s*)*(?:(?:[-+*]|\d+[.)])(?: \[[ xX]\])?\s+)?/u, '').trimEnd();
+	if (!body.startsWith('![') || standaloneMediaKind(body) !== 'image') return false;
 	const image = parser.parse(body).topNode.firstChild?.firstChild;
-	return body.startsWith('![') && standaloneMediaKind(body) === 'image' && image?.name === 'Image' && !image.nextSibling;
+	return image?.name === 'Image' && !image.nextSibling;
+}
+
+function findRevealTooltip(dom: HTMLElement): HTMLElement | null {
+	const children = dom.children;
+	for (let i = 0; i < children.length; i++) {
+		const child = children[i];
+		if (child?.classList.contains('cm-image-reveal-tooltip')) return child as HTMLElement;
+	}
+	return null;
 }
 
 /** Adapt the native source action, retaining the host's preview/edit lifecycle. */
@@ -41,14 +51,15 @@ export function createImageSourceActivation(isActive: (view: EditorView) => bool
 		}
 		function layout(): void {
 			if (!isActive(view)) { clearReveal(); return; }
-			const tooltip = view.dom.querySelector<HTMLElement>(':scope > .cm-image-reveal-tooltip');
+			const tooltip = findRevealTooltip(view.dom);
+			if (!tooltip) { clearReveal(); return; }
 			const gaps = [...view.contentDOM.querySelectorAll<HTMLElement>('.cm-image-reveal-gap')];
 			// A standalone reveal has one native gap at the source range's end.
 			const gap = gaps.find(node => {
 				const source = view.state.doc.lineAt(view.posAtDOM(node));
 				return standaloneImageSource(source.text);
 			});
-			if (!tooltip || !gap || gaps.length !== 1) { clearReveal(); return; }
+			if (!gap || gaps.length !== 1) { clearReveal(); return; }
 			const source = view.state.doc.lineAt(view.posAtDOM(gap));
 			const point = view.domAtPos(source.to);
 			const node = point.node === view.contentDOM ? point.node.childNodes[Math.max(0, point.offset - 1)]! : point.node;
@@ -83,16 +94,20 @@ export function createImageSourceActivation(isActive: (view: EditorView) => bool
 		function scheduleLayout(): void {
 			if (layoutFrame === null) layoutFrame = win.requestAnimationFrame(() => { layoutFrame = null; layout(); });
 		}
+		function scheduleLayoutIfNeeded(): void {
+			if (reveal !== null || findRevealTooltip(view.dom) !== null) scheduleLayout();
+		}
 		const observer = new win.MutationObserver(records => {
+			if (reveal === null && findRevealTooltip(view.dom) === null) return;
 			if (reveal && records.some(record => record.type === 'attributes' && record.target === reveal!.image)) reveal.center = null;
 			// Adopt the native replacement before it can paint at tooltip geometry.
 			layout();
 		});
 		observer.observe(view.dom, { childList: true, subtree: true, attributes: true, attributeFilter: ['width', 'height', 'src'] });
-		view.dom.addEventListener('load', scheduleLayout, true);
-		view.dom.addEventListener('scroll', scheduleLayout, true);
-		win.addEventListener('resize', scheduleLayout);
-		scheduleLayout();
+		view.dom.addEventListener('load', scheduleLayoutIfNeeded, true);
+		view.dom.addEventListener('scroll', scheduleLayoutIfNeeded, true);
+		win.addEventListener('resize', scheduleLayoutIfNeeded);
+		scheduleLayoutIfNeeded();
 		let pointer: { x: number; y: number; dragged: boolean } | null = null;
 		let keyStart: { key: string; state: EditorState } | null = null;
 		function sourceButton(embed: HTMLElement): HTMLElement | null {
@@ -137,12 +152,13 @@ export function createImageSourceActivation(isActive: (view: EditorView) => bool
 			const start = keyStart; keyStart = null;
 			if (!/^Arrow(?:Left|Right|Up|Down)$/u.test(event.key) || event.ctrlKey || event.metaKey ||
 				event.altKey || event.shiftKey || !isActive(view) || !view.state.selection.main.empty) return;
-			const embed = view.contentDOM.querySelector<HTMLElement>('.image-embed.is-selected');
-			if (embed) { schedule(embed); return; }
+			const embed = view.contentDOM.getElementsByClassName('is-selected')[0];
+			if (embed instanceof win.HTMLElement && embed.classList.contains('image-embed')) { schedule(embed); return; }
 			// Vertical movement reaches the replacement's source boundary without
 			// entering the native horizontal selected-image state.
 			if (!start || start.key !== event.key || start.state.doc !== view.state.doc || !start.state.selection.main.empty) return;
 			const before = start.state.selection.main.head, after = view.state.selection.main.head;
+			if (!view.state.doc.lineAt(after).text.includes('![')) return;
 			for (const image of view.contentDOM.querySelectorAll<HTMLElement>('.image-embed')) {
 				const from = view.posAtDOM(image), to = view.state.doc.lineAt(from).to;
 				if (after >= from && after <= to && (before < from || before > to) && sourceButton(image)) {
@@ -156,13 +172,13 @@ export function createImageSourceActivation(isActive: (view: EditorView) => bool
 		view.contentDOM.addEventListener('click', click);
 		view.contentDOM.addEventListener('keydown', keyDown, true);
 		view.contentDOM.addEventListener('keyup', keyUp);
-		return { update: scheduleLayout, destroy() {
+		return { update: scheduleLayoutIfNeeded, destroy() {
 			observer.disconnect();
 			if (layoutFrame !== null) win.cancelAnimationFrame(layoutFrame);
 			clearReveal();
-			view.dom.removeEventListener('load', scheduleLayout, true);
-			view.dom.removeEventListener('scroll', scheduleLayout, true);
-			win.removeEventListener('resize', scheduleLayout);
+			view.dom.removeEventListener('load', scheduleLayoutIfNeeded, true);
+			view.dom.removeEventListener('scroll', scheduleLayoutIfNeeded, true);
+			win.removeEventListener('resize', scheduleLayoutIfNeeded);
 			if (frame !== null) win.cancelAnimationFrame(frame);
 			view.contentDOM.removeEventListener('pointerdown', pointerDown, true);
 			view.contentDOM.removeEventListener('pointermove', pointerMove, true);

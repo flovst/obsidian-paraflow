@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { loadThemeBundles } from './build/theme-bundles.mjs';
+import { cssTreeLeanPlugin, loadThemeBundles, mathJaxFontPlugin } from './build/theme-bundles.mjs';
 import esbuild from 'esbuild';
 import process from 'process';
 import { builtinModules } from 'node:module';
@@ -18,7 +18,7 @@ const prod = process.argv[2] === 'production';
 const bundledThemes = loadThemeBundles('.', true);
 
 const context = await esbuild.context({
-	plugins: [pluginStylesPlugin()],
+	plugins: [pluginStylesPlugin(), mathJaxFontPlugin(), cssTreeLeanPlugin()],
 	banner: {
 		js: banner,
 	},

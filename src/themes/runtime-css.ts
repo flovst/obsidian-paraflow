@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 import { validateRelativePath, validateThemeId } from './store.js';
 import { themeRoots } from './appearance.js';
 import type { ThemeOverrides } from './appearance.js';
@@ -10,38 +10,75 @@ import { isolateDiagramParagraphs, projectContentThemeSelectors, projectLinkAcce
 import { projectQuoteThemeTokens } from './quote-selectors.js';
 import { themeResource } from './resource-policy.js';
 
+const resolvedUrlCache = new Map<string, { template: string; urls: Array<{ placeholder: string; path: string; suffix: string }> }>();
+const bridgeCache = new Map<string, string>();
+const scopedOverridesCache = new Map<string, string>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+	const value = cache.get(key);
+	if (value === undefined) return undefined;
+	cache.delete(key);
+	cache.set(key, value);
+	return value;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V, limit: number): V {
+	cache.set(key, value);
+	if (cache.size > limit) cache.delete(cache.keys().next().value!);
+	return value;
+}
+
 export function resolveThemeUrls(source: string, resourcePath: (path: string) => string, sharedAssets = false): string {
-	const ast = css.parse(source, { parseCustomProperty: true, onParseError(error) { throw error; } });
-	css.walk(ast, node => {
-		const resource = themeResource(node);
-		if (resource && 'kind' in resource) {
-			if (resource.kind === 'import') throw new Error('Theme CSS must contain no runtime imports');
-			throw new Error(`Unsupported theme resource function: ${resource.name}`);
-		}
-		if (!resource || resource.value.startsWith('data:')) return;
-		const match = /^([^?#]*)(.*)$/u.exec(resource.value)!;
-		const decoded = decodeURIComponent(match[1]!);
-		const path = validateRelativePath(sharedAssets && decoded.startsWith('../assets/') ? decoded.slice(3) : decoded);
-		if (!path.startsWith('assets/')) throw new Error(`Theme URL must be inside assets/: ${path}`);
-		resource.value = resourcePath(path) + match[2]!;
-	});
-	projectHeadingThemeSelectors(ast);
-	projectContentThemeSelectors(ast);
-	projectLinkThemeTokens(ast);
-	projectQuoteThemeTokens(ast);
-	projectSourceThemeTokens(ast);
-	isolateDiagramParagraphs(ast);
-	projectLinkAccentOverride(ast);
-	return css.generate(ast);
+	const cacheKey = (sharedAssets ? '1:' : '0:') + source;
+	let entry = lruGet(resolvedUrlCache, cacheKey);
+	if (!entry) {
+		const ast = css.parse(source, { parseCustomProperty: true, onParseError(error) { throw error; } });
+		let tokenPrefix = '__paraflow_url_';
+		while (source.includes(tokenPrefix)) tokenPrefix += 'x_';
+		const urls: Array<{ placeholder: string; path: string; suffix: string }> = [];
+		css.walk(ast, node => {
+			const resource = themeResource(node);
+			if (resource && 'kind' in resource) {
+				if (resource.kind === 'import') throw new Error('Theme CSS must contain no runtime imports');
+				throw new Error(`Unsupported theme resource function: ${resource.name}`);
+			}
+			if (!resource || resource.value.startsWith('data:')) return;
+			const match = /^([^?#]*)(.*)$/u.exec(resource.value)!;
+			const decoded = decodeURIComponent(match[1]!);
+			const path = validateRelativePath(sharedAssets && decoded.startsWith('../assets/') ? decoded.slice(3) : decoded);
+			if (!path.startsWith('assets/')) throw new Error(`Theme URL must be inside assets/: ${path}`);
+			const token = `${tokenPrefix}${urls.length}__`;
+			resource.value = token;
+			urls.push({ placeholder: css.generate({ type: 'Url', value: token }), path, suffix: match[2]! });
+		});
+		projectHeadingThemeSelectors(ast);
+		projectContentThemeSelectors(ast);
+		projectLinkThemeTokens(ast);
+		projectQuoteThemeTokens(ast);
+		projectSourceThemeTokens(ast);
+		isolateDiagramParagraphs(ast);
+		projectLinkAccentOverride(ast);
+		entry = lruSet(resolvedUrlCache, cacheKey, { template: css.generate(ast), urls }, 24);
+	}
+	if (!entry.urls.length) return entry.template;
+	let output = entry.template;
+	for (const item of entry.urls) {
+		const resolved = css.generate({ type: 'Url', value: resourcePath(item.path) + item.suffix });
+		output = output.replaceAll(item.placeholder, resolved);
+	}
+	return output;
 }
 
 export function contentTokenBridge(id: string, overrides: ThemeOverrides = {}, origin?: ThemeManifest['origin'], metadataGap: number | null = -6): string {
  const {body,live,source,reading,roots,widthRoots} = themeRoots(id);
+ const bridgeKey = `${id}\0${overrides.metadataLayout ?? ''}\0${overrides.metadataPadding ?? ''}\0${origin ?? ''}\0${metadataGap ?? -6}`;
+ const cachedBridge = lruGet(bridgeCache, bridgeKey);
+ if (cachedBridge !== undefined) return cachedBridge;
  const exclude = ':not(:is(.callout,.callout *,.markdown-embed,.markdown-embed *))';
  const linkRoots = [live, reading, source];
  const links = ':is(a:not(.tag),.cm-link,.cm-url,.cm-hmd-internal-link,.paraflow-footnote-reference,.paraflow-footnote-backlink)';
  const linkExclude = ':not(:is(.markdown-embed,.markdown-embed *,.paraflow-code-line *,.paraflow-rendered-source-line *,.paraflow-literal-reference *,.paraflow-inline-source-active *,.paraflow-literal-inline-marker *))';
- return `
+ return lruSet(bridgeCache, bridgeKey, `
 ${body}{
  --paraflow-host-font:var(--font-text); --paraflow-host-size:var(--font-text-size); --paraflow-host-weight:var(--font-weight);
  --paraflow-host-width:var(--file-line-width); --paraflow-host-line-height:var(--line-height-normal);
@@ -141,6 +178,8 @@ ${reading} p${exclude}{
 }
 ${reading} blockquote.paraflow-display-quote > *:not(.markdown-embed){margin-block:0}
 ${reading} blockquote.paraflow-display-quote > * + *:not(.markdown-embed,.paraflow-reading-blank-paragraphs){margin-block-start:var(--paraflow-callout-gap,calc(.8 * var(--font-text-size,1rem)))}
+${reading} :is(ul,ol)>li:not(.markdown-embed *)>p:has(+p){margin-block-end:0}
+${reading} :is(ul,ol)>li:not(.markdown-embed *)>p+p{margin-block-start:${explicitListGap}}
 ${reading} :is(ul,ol)>li:has(+li):not(.markdown-embed *)>p:last-child{
  margin-block-end:${explicitListGap};
 }
@@ -237,12 +276,15 @@ ${reading} :not(pre)>code${exclude},${live} .cm-inline-code:not(:is(.paraflow-in
  border:var(--paraflow-inline-code-border,1px solid var(--paraflow-border-color,var(--background-modifier-border)));
  border-radius:var(--paraflow-inline-code-radius,3px);padding:var(--paraflow-inline-code-padding, var(--paraflow-inline-code-padding-top, 0) var(--paraflow-inline-code-padding-right, .2em) var(--paraflow-inline-code-padding-bottom, 0) var(--paraflow-inline-code-padding-left, .2em));
 }
-`;
+`, 24);
 }
 
 /** Local overrides use content selectors (h1, .cm-header-1, etc.). */
 export function scopeOverrides(source: string, id: string): string {
 	validateThemeId(id);
+	const cacheKey = `${id}\0${source}`;
+	const cached = lruGet(scopedOverridesCache, cacheKey);
+	if (cached !== undefined) return cached;
 	const roots = [`body[data-paraflow-theme="${id}"] .markdown-reading-view`,
 		`body[data-paraflow-theme="${id}"] .markdown-source-view.mod-cm6.is-live-preview:not(.cm-table-widget *)`];
 	const ast = css.parse(source, { parseCustomProperty: true, onParseError(error) { throw error; } });
@@ -265,5 +307,5 @@ export function scopeOverrides(source: string, id: string): string {
 		}
 		node.prelude = css.parse(branches.join(','), { context: 'selectorList' }) as css.SelectorList;
 	});
-	return css.generate(ast);
+	return lruSet(scopedOverridesCache, cacheKey, css.generate(ast), 32);
 }

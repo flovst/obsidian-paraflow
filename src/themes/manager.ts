@@ -5,18 +5,27 @@ type ContentTheme = { id: string; css: string } | null;
 export class ThemeManager {
 	private styles = new Map<Document, CSSStyleSheet>();
 	private theme: ContentTheme = null;
-	private accentStyles = new Set<{ document: Document; sheet: CSSStyleSheet }>();
-	private accentCss = '';
+	private accentStyles = new Set<{ document: Document; sheet: CSSStyleSheet; dispose: () => void }>();
+	private accentCss: string | null = '';
 
 	mountAccentPreview(parent: HTMLElement): () => void {
 		const document = parent.ownerDocument;
-		const style = { document, sheet: this.createSheet(document, { id: '', css: this.accentCss }) };
-		document.adoptedStyleSheets = [...document.adoptedStyleSheets, style.sheet];
-		this.accentStyles.add(style);
-		return () => {
-			document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== style.sheet);
-			this.accentStyles.delete(style);
+		const css = this.accentCss ?? (this.accentCss = themeAccentCss(this.theme?.css ?? ''));
+		const style = {
+			document,
+			sheet: this.createSheet(document, { id: '', css }),
+			dispose: () => {
+				document.defaultView?.removeEventListener('unload', style.dispose);
+				if ('adoptedStyleSheets' in document) {
+					document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== style.sheet);
+				}
+				this.accentStyles.delete(style);
+			},
 		};
+		document.adoptedStyleSheets = [...document.adoptedStyleSheets, style.sheet];
+		document.defaultView?.addEventListener('unload', style.dispose, { once: true });
+		this.accentStyles.add(style);
+		return style.dispose;
 	}
 
 	setTheme(theme: ContentTheme): void {
@@ -44,9 +53,12 @@ export class ThemeManager {
 	}
 
 	private apply(next: Map<Document, CSSStyleSheet>, theme: ContentTheme): void {
-		const accentCss = theme === this.theme ? this.accentCss : themeAccentCss(theme?.css ?? '');
-		const accentUpdates = theme === this.theme ? [] : [...this.accentStyles].map(style => ({
-			style, sheet: this.createSheet(style.document, { id: '', css: accentCss }),
+		const hasAccentPreviews = this.accentStyles.size > 0;
+		const accentCss = theme === this.theme
+			? this.accentCss
+			: hasAccentPreviews ? themeAccentCss(theme?.css ?? '') : (theme ? null : '');
+		const accentUpdates = theme === this.theme || !hasAccentPreviews ? [] : [...this.accentStyles].map(style => ({
+			style, sheet: this.createSheet(style.document, { id: '', css: accentCss ?? '' }),
 		}));
 		const previous = new Map<Document, CSSStyleSheet[]>();
 		try {
@@ -84,7 +96,7 @@ export class ThemeManager {
 
 	destroy(): void {
 		this.apply(new Map(), null);
-		for (const { document, sheet } of this.accentStyles) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(current => current !== sheet);
+		for (const style of [...this.accentStyles]) style.dispose();
 		this.accentStyles.clear();
 	}
 }

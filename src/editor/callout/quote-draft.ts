@@ -1,6 +1,6 @@
+import {sourceMarkdownTreeFromDoc} from '../runtime/source-markdown.js';
 import {Facet,MapMode,StateEffect,StateField,type EditorState,type Extension} from '@codemirror/state';
 import {invertedEffects} from '@codemirror/commands';
-import {parser} from '@lezer/markdown';
 import {compositionStateField} from '../runtime/input-state.js';
 
 export interface QuoteDraftMask {readonly from:number;readonly to:number}
@@ -14,6 +14,7 @@ const restoreQuoteDrafts=StateEffect.define<readonly QuoteDraftMask[]>({map:(mas
 
 /** Mask only the pending marker; source offsets and enclosing container prefixes stay intact. */
 export function maskQuoteDraftSource(source:string,masks:readonly QuoteDraftMask[]):string {
+	if(!masks.length)return source;
 	let result='',position=0;
 	for(const mask of masks){result+=source.slice(position,mask.from)+'x';position=mask.to;}
 	return result+source.slice(position);
@@ -40,11 +41,11 @@ const quoteDraftState=StateField.define<{active:boolean;masks:readonly QuoteDraf
 				// Paragraph-tail typing may surround the single typed marker with separators.
 				if(text.trim()==='>'&&marker+1===tr.newDoc.lineAt(marker).to)candidates.push(marker);
 			});
-			if(candidates.length)parser.parse(tr.newDoc.toString()).iterate({enter(node){
+			if(candidates.length)sourceMarkdownTreeFromDoc(tr.newDoc, tr.changes, tr.startState.doc).iterate({enter(node){
 				if(node.name==='QuoteMark'&&candidates.includes(node.from))masks.push({from:node.from,to:node.from+1});
 			}});
 		}
-		return {active,masks:masks.sort((a,b)=>a.from-b.from)};
+		return {active,masks:masks.length?masks.sort((a,b)=>a.from-b.from):none};
 	},
 	provide:field=>quoteDraftMasks.from(field,value=>value.active?value.masks:none),
 });

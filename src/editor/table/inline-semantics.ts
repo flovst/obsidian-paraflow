@@ -1,6 +1,6 @@
 import { createDetachedEl, createOwnedFragment } from '../../dom';
 import {parseStyle, TableSerializationError} from './html-serialization';
-import {ident} from 'css-tree';
+import {ident} from 'css-tree/utils';
 import {isHighlightColor,type HighlightColor} from './highlight';
 import {createWikiAnchor,isWikiAnchor,isWikiAttribute,readWikiAnchor} from './wiki-links';
 

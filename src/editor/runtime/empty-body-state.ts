@@ -5,7 +5,7 @@ import { paragraphEditAnnotation } from '../paragraph/edit-plan.js';
 import { listExitGaps, structuralEditAnnotation } from '../structured-list/edit-plan.js';
 import type { ListExitGaps } from '../structured-list/model.js';
 import type { Transaction } from '@codemirror/state';
-import { sourceMarkdownTree } from './source-markdown.js';
+import { sourceMarkdownTreeFromDoc } from './source-markdown.js';
 import type { SyntaxNode } from '@lezer/common';
 
 function externallyReplacesBody(transaction: Transaction, position: number): boolean {
@@ -29,15 +29,8 @@ const restoreBodies = StateEffect.define<readonly number[]>({map:(anchors,change
 export const emptyBodyState = StateField.define<readonly number[]>({
 	create:()=>[],
 	update(value,transaction) {
-		if(!transaction.docChanged&&!transaction.effects.some(effect=>effect.is(restoreBodies)||effect.is(registerEmptyBody)))return value;
-		let anchors=value.flatMap(anchor=>{
-			if (externallyReplacesBody(transaction, anchor)) return [];
-			const mapped=transaction.changes.mapPos(anchor,1,MapMode.TrackDel);return mapped===null?[]:[mapped];
-		});
-		for(const effect of transaction.effects) {
-			if(effect.is(restoreBodies))anchors=[...effect.value];
-			if(effect.is(registerEmptyBody))anchors.push(effect.value);
-		}
+		const hasBodyEffect=transaction.effects.some(effect=>effect.is(restoreBodies)||effect.is(registerEmptyBody));
+		if(!transaction.docChanged&&!hasBodyEffect)return value;
 		const operation=transaction.annotation(paragraphEditAnnotation);
 		const structuralOperation = transaction.annotation(structuralEditAnnotation);
 		// Removing an empty marker creates the same editable body as a body split.
@@ -46,14 +39,27 @@ export const emptyBodyState = StateField.define<readonly number[]>({
 			structuralOperation === 'enter-task-non-empty' || structuralOperation === 'enter-empty-nested' ||
 			structuralOperation === 'enter-empty-top-level' || structuralOperation === 'backspace-empty-nested' ||
 			structuralOperation === 'backspace-empty-top-level';
-		if(transaction.docChanged&&(operation==='enter'||operation==='shift-enter'||createsListBody)&&transaction.newSelection.main.empty)anchors.push(transaction.newSelection.main.head);
-		if (transaction.docChanged && transaction.isUserEvent('delete') && transaction.startState.selection.main.empty && transaction.newSelection.main.empty) {
+		const isCreateOp = transaction.docChanged && (operation === 'enter' || operation === 'shift-enter' || createsListBody) && transaction.newSelection.main.empty;
+		const isDeleteOp = transaction.docChanged && transaction.isUserEvent('delete') && transaction.startState.selection.main.empty && transaction.newSelection.main.empty;
+		if (!value.length && !hasBodyEffect && !isCreateOp && !isDeleteOp) return value;
+
+		let anchors=value.flatMap(anchor=>{
+			if (externallyReplacesBody(transaction, anchor)) return [];
+			const mapped=transaction.changes.mapPos(anchor,1,MapMode.TrackDel);return mapped===null?[]:[mapped];
+		});
+		for(const effect of transaction.effects) {
+			if(effect.is(restoreBodies))anchors=[...effect.value];
+			if(effect.is(registerEmptyBody))anchors.push(effect.value);
+		}
+		if(isCreateOp)anchors.push(transaction.newSelection.main.head);
+		if (isDeleteOp) {
 			const before = transaction.startState.doc.lineAt(transaction.startState.selection.main.head);
 			const after = transaction.newDoc.lineAt(transaction.newSelection.main.head);
 			// Removing the last character preserves its editable body; imported whitespace is not newly created.
 			if (transaction.newSelection.main.head === after.to && !/^[ \t]*(?:>[ \t]*)*$/u.test(before.text) &&
 				/^[ \t]*(?:>[ \t]*)*$/u.test(after.text)) anchors.push(after.to);
 		}
+		if (!anchors.length) return value.length === 0 ? value : [];
 		return [...new Set(anchors)].filter(anchor=>{
 			const line=transaction.newDoc.lineAt(anchor);
 			return anchor===line.to&&/^[ \t]*(?:>[ \t]*)*$/u.test(line.text);
@@ -146,7 +152,10 @@ const restoreOwnership = StateEffect.define<readonly CreatedBodyOwnership[]>({
 export const createdBodyOwnershipState = StateField.define<readonly CreatedBodyOwnership[]>({
  create:()=>[],
  update(value,tr) {
-  if (!tr.docChanged && !tr.effects.some(effect=>effect.is(restoreOwnership)||effect.is(registerEmptyBody)))return value;
+  const hasOwnershipEffect=tr.effects.some(effect=>effect.is(restoreOwnership)||effect.is(registerEmptyBody));
+  if (!tr.docChanged && !hasOwnershipEffect)return value;
+  const activeEmptyBodies = emptyBodies(tr.state);
+  if (!value.length && !hasOwnershipEffect && !activeEmptyBodies.length) return value;
   let records:CreatedBodyOwnership[]=value.flatMap(record=>{
    if (externallyReplacesBody(tr, record.lineFrom)) return [];
    const positions=mapOwnership(record,tr.changes);
@@ -169,11 +178,11 @@ export const createdBodyOwnershipState = StateField.define<readonly CreatedBodyO
    records=records.map(body=>body.lineFrom===lineFrom?{...body,maintenanceFrom:newFrom+insert.length-1}:body);
   });
 
-  for(const anchor of emptyBodies(tr.state)) {
+  for(const anchor of activeEmptyBodies) {
    const line=tr.newDoc.lineAt(anchor);
    if(records.some(record=>record.lineFrom===line.from))continue;
    const prefix=line.text;
-   const tree=sourceMarkdownTree(tr.newDoc.toString());
+   const tree=sourceMarkdownTreeFromDoc(tr.newDoc,tr.changes,tr.startState.doc);
    let owner:CreatedBodyOwnership={lineFrom:line.from,bodyFrom:line.to,ownerFrom:null,prefix,ownerPrefix:''};
    for(let number=line.number-1;number>=1;number--) {
     const candidate=tr.newDoc.line(number);
@@ -215,6 +224,7 @@ export const createdBodyOwnershipState = StateField.define<readonly CreatedBodyO
    ]:[];
    records.push({...owner,...(gaps?{listExitGaps:{...gaps,separators}}:{})});
   }
+  if (!records.length) return value.length === 0 ? value : [];
   const bodies=new Set(records.map(body=>body.lineFrom));
   const separators=new Set(records.flatMap(body=>body.listExitGaps?.separators??[]));
   return records.map(record=>refreshExitGaps(record,tr.newDoc,bodies,separators));

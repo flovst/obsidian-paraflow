@@ -3,11 +3,12 @@ import { EditorSelection, EditorState, Transaction, Prec, StateField, type Exten
 import { syntaxTree } from '@codemirror/language';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from '@codemirror/view';
 import { codeBlockEdit, discoverCodeBlocks } from './model.js';
-import { codeBlocksIn, type CodeBlock } from './source-scan.js';
+import { codeBlockId, codeBlocksIn, recordCodeDocChange, type CodeBlock } from './source-scan.js';
 import { openCodeLanguagePopup, type CodeLanguagePopup } from './language-popup.js';
 import type { EnhancementSettings } from '../../enhancement-settings.js';
 import { codeBodyStart, codeDraftStart, codeEditableSelection, codeMarkersActive, codeContinuationPrefix as continuationPrefix } from './editable-boundaries.js';
 import { containerBlockFrame, wrapContainerBlock, type ContainerFrame } from '../callout/container-surface.js';
+import { recordCalloutLineage } from '../callout/projection.js';
 import { listBlockInset } from '../paragraph/list-block-geometry.js';
 import { invertedEffects, isolateHistory } from '@codemirror/commands';
 import { creationHistory, createCreationHistory } from '../runtime/creation-history.js';
@@ -31,47 +32,79 @@ class EmptyCodeCaret extends WidgetType {
 }
 
 class CodeEnding extends WidgetType {
-	constructor(readonly from: number, readonly bottomControl: boolean, readonly frame: ContainerFrame | null, readonly listInset: string, readonly indented = false) { super(); }
-	eq(other: CodeEnding): boolean { return this.from === other.from && this.bottomControl === other.bottomControl && this.frame?.key === other.frame?.key && this.listInset === other.listInset && this.indented === other.indented; }
+	private static mounted = new WeakMap<HTMLElement, { ending: HTMLElement; widget: CodeEnding }>();
+	constructor(readonly id: number, readonly bottomControl: boolean, readonly frame: ContainerFrame | null, readonly listInset: string, readonly indented = false) { super(); }
+	private sameLayout(other: CodeEnding): boolean {
+		return this.bottomControl === other.bottomControl && this.frame?.key === other.frame?.key && this.listInset === other.listInset && this.indented === other.indented;
+	}
+	eq(other: CodeEnding): boolean { return this.id === other.id && this.sameLayout(other); }
+	updateDOM(dom: HTMLElement): boolean {
+		const mounted = CodeEnding.mounted.get(dom);
+		if (!mounted || !this.sameLayout(mounted.widget)) return false;
+		const id = String(this.id);
+		if (mounted.ending.dataset.paraflowCodeId !== id) mounted.ending.dataset.paraflowCodeId = id;
+		mounted.widget = this;
+		return true;
+	}
 	toDOM(view: EditorView): HTMLElement {
 		const ending = createDetachedEl(view.dom.ownerDocument, 'div');
 		ending.className = 'paraflow-code-ending' + (this.indented ? ' paraflow-code-ending--indented' : '');
-		ending.dataset.paraflowCodeBlock = String(this.from);
+		ending.dataset.paraflowCodeId = String(this.id);
+		let dom: HTMLElement;
 		if (this.bottomControl) {
 			const space = createDetachedEl(view.dom.ownerDocument, 'div');
 			space.className = 'paraflow-code-ending-space';
 			space.style.setProperty('--paraflow-code-list-inset',this.listInset);
 			space.append(ending);
-			return blockWidgetShell(wrapContainerBlock(view, space, this.frame));
+			dom = blockWidgetShell(wrapContainerBlock(view, space, this.frame));
+		} else {
+			ending.style.setProperty('--paraflow-code-list-inset',this.listInset);
+			dom = blockWidgetShell(wrapContainerBlock(view, ending, this.frame));
 		}
-		ending.style.setProperty('--paraflow-code-list-inset',this.listInset);
-		return blockWidgetShell(wrapContainerBlock(view, ending, this.frame));
+		CodeEnding.mounted.set(dom, { ending, widget: this });
+		return dom;
 	}
+	destroy(dom: HTMLElement): void { CodeEnding.mounted.delete(dom); }
 	ignoreEvent(): boolean { return false; }
 }
 
 class CodeHeading extends WidgetType {
-	constructor(readonly from: number, readonly language: string, readonly position: EnhancementSettings['codeLanguagePosition'], readonly open: (view: EditorView, from: number, anchor: HTMLElement, focus: boolean) => void, readonly frame: ContainerFrame | null, readonly listInset: string, readonly indented = false) { super(); }
+	private static mounted = new WeakMap<HTMLElement, { heading: HTMLElement; widget: CodeHeading }>();
+	constructor(readonly id: number, readonly language: string, readonly position: EnhancementSettings['codeLanguagePosition'], readonly openById: (view: EditorView, stableId: number, anchor: HTMLElement, focus: boolean) => void, readonly frame: ContainerFrame | null, readonly listInset: string, readonly indented = false) { super(); }
+	private sameLayout(other: CodeHeading): boolean {
+		return this.language === other.language && this.position === other.position && this.frame?.key === other.frame?.key && this.listInset === other.listInset && this.indented === other.indented;
+	}
 	eq(other: CodeHeading): boolean {
-		return this.from === other.from && this.language === other.language && this.position === other.position && this.frame?.key === other.frame?.key && this.listInset === other.listInset && this.indented === other.indented;
+		return this.id === other.id && this.sameLayout(other);
+	}
+	updateDOM(dom: HTMLElement): boolean {
+		const mounted = CodeHeading.mounted.get(dom);
+		if (!mounted || !this.sameLayout(mounted.widget)) return false;
+		const id = String(this.id);
+		if (mounted.heading.dataset.paraflowCodeId !== id) mounted.heading.dataset.paraflowCodeId = id;
+		mounted.widget = this;
+		return true;
 	}
 	toDOM(view: EditorView): HTMLElement {
 		const heading = createDetachedEl(view.dom.ownerDocument, 'div');
 		heading.className = 'paraflow-code-heading' + (this.indented ? ' paraflow-code-heading--indented' : '');
 		heading.style.setProperty('--paraflow-code-list-inset',this.listInset);
-		heading.dataset.paraflowCodeBlock = String(this.from);
+		heading.dataset.paraflowCodeId = String(this.id);
 		if (this.position === 'top-right') {
 			const edit = createDetachedEl(heading.ownerDocument, 'button');
 			edit.className = 'paraflow-code-edit-syntax';
 			edit.type = 'button'; edit.textContent = this.language || '代码';
 			edit.setAttribute('aria-label', '编辑代码块语言');
 			edit.title = '编辑代码块语言';
-			edit.addEventListener('click', () => this.open(view, this.from, edit, true));
-			edit.addEventListener('pointerenter', () => this.open(view, this.from, edit, false));
+			edit.addEventListener('click', () => this.openById(view, Number(heading.dataset.paraflowCodeId), edit, true));
+			edit.addEventListener('pointerenter', () => this.openById(view, Number(heading.dataset.paraflowCodeId), edit, false));
 			heading.append(edit);
 		}
-		return blockWidgetShell(wrapContainerBlock(view, heading, this.frame));
+		const dom = blockWidgetShell(wrapContainerBlock(view, heading, this.frame));
+		CodeHeading.mounted.set(dom, { heading, widget: this });
+		return dom;
 	}
+	destroy(dom: HTMLElement): void { CodeHeading.mounted.delete(dom); }
 	ignoreEvent(event: Event): boolean { return (event.target as Element).closest('button') !== null; }
 }
 
@@ -80,69 +113,144 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 	const getPosition = () => getOptions().codeLanguagePosition ?? 'bottom-right';
 	const activate = activateCodeDraft;
 	const liveViews = new Set<EditorView>();
+	const cachedMarkerRanges = new WeakMap<CodeBlock, { key: string; ranges: Range<Decoration>[] }>();
+	const quoteLinePrefixPattern = /^(?:[ \t]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)*[ \t]*>/u;
 	interface Presentation { active: boolean; position: EnhancementSettings['codeLanguagePosition']; draft: number | null; blocks: CodeBlock[]; decorations: ReturnType<typeof Decoration.set>; numbered: boolean; wrap: boolean }
 	const field = StateField.define<Presentation>({
 		create: state => ({ active: false, position: getPosition(), draft: state.facet(codeDraftStart), blocks: discoverCodeBlocks(state), decorations: Decoration.none, numbered:getOptions().codeLineNumbers,wrap:getOptions().codeWordWrap }),
 		update(value, tr) {
+			if (tr.docChanged) {
+				recordCodeDocChange(tr.startState.doc, tr.newDoc, tr.changes);
+				recordCalloutLineage(tr);
+			}
 			const active = tr.effects.find(effect => effect.is(activate))?.value ?? value.active;
 			const position = getPosition();
-			const syntaxChanged = syntaxTree(tr.startState) !== syntaxTree(tr.state);
-			const blocks = tr.docChanged || syntaxChanged ? discoverCodeBlocks(tr.state) : value.blocks;
 			const draft = tr.state.facet(codeDraftStart);
-			const options=getOptions();
-			if (!tr.docChanged && !syntaxChanged && draft === value.draft && active === value.active && position === value.position && options.codeLineNumbers===value.numbered && options.codeWordWrap===value.wrap) return value;
+			const options = getOptions();
+			const sameConfig = draft === value.draft && active === value.active && position === value.position && options.codeLineNumbers === value.numbered && options.codeWordWrap === value.wrap;
+			const syntaxChanged = syntaxTree(tr.startState) !== syntaxTree(tr.state);
+			if (!tr.docChanged && !syntaxChanged && sameConfig) return value;
+			const blocks = tr.docChanged || syntaxChanged ? discoverCodeBlocks(tr.state) : value.blocks;
+			if (
+				(blocks === value.blocks || (blocks.length === value.blocks.length && blocks.every((b, i) => b === value.blocks[i]))) &&
+				sameConfig
+			) {
+				const hasQuoted = blocks.some(block => quoteLinePrefixPattern.test(tr.state.doc.lineAt(block.from).text));
+				if (!hasQuoted) return blocks === value.blocks ? value : { ...value, blocks };
+			}
+			if (!active || !blocks.length) {
+				return { active, position, draft, blocks, decorations: Decoration.none, numbered: options.codeLineNumbers, wrap: options.codeWordWrap };
+			}
+			if (tr.docChanged && sameConfig && draft === null && blocks.length === value.blocks.length && value.decorations.size) {
+				let canMapMarkers = true;
+				for (let i = 0; i < blocks.length; i++) {
+					const prev = value.blocks[i]!, next = blocks[i]!;
+					if (
+						codeBlockId(prev) !== codeBlockId(next) ||
+						tr.changes.touchesRange(prev.from, prev.to) ||
+						next.from !== tr.changes.mapPos(prev.from) ||
+						next.to - next.from !== prev.to - prev.from ||
+						next.barAt - next.from !== prev.barAt - prev.from ||
+						next.closed !== prev.closed ||
+						next.indented !== prev.indented ||
+						next.lines.length !== prev.lines.length ||
+						next.listDepth !== prev.listDepth ||
+						next.listTask !== prev.listTask ||
+						next.listOrderedTask !== prev.listOrderedTask ||
+						quoteLinePrefixPattern.test(tr.state.doc.lineAt(next.from).text)
+					) {
+						canMapMarkers = false;
+						break;
+					}
+				}
+				if (canMapMarkers) {
+					return { active, position, draft, blocks, decorations: value.decorations.map(tr.changes), numbered: options.codeLineNumbers, wrap: options.codeWordWrap };
+				}
+			}
 			const ranges: Range<Decoration>[] = [];
-			if (active) for (const block of blocks) {
+			for (const block of blocks) {
 				const opening = tr.state.doc.lineAt(block.from);
 				if (block.from === draft) {
 					ranges.push(Decoration.line({class:'paraflow-code-draft'}).range(opening.from));
 					continue;
 				}
+				const stableId = codeBlockId(block);
 				const closing = tr.state.doc.lineAt(block.barAt);
-				const language = opening.text.replace(/^.*?(?:`{3,}|~{3,})\s*/u, '').trim().split(/\s/u)[0]!;
-				const frame = containerBlockFrame(tr.state, opening.from, opening.to);
-				const inset = listBlockInset(Math.max(0,(block.listDepth ?? 0)-(frame?.rails.cards.at(-1)?.listDepth ?? 0)),block.listTask,block.listOrderedTask);
-				if (block.indented) {
-					if (position === 'top-right') ranges.push(Decoration.widget({ block: true, side: -1,
-						widget: new CodeHeading(block.from, '', position, open, frame, inset, true) }).range(block.from));
-					if (position === 'bottom-right') ranges.push(Decoration.widget({ block: true, side: 1,
-						widget: new CodeEnding(block.from, true, frame, inset, true) }).range(block.lines.at(-1)!.to));
+				const frame = quoteLinePrefixPattern.test(opening.text) ? containerBlockFrame(tr.state, opening.from, opening.to) : null;
+				const closingFrame = !block.indented && quoteLinePrefixPattern.test(closing.text) ? containerBlockFrame(tr.state, closing.from, closing.to) : null;
+				const cacheKey = `${position}:${options.codeLineNumbers ? 1 : 0}:${options.codeWordWrap ? 1 : 0}:${frame?.key ?? ''}:${closingFrame?.key ?? ''}`;
+				const cached = cachedMarkerRanges.get(block);
+				if (cached?.key === cacheKey) {
+					ranges.push(...cached.ranges);
 					continue;
 				}
-				const heading = new CodeHeading(block.from, language, position, open, frame, inset);
-				if (block.lines.length) ranges.push(Decoration.replace({block:true,widget:heading}).range(opening.from,opening.to));
+				const blockRanges: Range<Decoration>[] = [];
+				const language = opening.text.replace(/^.*?(?:`{3,}|~{3,})\s*/u, '').trim().split(/\s/u)[0]!;
+				const inset = listBlockInset(Math.max(0,(block.listDepth ?? 0)-(frame?.rails.cards.at(-1)?.listDepth ?? 0)),block.listTask,block.listOrderedTask);
+				if (block.indented) {
+					if (position === 'top-right') blockRanges.push(Decoration.widget({ block: true, side: -1,
+						widget: new CodeHeading(stableId, '', position, openById, frame, inset, true) }).range(block.from));
+					if (position === 'bottom-right') blockRanges.push(Decoration.widget({ block: true, side: 1,
+						widget: new CodeEnding(stableId, true, frame, inset, true) }).range(block.lines.at(-1)!.to));
+					cachedMarkerRanges.set(block, { key: cacheKey, ranges: blockRanges });
+					ranges.push(...blockRanges);
+					continue;
+				}
+				const heading = new CodeHeading(stableId, language, position, openById, frame, inset);
+				if (block.lines.length) blockRanges.push(Decoration.replace({block:true,widget:heading}).range(opening.from,opening.to));
 				else {
 					// Keep the opening line's end as a native CM caret until the first body edit.
-					ranges.push(Decoration.widget({block:true,side:-1,widget:heading}).range(opening.from));
-					ranges.push(Decoration.replace({widget:new EmptyCodeCaret()}).range(opening.from,opening.to));
-					ranges.push(Decoration.line({class:'paraflow-code-line paraflow-code-virtual'+(options.codeWordWrap?' paraflow-code-wrap':'')+(block.listDepth?' paraflow-code-fenced-list':''),attributes:{
-						'data-paraflow-code-block':String(block.from),...(options.codeLineNumbers?{'data-paraflow-line':'1'}:{}),style:`--paraflow-code-list-inset:${inset}`,
+					blockRanges.push(Decoration.widget({block:true,side:-1,widget:heading}).range(opening.from));
+					blockRanges.push(Decoration.replace({widget:new EmptyCodeCaret()}).range(opening.from,opening.to));
+					blockRanges.push(Decoration.line({class:'paraflow-code-line paraflow-code-virtual'+(options.codeWordWrap?' paraflow-code-wrap':'')+(block.listDepth?' paraflow-code-fenced-list':''),attributes:{
+						'data-paraflow-code-id':String(stableId),...(options.codeLineNumbers?{'data-paraflow-line':'1'}:{}),style:`--paraflow-code-list-inset:${inset}`,
 					}}).range(opening.from));
 				}
-				if (block.closed) ranges.push(Decoration.replace({ block: true, widget: new CodeEnding(block.from, position === 'bottom-right', containerBlockFrame(tr.state, closing.from, closing.to), inset) }).range(closing.from, closing.to));
-				else ranges.push(Decoration.widget({block:true,side:1,widget:new CodeEnding(block.from,position==='bottom-right',containerBlockFrame(tr.state,closing.from,closing.to),inset)}).range(block.to));
+				if (block.closed) blockRanges.push(Decoration.replace({ block: true, widget: new CodeEnding(stableId, position === 'bottom-right', closingFrame, inset) }).range(closing.from, closing.to));
+				else blockRanges.push(Decoration.widget({block:true,side:1,widget:new CodeEnding(stableId,position==='bottom-right',closingFrame,inset)}).range(block.to));
+				cachedMarkerRanges.set(block, { key: cacheKey, ranges: blockRanges });
+				ranges.push(...blockRanges);
 			}
 			return { active, position, draft, blocks, decorations: Decoration.set(ranges, true),numbered:options.codeLineNumbers,wrap:options.codeWordWrap };
 		},
 		provide: value => [EditorView.decorations.from(value, state => state.decorations),codeMarkersActive.from(value,state=>state.active)],
 	});
+	function blockContainingPos(blocks: readonly CodeBlock[], pos: number): CodeBlock | undefined {
+		let lo = 0, hi = blocks.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (blocks[mid]!.from <= pos) lo = mid + 1;
+			else hi = mid;
+		}
+		const candidate = lo > 0 ? blocks[lo - 1] : undefined;
+		return candidate && pos <= candidate.to ? candidate : undefined;
+	}
 	function protectsMarker(view: EditorView, backward: boolean): boolean {
 		const value = view.state.field(field), selection = view.state.selection;
 		if (!value.active || view.state.readOnly || view.composing || view.state.field(compositionStateField,false) || selection.ranges.length !== 1 || !selection.main.empty) return false;
-		const empty=value.blocks.find(block=>{
-			if(block.indented||value.draft===block.from)return false;
-			if(!block.lines.length)return selection.main.head===view.state.doc.lineAt(block.from).to;
-			if(!block.closed||selection.main.head<block.lines[0]!.from||selection.main.head>block.lines[0]!.to)return false;
-			const opening=view.state.doc.lineAt(block.from),prefix=opening.text.slice(0,opening.text.search(/`{3,}|~{3,}/u));
-			return block.lines.every(line=>/^[ \t]*$/u.test(view.state.sliceDoc(line.contentFrom??line.from+prefix.length,line.to)));
-		});
-		if(backward&&empty){
-			const opening=view.state.doc.lineAt(empty.from),prefix=opening.text.slice(0,opening.text.search(/`{3,}|~{3,}/u));
-			view.dispatch({changes:{from:empty.from,to:empty.to,insert:prefix},selection:{anchor:empty.from+prefix.length},userEvent:'delete.code-block',annotations:isolateHistory.of('full')});view.focus();return true;
+		const head = selection.main.head;
+		const candidate = blockContainingPos(value.blocks, head);
+		if (!candidate || candidate.indented) return false;
+		if (backward && value.draft !== candidate.from) {
+			let isEmpty = false;
+			if (!candidate.lines.length) {
+				isEmpty = head === view.state.doc.lineAt(candidate.from).to;
+			} else if (candidate.closed && head >= candidate.lines[0]!.from && head <= candidate.lines[0]!.to) {
+				const opening = view.state.doc.lineAt(candidate.from);
+				const prefix = opening.text.slice(0, opening.text.search(/`{3,}|~{3,}/u));
+				isEmpty = candidate.lines.every(line => /^[ \t]*$/u.test(view.state.sliceDoc(line.contentFrom ?? line.from + prefix.length, line.to)));
+			}
+			if (isEmpty) {
+				const opening = view.state.doc.lineAt(candidate.from);
+				const prefix = opening.text.slice(0, opening.text.search(/`{3,}|~{3,}/u));
+				view.dispatch({ changes: { from: candidate.from, to: candidate.to, insert: prefix }, selection: { anchor: candidate.from + prefix.length }, userEvent: 'delete.code-block', annotations: isolateHistory.of('full') });
+				view.focus();
+				return true;
+			}
 		}
 		// Removing this newline would silently turn body text into metadata (or vice versa).
-		return value.blocks.some(block => !block.indented && block.lines.length > 0 &&
-			(backward ? selection.main.head === codeBodyStart(view.state, block) : block.closed && selection.main.head === block.lines.at(-1)!.to));
+		return candidate.lines.length > 0 &&
+			(backward ? head === codeBodyStart(view.state, candidate) : candidate.closed && head === candidate.lines.at(-1)!.to);
 	}
 	function createCode(view:EditorView):boolean {
 		if(!isActive(view)||view.state.readOnly||view.composing||view.state.field(compositionStateField,false)||!view.state.selection.main.empty||view.state.selection.ranges.length!==1)return false;
@@ -159,7 +267,8 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 	function enterVirtualBody(view: EditorView): boolean {
 		const state = view.state, selection = state.selection;
 		if (!isActive(view) || !state.field(field).active || state.readOnly || view.composing || state.field(compositionStateField, false) || selection.ranges.length !== 1 || !selection.main.empty) return false;
-		const block = state.field(field).blocks.find(block => !block.indented && !block.lines.length && block.from !== state.facet(codeDraftStart) && state.doc.lineAt(block.from).to === selection.main.head);
+		const candidate = blockContainingPos(state.field(field).blocks, selection.main.head);
+		const block = candidate && !candidate.indented && !candidate.lines.length && candidate.from !== state.facet(codeDraftStart) && state.doc.lineAt(candidate.from).to === selection.main.head ? candidate : undefined;
 		if (!block) return false;
 		const opening = state.doc.lineAt(block.from), prefix = continuationPrefix(state, block);
 		// The displayed empty row already exists conceptually; Enter adds another body row.
@@ -172,8 +281,11 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 	function editBody(view: EditorView, key: 'Enter' | 'Backspace' | 'Delete'): boolean {
 		const state = view.state, selection = state.selection;
 		if (!isActive(view) || !state.field(field).active || state.readOnly || view.composing || state.field(compositionStateField, false) || selection.ranges.length !== 1 || !selection.main.empty) return false;
-		const block = state.field(field).blocks.find(block => !block.indented && block.from !== state.facet(codeDraftStart) && block.lines.some(line => line.from <= selection.main.head && selection.main.head <= line.to));
-		if (!block) return false;
+		const head = selection.main.head;
+		const candidate = blockContainingPos(state.field(field).blocks, head);
+		if (!candidate || candidate.indented || candidate.from === state.facet(codeDraftStart) || !candidate.lines.length) return false;
+		if (head < candidate.lines[0]!.from || head > candidate.lines.at(-1)!.to) return false;
+		const block = candidate;
 		const opening = state.doc.lineAt(block.from), fenceFrom = opening.from + opening.text.search(/`{3,}|~{3,}/u);
 		const prefix = blockContinuationPrefix(state, fenceFrom);
 		const lines = block.lines.map(line => ({ from: blockLineContentFrom(state, state.doc.lineAt(line.from).number, prefix), to: line.to }));
@@ -181,7 +293,10 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 		if (!plan) return false;
 		view.dispatch(plan); return true;
 	}
-	function open(view: EditorView, from: number, anchor: HTMLElement, focus: boolean): void { view.plugin(presentation)!.open(from, anchor, focus); }
+	function openById(view: EditorView, stableId: number, anchor: HTMLElement, focus: boolean): void {
+		const block = view.state.field(field).blocks.find(candidate => codeBlockId(candidate) === stableId);
+		if (block) view.plugin(presentation)!.open(block.from, anchor, focus);
+	}
 	const presentation = ViewPlugin.fromClass(class {
 		private destroyed = false;
 		private pending = false;
@@ -201,9 +316,14 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 			}});
 		}
 		update(update: import('@codemirror/view').ViewUpdate): void {
-			if (update.docChanged || !isActive(this.view) || update.startState.field(field).position !== getPosition()) this.popup?.close();
+			const nextActive = isActive(this.view);
+			const nextPosition = getPosition();
+			if (update.docChanged || !nextActive || update.startState.field(field).position !== nextPosition) this.popup?.close();
 			if(update.selectionSet || (update.docChanged && !update.transactions.some(tr => tr.isUserEvent('input.code-language')))) this.dismissedFrom = null;
-			this.schedule();
+			const after = update.state.field(field);
+			if (nextActive !== after.active || nextPosition === 'bottom-right' || !update.docChanged || update.transactions.some(tr => tr.reconfigured || tr.effects.length > 0)) {
+				this.schedule();
+			}
 		}
 		private syncBottom(): void {
 			if(getPosition() !== 'bottom-right' || !isActive(this.view))return;
@@ -212,7 +332,7 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 				? this.view.state.field(field).blocks.find(candidate => candidate.from !== this.view.state.field(field).draft && selection.head >= candidate.from && selection.head <= candidate.to) : undefined;
 			if(this.popup && block?.from !== this.popupFrom)this.popup.close();
 			if(!block || this.popup || this.dismissedFrom === block.from)return;
-			const anchor = this.view.contentDOM.querySelector<HTMLElement>(`.paraflow-code-ending[data-paraflow-code-block="${block.from}"]`);
+			const anchor = this.view.contentDOM.querySelector<HTMLElement>(`.paraflow-code-ending[data-paraflow-code-id="${codeBlockId(block)}"]`);
 			if(anchor)this.open(block.from, anchor, false);
 		}
 		private schedule(): void {
@@ -277,7 +397,7 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 			const edge = target.closest<HTMLElement>('.paraflow-code-heading,.paraflow-code-ending,.paraflow-code-ending-space');
 			if (!edge) return codeBodyPointerSelection(view, event, view.state.field(field).blocks);
 			const marker = edge.matches('.paraflow-code-ending-space') ? edge.firstElementChild as HTMLElement : edge;
-			const block = view.state.field(field).blocks.find(candidate => String(candidate.from) === marker.dataset.paraflowCodeBlock)!;
+			const block = view.state.field(field).blocks.find(candidate => String(codeBlockId(candidate)) === marker.dataset.paraflowCodeId)!;
 			let anchor = marker.matches('.paraflow-code-heading') ? codeBodyStart(view.state, block) : block.lines.at(-1)?.to ?? codeBodyStart(view.state, block);
 			let start = view.state.selection;
 			return {
@@ -317,7 +437,14 @@ export function createCodeMarkerExtension(isActive: (view: EditorView) => boolea
 			if (!value.active || !tr.isUserEvent('delete') || tr.isUserEvent('delete.code-block') || tr.annotation(codeBlockEdit)) return tr;
 			const crossed = new Set<CodeBlock>();
 			tr.changes.iterChangedRanges((from, to) => {
-				for (const block of value.blocks) {
+				let lo = 0, hi = value.blocks.length;
+				while (lo < hi) {
+					const mid = (lo + hi) >>> 1;
+					if (value.blocks[mid]!.to < from) lo = mid + 1;
+					else hi = mid;
+				}
+				for (let i = lo; i < value.blocks.length && value.blocks[i]!.from <= to; i++) {
+					const block = value.blocks[i]!;
 					if (block.indented || value.draft === block.from) continue;
 					for (const boundary of [tr.startState.doc.lineAt(block.from).to, ...(block.closed ? [block.barAt - 1] : [])]) {
 						if (from <= boundary && to > boundary && !tr.startState.selection.ranges.some(range => range.from <= boundary && range.to > boundary)) crossed.add(block);

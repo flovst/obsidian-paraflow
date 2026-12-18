@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 
 export const contentExclusion = ':not(:is(.callout,.callout *,.markdown-embed,.markdown-embed *))';
 const tags = new Set('p h1 h2 h3 h4 h5 h6 a strong b em i del s mark code kbd pre blockquote table thead tbody tfoot caption colgroup col tr th td img hr ul ol li span dl dt dd tt q sup sub abbr'.split(' '));

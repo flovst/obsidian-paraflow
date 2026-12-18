@@ -5,7 +5,7 @@ import { classifyCurrentSelectionMode, compositionStateField, selectionModeAnnot
 import { planCalloutInput, planCalloutKey, planContainerStartEnter, planEmptyCalloutBackspace, type CalloutKey } from './editing.js';
 import { calloutHeaderStart, isCalloutMetadataEditing } from './presentation.js';
 import { planCalloutClipboard } from './selection.js';
-import { projectCallout, projectQuoteContent, quoteContentReuse } from './projection.js';
+import { calloutLineageExtension, hasQuoteMarker, projectCallout, projectQuoteContent, quoteContentReuse } from './projection.js';
 import { quoteContainers } from './presentation-model.js';
 import { enumerateListItems } from '../structured-list/syntax.js';
 import { mathCandidatesActive } from '../math/candidate-ranges.js';
@@ -26,6 +26,26 @@ export interface CalloutEditingOptions {
 	readonly headingEditing?: (view: EditorView) => boolean;
 	readonly listEditing?: (view: EditorView) => boolean;
 	readonly paragraphEditing?: (view: EditorView) => boolean;
+}
+
+function positionMayBeInsideQuote(doc: EditorView['state']['doc'], position: number): boolean {
+	const line = doc.lineAt(Math.max(0, Math.min(position, doc.length)));
+	if (line.text.includes('>')) return true;
+	const minLine = Math.max(1, line.number - 16);
+	for (let n = line.number - 1; n >= minLine; n--) {
+		const prevText = doc.line(n).text;
+		if (prevText.trim().length === 0) return false;
+		if (prevText.includes('>')) return true;
+	}
+	return line.number > 17 && doc.line(minLine).text.trim().length > 0;
+}
+
+function selectionMayTouchQuote(doc: EditorView['state']['doc'], sel: EditorSelection['main']): boolean {
+	if (!hasQuoteMarker(doc)) return false;
+	if (positionMayBeInsideQuote(doc, sel.head)) return true;
+	return !sel.empty && (positionMayBeInsideQuote(doc, sel.anchor) ||
+		doc.sliceString(sel.from, Math.min(sel.to, sel.from + 4096)).includes('>') ||
+		sel.to - sel.from > 4096);
 }
 
 export function createCalloutExtension(isActive: (view: EditorView) => boolean, options: CalloutEditingOptions = {}): Extension {
@@ -57,6 +77,9 @@ export function createCalloutExtension(isActive: (view: EditorView) => boolean, 
 	}
 	function eligible(view: EditorView): boolean {
 		if (!isActive(view) || view.composing) return false;
+		if (view.state.selection.ranges.length === 1 && !selectionMayTouchQuote(view.state.doc, view.state.selection.main)) {
+			return false;
+		}
 		const mode = classifyCurrentSelectionMode(view.state);
 		if (mode !== 'caret' && mode !== 'continuous') return false;
 		const projection = projectCallout(view.state);
@@ -66,22 +89,27 @@ export function createCalloutExtension(isActive: (view: EditorView) => boolean, 
 		const heading = [...discoverSetextHeadings(projection.state), ...discoverAtxHeadings(projection.state)].some(item => item.from <= selection.head && selection.head <= item.to);
 		return (list ? options.listEditing?.(view) : heading ? options.headingEditing?.(view) : options.paragraphEditing?.(view)) ?? true;
 	}
+	function runAdjacentDeleteFallbacks(view: EditorView, forward: boolean): boolean {
+		if (deleteAdjacentCode(view, forward)) return true;
+		return view.state.facet(mathCandidatesActive) && deleteAdjacentMath(view, forward, () => true);
+	}
 	function run(view: EditorView, key: CalloutKey): boolean {
-		if (key === 'Enter' && isActive(view) && !view.composing && !view.state.field(compositionStateField, false) &&
+		if (!isActive(view) || view.composing) return false;
+		const sel = view.state.selection.main;
+		const nearQuote = view.state.selection.ranges.length !== 1 || selectionMayTouchQuote(view.state.doc, sel);
+		if (key === 'Enter' && nearQuote && !view.state.field(compositionStateField, false) &&
 			classifyCurrentSelectionMode(view.state) === 'caret' && (options.paragraphEditing?.(view) ?? true) &&
-			!isCalloutMetadataEditing(view.state, view.state.doc.lineAt(view.state.selection.main.head).from)) {
+			!isCalloutMetadataEditing(view.state, view.state.doc.lineAt(sel.head).from)) {
 			const start = planContainerStartEnter(view.state);
 			if (start) { view.dispatch(start, {annotations:selectionModeAnnotation.of('normal')}); return true; }
 		}
-		if (key === 'Backspace' && isActive(view) && !view.composing && !view.state.field(compositionStateField, false) &&
+		if (key === 'Backspace' && nearQuote && !view.state.field(compositionStateField, false) &&
 			classifyCurrentSelectionMode(view.state) === 'caret' && (options.paragraphEditing?.(view) ?? true)) {
 			const empty = planEmptyCalloutBackspace(view.state);
 			if (empty) { view.dispatch(empty, {annotations:selectionModeAnnotation.of('normal')}); return true; }
 		}
-		if ((key === 'Backspace' || key === 'Delete') && isActive(view) && deleteAdjacentCode(view, key === 'Delete')) return true;
-		if ((key === 'Backspace' || key === 'Delete') && isActive(view) && view.state.facet(mathCandidatesActive) &&
-			deleteAdjacentMath(view, key === 'Delete', () => true)) return true;
-		if (!eligible(view)) return false;
+		if ((key === 'Backspace' || key === 'Delete') && runAdjacentDeleteFallbacks(view, key === 'Delete')) return true;
+		if (!nearQuote || !eligible(view)) return false;
 		if (key === 'Enter' && view.state.selection.main.empty && view.state.facet(codeDraft)?.to === view.state.selection.main.head) return false;
 		if (key === 'Tab' && (options.paragraphEditing?.(view) ?? true) && insertBodyTab(view)) return true;
 		if (key === 'Enter' && view.state.facet(mathCandidatesActive) && view.state.selection.ranges.length === 1 &&
@@ -102,18 +130,21 @@ export function createCalloutExtension(isActive: (view: EditorView) => boolean, 
 		return true;
 	}
 	const keys: readonly CalloutKey[] = ['Enter', 'Shift-Enter', 'Tab', 'Shift-Tab', 'Backspace', 'Delete'];
-	return [quoteContentReuse, createCreationHistory('container', (_state, view) => isActive(view) && (options.paragraphEditing?.(view) ?? true)),
+	return [calloutLineageExtension, quoteContentReuse, createCreationHistory('container', (_state, view) => isActive(view) && (options.paragraphEditing?.(view) ?? true)),
 		Prec.highest(keymap.of([
 			{key:'Home',run:view=>bodyHome(view,false),shift:view=>bodyHome(view,true)},
 			{key:'ArrowDown',run:view=>isActive(view) && moveAcrossCalloutGap(view,true)},
 			{key:'ArrowUp',run:view=>isActive(view) && moveAcrossCalloutGap(view,false)},
 			...(['Home','ArrowLeft'] as const).map(key=>({key,run:(view:EditorView)=>{
-			if (!isActive(view) || view.composing || view.state.field(compositionStateField, false) || classifyCurrentSelectionMode(view.state) !== 'caret') return false;
+			if (!isActive(view) || view.composing || view.state.field(compositionStateField, false)) return false;
+			if (!view.state.selection.main.empty || !view.state.doc.lineAt(view.state.selection.main.head).text.includes('[!')) return false;
+			if (classifyCurrentSelectionMode(view.state) !== 'caret') return false;
 			const start = calloutHeaderStart(view.state,key==='ArrowLeft');
 			if (start === null) return false;
 			view.dispatch({selection:{anchor:start},userEvent:key==='Home'?'move.line':'move.character'}); return true;
 		}})), ...keys.map((key) => ({ key, run: (view: EditorView) => run(view, key) }))])),
 		EditorView.inputHandler.of((view, from, to, text) => {
+			if (from === to && !text.includes('\n')) return false;
 			if (!eligible(view)) return false;
 			const plan = planCalloutInput(view.state, from, to, text);
 			if (!plan) return false;

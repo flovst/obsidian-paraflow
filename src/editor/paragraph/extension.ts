@@ -2,6 +2,7 @@ import {
 	StateEffect,
 	StateField,
 	Prec,
+	Transaction,
 	EditorSelection,
 	type EditorState,
 	type Extension,
@@ -25,6 +26,10 @@ import { createInlineSelectionProjection, type InlineHtmlRenderer } from './inli
 import { createLinkInteraction, type LinkInteractionOptions } from './link-interaction.js';
 import { createMathEditingExtension, type MathEditingOptions } from '../math/extension.js';
 import {requestTableFocus,tableActivationDestination} from '../table/focus-handoff.js';
+import { creationHistory } from '../runtime/creation-history.js';
+import { containerBodyLine, normalizeContainerBodyEndpoint } from '../runtime/container-body-boundaries.js';
+import { normalizeStructuredListCaretEndpoint } from '../structured-list/selection-protection.js';
+import { createdBodyOwnership, emptyBodies } from '../runtime/empty-body-state.js';
 
 const PARAGRAPH_ACTIVE_CLASS = 'paraflow-paragraph-editing-active';
 
@@ -51,6 +56,37 @@ interface SurfaceIdentity {
 interface TokenViewCounts {
 	readonly active: number;
 	readonly total: number;
+}
+
+// Source history may point at an invisible separator or a raw container prefix.
+// Keep the preceding text endpoint for a gap, but enter the body on a prefix.
+function restoredCaret(state: EditorState): number {
+	const head = state.selection.main.head;
+	const line = state.doc.lineAt(head);
+	if (emptyBodies(state).includes(head) ||
+		createdBodyOwnership(state).some(body => body.lineFrom === line.from)) return head;
+	const container = containerBodyLine(state, head);
+	if (container && head <= container.bodyFrom) return container.emptyAnchor ?? container.bodyFrom;
+	const body = normalizeStructuredListCaretEndpoint(state, head, 1);
+	if (body > head && body <= line.to) return body;
+	const position = normalizeParagraphSelectionEndpoint(state, head, -1, 'cursor', false);
+	return normalizeContainerBodyEndpoint(state, position, 1);
+}
+
+function restoreHistoryCaret(update: ViewUpdate, options: ParagraphExtensionOptions, disposed: () => boolean): void {
+	const { view, state } = update;
+	if (!update.transactions.some(tr => (tr.isUserEvent('undo') || tr.isUserEvent('redo')) &&
+		!tr.effects.some(effect => effect.is(creationHistory)))) return;
+	if (!isActive(view, options) || state.selection.ranges.length !== 1 || !state.selection.main.empty ||
+		view.composing || requireCompositionState(state) || isVirtualTailActive(state)) return;
+	const head = restoredCaret(state);
+	if (head === state.selection.main.head) return;
+	// CodeMirror history bypasses transaction filters. Never replay a stale selection.
+	queueMicrotask(() => {
+		if (disposed() || view.state.doc !== state.doc || !view.state.selection.eq(state.selection) ||
+			!isActive(view, options) || view.composing) return;
+		view.dispatch({ selection: { anchor: head }, annotations: Transaction.addToHistory.of(false) });
+	});
 }
 
 function createActivationExtension(
@@ -105,6 +141,7 @@ function createActivationExtension(
 			}
 
 			update(update: ViewUpdate): void {
+				if (update.selectionSet) restoreHistoryCaret(update, options, () => this.destroyed);
 				if (update.docChanged || update.selectionSet) this.activationCaretUnchanged = false;
 				remove(this.identity, this.active);
 				this.active = isActive(this.view, options);
@@ -134,13 +171,13 @@ function createActivationExtension(
 					const initialize = eligible && initializing && this.activationCaretUnchanged && mode === 'unknown' &&
 						ordinaryParagraphAtCaret(state, range.head, getParagraphProjectionState(state)?.authority.paragraphs) !== null;
 					const normalize = eligible && !isVirtualTailActive(state);
-					const normalizedPosition = normalize ? normalizeParagraphSelectionEndpoint(state, range.head, -1, 'cursor', false) : range.head;
+					const normalizedPosition = normalize ? restoredCaret(state) : range.head;
 					const tableDestination = normalize ? tableActivationDestination(this.view,normalizedPosition) : null;
 					const position = tableDestination?.position ?? normalizedPosition;
 					const transaction = state.update({
 						effects: setSurfaceIdentity.of({ active, token: this.token }),
 						...(position === range.head && !initialize ? {} : {
-							selection: position === range.head ? state.selection : EditorSelection.create([EditorSelection.cursor(position, -1, range.bidiLevel ?? undefined, range.goalColumn)]),
+							selection: position === range.head ? state.selection : EditorSelection.create([EditorSelection.cursor(position, position > range.head ? 1 : -1, range.bidiLevel ?? undefined, range.goalColumn)]),
 							annotations: selectionModeAnnotation.of('normal'),
 						}),
 					});

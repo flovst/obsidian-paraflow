@@ -10,7 +10,8 @@ class ListContentCaret {
 	private dragging = false;
 	private composing = false;
 	private destroyed = false;
-	private readonly onScroll = (): void => this.schedule();
+	private visible = false;
+	private readonly onScroll = (): void => { if (this.visible || this.eligible()) this.schedule(); };
 	readonly onDragEnd = (): void => {
 		if (!this.dragging) return;
 		this.dragging = false;
@@ -24,22 +25,29 @@ class ListContentCaret {
 		view.dom.append(this.caret);
 		view.scrollDOM.addEventListener('scroll', this.onScroll);
 		view.dom.ownerDocument.addEventListener('mouseup', this.onDragEnd);
-		this.schedule();
+		if (this.eligible()) this.schedule();
+	}
+
+	private needsRefresh(update: ViewUpdate): boolean {
+		return update.transactions.length > 0 || update.focusChanged || update.viewportChanged || update.geometryChanged;
 	}
 
 	update(update: ViewUpdate): void {
 		if (update.focusChanged && !this.view.hasFocus) this.dragging = false;
-		if (update.transactions.length || update.focusChanged || update.viewportChanged || update.geometryChanged) this.schedule();
+		if (!this.needsRefresh(update)) return;
+		if (this.eligible()) this.schedule();
+		else if (this.visible) this.hide();
 	}
 
 	dragStarted(): void { this.dragging = true; this.hide(); }
 	compositionChanged(composing: boolean): void {
 		this.composing = composing;
 		if (composing) this.hide();
-		else this.schedule();
+		else if (this.eligible()) this.schedule();
 	}
 
 	private hide(): void {
+		this.visible = false;
 		this.view.dom.classList.remove('paraflow-task-content-caret-active');
 	}
 
@@ -73,6 +81,7 @@ class ListContentCaret {
 				this.caret.style.height = `${position.height}px`;
 				this.caret.style.left = `${position.left}px`;
 				this.caret.style.top = `${position.top}px`;
+				this.visible = true;
 				this.view.dom.classList.add('paraflow-task-content-caret-active');
 			},
 		});

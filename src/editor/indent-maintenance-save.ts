@@ -11,7 +11,7 @@ export interface IndentMaintenanceSaveOptions {
 }
 
 function explicitSaveKey(event: KeyboardEvent): boolean {
-	return event.key.toLowerCase() === 's' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+	return (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 's' || event.key === 'S');
 }
 
 function maintenanceAllowed(view: EditorView, event: KeyboardEvent, options: IndentMaintenanceSaveOptions): boolean {

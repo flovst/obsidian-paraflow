@@ -1,6 +1,6 @@
-import {EditorState,Facet,StateEffect,StateField,type Transaction} from '@codemirror/state';
+import {EditorState,Facet,StateEffect,StateField,type Text,type Transaction} from '@codemirror/state';
 import {invertedEffects} from '@codemirror/commands';
-import { codeBlocksIn } from './source-scan.js';
+import { codeBlocksIn, recordCodeDocChange } from './source-scan.js';
 import {compositionStateField} from '../runtime/input-state.js';
 
 export interface CodeDraft {from:number;to:number;end:number;typed:boolean}
@@ -12,9 +12,11 @@ export const codeDraftHistory = StateEffect.define<{from:number;typed:boolean;cr
 export const codeDraft = Facet.define<CodeDraft|null,CodeDraft|null>({combine:values=>values[0]??null});
 export const codeDraftStart = Facet.define<number|null,number|null>({combine:values=>values[0]??null});
 
-function candidate(state:EditorState,from:number,typed:boolean):CodeDraft|null {
-	const block=codeBlocksIn(state.doc, true).find(block=>block.from===from&&!block.indented&&(typed||!block.closed));
-	return block ? {from,to:state.doc.lineAt(from).to,end:typed?state.doc.length:block.to,typed} : null;
+function candidate(doc:Text,from:number,typed:boolean):CodeDraft|null {
+	const line=doc.lineAt(from);
+	if(!/`{3,}|~{3,}/u.test(line.text))return null;
+	const block=codeBlocksIn(doc, true).find(block=>block.from===from&&!block.indented&&(typed||!block.closed));
+	return block ? {from,to:line.to,end:typed?doc.length:block.to,typed} : null;
 }
 
 function sourceClosingCandidate(previous:number|null,tr:Transaction):number|null {
@@ -33,15 +35,19 @@ function sourceClosingCandidate(previous:number|null,tr:Transaction):number|null
 /** Source parsing keeps draft identity independent of the presentation/paragraph authority graph. */
 export const codeDraftState = StateField.define<{active:boolean;draft:CodeDraft|null;sourceClose:number|null}>({
 	create(state) {
-		const head=state.selection.main.head,block=codeBlocksIn(state.doc, true).find(block=>!block.closed&&!block.indented&&!block.lines.length&&head>=block.from&&head<=block.to);
-		return {active:false,draft:block?candidate(state,block.from,false):null,sourceClose:null};
+		const head=state.selection.main.head,line=state.doc.lineAt(head);
+		const block=/`{3,}|~{3,}/u.test(line.text)
+			? codeBlocksIn(state.doc, true).find(block=>!block.closed&&!block.indented&&!block.lines.length&&head>=block.from&&head<=block.to)
+			: undefined;
+		return {active:false,draft:block?candidate(state.doc,block.from,false):null,sourceClose:null};
 	},
 	update(value,tr) {
+		if(tr.docChanged)recordCodeDocChange(tr.startState.doc,tr.newDoc,tr.changes);
 		const active=tr.effects.find(effect=>effect.is(activateCodeDraft))?.value??value.active;
 		// Source presentation and initial ownership refreshes do not erase an unchanged opener.
 		if(!active)return {active,draft:tr.docChanged?null:value.draft,sourceClose:sourceClosingCandidate(value.sourceClose,tr)};
 		const replay=tr.effects.find(effect=>effect.is(codeDraftHistory));
-		if(replay)return {active,draft:replay.value.created?null:candidate(tr.state,replay.value.from,replay.value.typed),sourceClose:null};
+		if(replay)return {active,draft:replay.value.created?null:candidate(tr.newDoc,replay.value.from,replay.value.typed),sourceClose:null};
 		if(tr.effects.some(effect=>effect.is(virtualBodyEdit)))return {active,draft:null,sourceClose:null};
 		let replaced=false;
 		if(value.draft&&tr.docChanged) {
@@ -50,10 +56,10 @@ export const codeDraftState = StateField.define<{active:boolean;draft:CodeDraft|
 			// A new fence at the same mapped position does not inherit the removed opener's identity.
 			tr.changes.iterChangedRanges((changedFrom,changedTo)=>{if(changedFrom<=from&&changedTo>=to)replaced=true;});
 		}
-		let draft=value.draft&&!replaced?candidate(tr.state,tr.changes.mapPos(value.draft.from,-1),value.draft.typed):null;
+		let draft=value.draft&&!replaced?candidate(tr.newDoc,tr.changes.mapPos(value.draft.from,-1),value.draft.typed):null;
 		if(draft&&!draft.typed&&(!tr.newSelection.main.empty||tr.newSelection.main.head<draft.from||tr.newSelection.main.head>draft.to))draft=null;
 		if(!draft&&tr.docChanged&&tr.isUserEvent('input.type')&&!tr.isUserEvent('input.type.compose')&&!tr.startState.readOnly&&!tr.startState.field(compositionStateField,false)&&tr.newSelection.ranges.length===1&&tr.newSelection.main.empty) {
-			const line=tr.newDoc.lineAt(tr.newSelection.main.head),next=candidate(tr.state,line.from,true);
+			const line=tr.newDoc.lineAt(tr.newSelection.main.head),next=candidate(tr.newDoc,line.from,true);
 			let local=false;
 			tr.changes.iterChangedRanges((from,to,fromB,toB)=>{if(fromB>=line.from&&toB<=line.to&&tr.startState.doc.lineAt(from).number===tr.startState.doc.lineAt(to).number)local=true;});
 			const oldLine=tr.startState.doc.lineAt(tr.changes.invertedDesc.mapPos(line.from));

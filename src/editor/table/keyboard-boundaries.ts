@@ -5,7 +5,7 @@ import {blockExitPlan} from '../block-exit';
 import {normalizeParagraphSelectionEndpoint} from '../paragraph/selection-protection';
 import {requireCompositionState,selectionModeAnnotation} from '../runtime/input-state';
 import {requireGoalXStore} from '../runtime/navigation-core';
-import {bookmarkRange} from './action-target';
+import {bookmarkRange,resolveHtmlTableFrom} from './action-target';
 import {findEditableTableSources,TableEditSession,type TableSource} from './edit-session';
 import type {TableEditingOptions} from './editing-types';
 import {admittedFragment} from './admitted-dom';
@@ -81,7 +81,7 @@ export function createTableKeyboardBoundaries(options:TableEditingOptions,delete
    const forward=event.key==='ArrowRight';
    if(!enter&&(event.key==='ArrowUp'?cell.parentElement!==table.rows[0]||!caret.top:
     forward?cell!==lastTableCell(table)||!caret.end:cell!==cells[0]||!caret.start))return;
-   const position=wrapper.classList.contains('cm-table-widget')?view.posAtDOM(wrapper):Number(wrapper.dataset.pfTableFrom);
+   const position=wrapper.classList.contains('cm-table-widget')?view.posAtDOM(wrapper):resolveHtmlTableFrom(view,wrapper);
    let source=findEditableTableSources(view.state).find(item=>item.from<=position&&position<=item.to);
    if(!source)return;
    if(wrapper.classList.contains('cm-table-widget')){
