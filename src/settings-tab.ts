@@ -1,5 +1,6 @@
 import { Notice, PluginSettingTab, Setting, setIcon, type SettingDefinitionGroup, type SettingDefinitionItem, type SettingDefinitionPage } from 'obsidian';
 import type ParaFlowPlugin from './main.js';
+import type { MathPreambleAction } from './display/math-preamble.js';
 import { DEFAULT_ENHANCEMENTS, OTHER_ENHANCEMENTS, normalizeEnhancements, type EnhancementSettings, type EnhancementToggle } from './enhancement-settings.js';
 import { translate as t, type MessageKey } from './settings-ui/i18n.js';
 import { en } from './settings-ui/en.js';
@@ -17,7 +18,10 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 	private groupDisabled = () => false;
 	private helpSequence = 0;
 	private renderedRows = new Map<MessageKey, HTMLElement>();
-	constructor(private readonly paraFlow: ParaFlowPlugin) { super(paraFlow.app, paraFlow); }
+	constructor(
+		private readonly paraFlow: ParaFlowPlugin,
+		private readonly mathPreambleAction: (action: MathPreambleAction, owner: Document) => Promise<void>,
+	) { super(paraFlow.app, paraFlow); }
 	refreshThemeControls(): void {
 		this.refreshSettings();
 	}
@@ -75,11 +79,7 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 		const button = this.element(host, 'button', 'paraflow-setting-help-button');
 		button.type = 'button'; button.setAttribute('aria-label', `${t(key)} — ${t('help')}`);
 		setIcon(button, 'circle-help');
-		const tooltip = this.element(host, 'span', 'paraflow-setting-help-text');
-		tooltip.id = `paraflow-setting-help-${++this.helpSequence}`;
-		tooltip.setAttribute('role', 'tooltip');
-		tooltip.textContent = t(helpKey as MessageKey);
-		button.setAttribute('aria-describedby', tooltip.id);
+		this.tooltip(host, button, t(helpKey as MessageKey));
 		button.setAttribute('aria-expanded', 'false');
 		button.addEventListener('click', () => {
 			host.classList.remove('is-dismissed');
@@ -87,13 +87,43 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 			button.setAttribute('aria-expanded', String(open));
 		});
 		button.addEventListener('blur', () => { host.classList.remove('is-open'); button.setAttribute('aria-expanded', 'false'); });
+	}
+
+	private tooltip(host: HTMLElement, button: HTMLButtonElement, text: string): void {
+		const tooltip = this.element(host, 'span', 'paraflow-setting-help-text');
+		tooltip.id = `paraflow-setting-help-${++this.helpSequence}`;
+		tooltip.setAttribute('role', 'tooltip');
+		tooltip.textContent = text;
+		if (button.getAttribute('aria-label') !== text) button.setAttribute('aria-describedby', tooltip.id);
 		button.addEventListener('keydown', event => {
 			if (event.key === 'Escape') {
 				event.stopPropagation(); host.classList.remove('is-open'); host.classList.add('is-dismissed');
-				button.setAttribute('aria-expanded', 'false');
+				if (button.hasAttribute('aria-expanded')) button.setAttribute('aria-expanded', 'false');
 			}
 		});
 		for (const event of ['mouseenter', 'focusin']) host.addEventListener(event, () => host.classList.remove('is-dismissed'));
+	}
+
+	private preambleButtons(setting: Setting): void {
+		const run = this.mathPreambleAction;
+		for (const [action, icon, key] of [
+			['reveal', 'folder-open', 'mathPreambleReveal'],
+			['import', 'file-input', 'mathPreambleImport'],
+			['export', 'file-output', 'mathPreambleExport'],
+			['refresh', 'refresh-cw', 'mathPreambleRefresh'],
+		] as const) {
+			setting.addButton(component => {
+				const button = component.buttonEl;
+				const host = this.element(setting.controlEl, 'span', 'paraflow-setting-help paraflow-preamble-action');
+				host.appendChild(button);
+				button.type = 'button';
+				button.classList.add('clickable-icon');
+				button.setAttribute('aria-label', t(key));
+				setIcon(button, icon);
+				this.tooltip(host, button, t(key));
+				component.onClick(() => this.save(() => run(action, button.ownerDocument)));
+			});
+		}
 	}
 
 	private async save(action: () => Promise<void>, refresh = false): Promise<void> {
@@ -235,6 +265,11 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 		this.select('codeSourcePalette', this.choices([['obsidian', 'followObsidian'], ['one-light', 'oneLight'], ['solarized', 'solarized'], ['light-plus', 'lightPlus']]));
 		this.feature('math');
 		this.select('mathSourcePalette', { ...this.choices([['one-light', 'oneLight'], ['solarized', 'solarized'], ['light-plus', 'lightPlus'], ['obsidian', 'followObsidian']]), typora: 'Typora' });
+		this.toggle('mathExtendedCommands');
+		this.row('mathPreamble', setting => this.preambleButtons(setting));
+		this.toggle('mathDocumentMacros');
+		this.select('mathNumbering', this.choices([['none', 'off'], ['ams', 'mathNumberingAms'], ['all', 'mathNumberingAll']]));
+		this.toggle('mathReferences');
 		this.feature('images'); this.toggle('imageSourceReveal'); this.toggle('imageCenter');
 		this.feature('headings');
 		this.feature('callout');

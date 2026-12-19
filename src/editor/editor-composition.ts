@@ -1,5 +1,7 @@
 import type { EditorState, Extension } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, ViewPlugin } from '@codemirror/view';
+import { mathDocument, refreshMathContext } from './math/document.js';
+import { refreshCellEditor, watchMathTables } from './math/table.js';
 import type { ParaFlowSettings } from '../settings.js';
 import { createEditorExtensionLifecycle, type EditorExtensionLifecycleHost } from './extension-lifecycle.js';
 import { createEditorRuntimeExtension } from './runtime/navigation-core.js';
@@ -53,6 +55,7 @@ export interface EditorCompositionDependencies {
 	notify: (message: string) => void;
 	clipboard: Parameters<typeof createStructuredListRuntimeServiceFactory>[0]['clipboard'];
 	mathRendering: ParagraphExtensionOptions['mathRendering'];
+	refreshTableMath?: (root: HTMLElement) => void;
 	renderInlineHtml: ParagraphExtensionOptions['renderInlineHtml'];
 	openReferenceLink: ParagraphExtensionOptions['openReferenceLink'];
 	linkStatus?: LinkStatus;
@@ -179,6 +182,45 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 	let headingEditing: Extension | null = null;
 	let detailsEditing: Extension | null = null;
 	let mathEditing: Extension | null = null;
+	const mathViews = new Set<EditorView>();
+	const registerMathView = ViewPlugin.define(view => {
+		mathViews.add(view);
+		let queued = false;
+		const refresh = (root: HTMLElement) => {
+			for (const child of mathViews) {
+				if (child !== view && root.contains(child.dom) && child.dom.closest('.cm-table-widget'))
+					refreshCellEditor(child, view);
+			}
+			if (!root.matches('.cm-editor')) dependencies.refreshTableMath?.(root);
+		};
+		const watcher = watchMathTables(view, refresh);
+		const schedule = () => {
+			if (queued) return;
+			queued = true;
+			// Native cells attach after CM has committed the table widget.
+			queueMicrotask(() => {
+				queued = false;
+				if (!mathViews.has(view)) return;
+				if (!isActive(view)) { watcher.destroy(); return; }
+				watcher.sync();
+				if (view.contentDOM.getElementsByClassName('cm-table-widget').length) refresh(view.contentDOM);
+			});
+		};
+		schedule();
+		return {
+			update(update) {
+				const changed = update.startState.field(mathDocument, false)?.version !== update.state.field(mathDocument).version;
+				if (changed || update.viewportChanged && !update.docChanged) schedule();
+			},
+			docViewUpdate() {
+				if (queued) return;
+				if (!isActive(view)) { watcher.destroy(); return; }
+				// Replacing a complete widget can preserve both viewport and source.
+				if (watcher.sync()) schedule();
+			},
+			destroy() { watcher.destroy(); mathViews.delete(view); },
+		};
+	});
 	let mathPaletteCache: { palette: string; extension: Extension } | null = null;
 	let inlineExtensions: Extension[] | null = null;
 	let mediaTableDisplay: Extension | null = null;
@@ -229,7 +271,10 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 			}
 			extensions.push(
 				mathPaletteCache.extension,
-				dependencies.mathRendering ? (mathEditing ??= createMathEditingExtension({ ...dependencies.mathRendering, isStateActive: isLivePreview })) : [],
+				dependencies.mathRendering ? (mathEditing ??= [
+					createMathEditingExtension({ ...dependencies.mathRendering, isStateActive: isLivePreview }),
+					registerMathView,
+				]) : [],
 			);
 		}
 		if (enhancements.inline) {
@@ -269,6 +314,12 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 		extensionRoot,
 		supplementalExtensions,
 		rebuildSupplementalExtensions,
+		refreshMath() {
+			for (const view of mathViews) {
+				if (view.state.field(mathDocument, false)?.formulas.length)
+					view.dispatch({ effects: refreshMathContext.of(null) });
+			}
+		},
 		// Table integration is initialized after the stable editor modules in the host.
 		registerSupplementalExtensions() {
 			rebuildSupplementalExtensions();

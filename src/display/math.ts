@@ -1,3 +1,7 @@
+import type { MathLocation, MathOptions } from './math-location.js';
+import { mathAliases } from './math-aliases.js';
+import { MathSequence, type MathPosition } from './math-sequence.js';
+import { MathTex } from './math-tex.js';
 import type { HTMLAdaptor } from 'mathjax-full/js/adaptors/HTMLAdaptor.js';
 import type { browserAdaptor } from 'mathjax-full/js/adaptors/browserAdaptor.js';
 import type { HTMLHandler } from 'mathjax-full/js/handlers/html/HTMLHandler.js';
@@ -14,6 +18,7 @@ export interface NativeMathJax {
 export interface SvgMathRendererOptions {
 	readonly document: Document;
 	readonly loadMathJax: () => Promise<void>;
+	readonly getOptions: () => MathOptions;
 	readonly getMathJax: () => NativeMathJax;
 }
 
@@ -102,8 +107,10 @@ function copyOutput(template: HTMLElement): HTMLElement {
 
 /** Reuse the host TeX implementation/configuration, never its mutable parser state. */
 export function createSvgMathRenderer(options: SvgMathRendererOptions): {
-	renderMath(this: void, source: string, display: boolean, document?: Document): Promise<HTMLElement>;
-	getCachedMath(this: void, source: string, display: boolean, document?: Document): HTMLElement | undefined;
+	renderMath(this: void, source: string, display: boolean, document?: Document, location?: MathLocation): Promise<HTMLElement>;
+	getCachedMath(this: void, source: string, display: boolean, document?: Document, location?: MathLocation): HTMLElement | undefined;
+	validatePreamble(source: string): Promise<void>;
+	setPreamble(source: string): void;
 	destroy(): void;
 } {
 	let readiness: Promise<void> | null = null;
@@ -126,7 +133,26 @@ export function createSvgMathRenderer(options: SvgMathRendererOptions): {
 	const references = new WeakMap<object, number>();
 	let referenceCount = 0;
 	let loaded = false;
-	let context: { native: NativeMathJax; host: InputJax<HTMLElement, Text, Document>; factory: object; configuration: Record<string, unknown>; signature: string } | null = null;
+	// Six command/numbering combinations per stable host, each with an optional physics variant.
+	// Edits and note switches reuse these inputs.
+	let baseHost: Context['host'] | undefined, baseFactory: Context['factory'] | undefined, baseSignature: string | undefined;
+	const inputs = new Map<string, { tex: MathTex; preamble: string }>();
+	let preamble = '';
+	const yieldTask = () => new Promise<void>(resolve => options.document.defaultView!.setTimeout(resolve, 0));
+	const serial = <T>(work: () => Promise<T>): Promise<T> => {
+		const pending = queue.then(work);
+		queue = pending.catch(() => undefined);
+		return pending;
+	};
+	type Context = {
+		host: InputJax<HTMLElement, Text, Document>;
+		factory: new () => MmlFactory;
+		signature: string;
+		mode: string;
+		slot: { tex: MathTex; preamble: string };
+		sequence?: MathSequence;
+	};
+	let context: Context | null = null;
 	let alive = true;
 	const requireAlive = (): void => { if (!alive) throw new Error('Math renderer destroyed'); };
 	const ready = (): Promise<void> => readiness ??= options.loadMathJax().then(() => { loaded = true; }).catch((error: unknown) => {
@@ -143,17 +169,43 @@ export function createSvgMathRenderer(options: SvgMathRendererOptions): {
 		}
 		return { paraflowFunction: id };
 	};
-	const currentContext = () => {
+	const invalidate = () => {
+		context = null;
+		for (const owner of owners.values()) { owner.completed.clear(); owner.pending.clear(); }
+	};
+	const currentContext = (): Context => {
 		const native = options.getMathJax();
 		const host = native.startup?.document.inputJax.find(input => input.name === 'TeX');
 		if (!host) throw new Error('Native TeX renderer is unavailable');
 		const signature = JSON.stringify([native.config.tex, host.options], signatureReplacer);
-		const factory = native.startup.document.mmlFactory.constructor;
-		if (!context || context.host !== host || context.factory !== factory || context.signature !== signature) {
-			const configuration = { ...native.config.tex, ...host.options };
-			context = { native, host, factory, configuration, signature };
-			for (const owner of owners.values()) { owner.completed.clear(); owner.pending.clear(); }
+		const factory = native.startup.document.mmlFactory.constructor as new () => MmlFactory;
+		const settings = options.getOptions();
+		const mode = JSON.stringify([settings.mathDocumentMacros, settings.mathExtendedCommands, settings.mathNumbering, settings.mathReferences]);
+		if (context && context.host === host && context.factory === factory && context.signature === signature && context.mode === mode) return context;
+		invalidate();
+		if (baseHost !== host || baseFactory !== factory || baseSignature !== signature) {
+			inputs.clear();
+			baseHost = host; baseFactory = factory; baseSignature = signature;
 		}
+		const key = settings.mathNumbering + String(settings.mathExtendedCommands);
+		let slot = inputs.get(key);
+		if (!slot) {
+			const configuration = { ...native.config.tex, ...host.options };
+			const tex = new MathTex(host, new factory(), {
+				...configuration, tags: settings.mathNumbering,
+				macros: {
+					...chemistryArrows,
+					...(settings.mathExtendedCommands ? mathAliases : {}),
+					...(configuration.macros as Record<string, unknown> | undefined),
+				},
+			}, '');
+			slot = { tex, preamble: '' };
+			inputs.set(key, slot);
+		}
+		const { tex } = slot;
+		const sequence = settings.mathDocumentMacros || settings.mathReferences || settings.mathNumbering !== 'none'
+			? new MathSequence(tex, { ...settings }, yieldTask) : undefined; // Match the frozen mode key.
+		context = { host, factory, signature, mode, slot, sequence };
 		return context;
 	};
 	const ownerState = (document: Document): Owner => {
@@ -189,26 +241,64 @@ export function createSvgMathRenderer(options: SvgMathRendererOptions): {
 		state.completed.set(key, template);
 		return copyOutput(template);
 	};
+	const positionedKey = (source: string, display: boolean, position?: MathPosition) =>
+		(position?.key ?? '') + '|' + cacheKey(source, display);
+	const revisions = new WeakMap<object, number>();
+	let revision = 0;
+	const identity = (object: object) => {
+		let id = revisions.get(object);
+		if (id === undefined) revisions.set(object, id = ++revision);
+		return id;
+	};
+	const pendingKey = (location: MathLocation, key: string) => {
+		return 'doc:' + identity(location.document) + ':' + identity(location.formulas) + ':' +
+			(location.version ? identity(location.version) : 0) + ':' + location.from + ':' + key;
+	};
 	return {
-		getCachedMath(source, display, owner = options.document) {
-			requireAlive();
-			if (!loaded) return undefined;
-			currentContext();
-			return cached(ownerState(owner), cacheKey(source, display));
+		async validatePreamble(source) {
+			await ready();
+			await serial(() => {
+				requireAlive();
+				currentContext().slot.tex.validatePreamble(source);
+				return Promise.resolve();
+			});
 		},
-		async renderMath(source, display, owner = options.document) {
+		setPreamble(source) {
+			requireAlive();
+			preamble = source;
+			invalidate();
+		},
+		getCachedMath(source, display, owner = options.document, location) {
+			requireAlive();
+			if (!loaded || location?.current?.() === false) return undefined;
+			const { sequence } = currentContext();
+			const position = location && sequence?.peek(location.document, location.formulas, location.from);
+			if (location && sequence && !position) return undefined;
+			return cached(ownerState(owner), positionedKey(source, display, position));
+		},
+		async renderMath(source, display, owner = options.document, location) {
 			requireAlive();
 			await ready();
 			requireAlive();
+			const valid = () => location?.current?.() !== false;
+			if (!valid()) throw new Error('Obsolete math request');
 			const requestContext = currentContext();
+			const { sequence, slot } = requestContext;
+			const { tex } = slot;
 			const state = ownerState(owner);
-			const key = cacheKey(source, display);
-			const completed = cached(state, key);
-			if (completed) return completed;
-			const existing = state.pending.get(key);
+			const known = location && sequence?.peek(location.document, location.formulas, location.from);
+			if (!location || !sequence || known) {
+				const completed = cached(state, positionedKey(source, display, known));
+				if (completed) return completed;
+			}
+			// An interrupted render belongs to its original version even when
+			// no semantic pass is needed. Only completed SVGs can be shared freely.
+			const job = location ? pendingKey(location, cacheKey(source, display)) : cacheKey(source, display);
+			const existing = state.pending.get(job);
 			if (existing) return copyOutput(await existing);
 			const requireCurrent = (): void => {
 				requireAlive();
+				if (!valid()) throw new Error('Obsolete math request');
 				if (!state.alive) throw new Error('Math renderer document destroyed');
 				if (context !== requestContext) throw new Error('Math renderer configuration changed');
 			};
@@ -217,21 +307,22 @@ export function createSvgMathRenderer(options: SvgMathRendererOptions): {
 				// A resolved Promise only yields to microtasks. Let input and painting run
 				// between isolated conversions, including when MathJax is already ready.
 				// The main document owns the queue; closing a popout cannot cancel its yield.
-				if (started) await new Promise<void>(resolve => options.document.defaultView!.setTimeout(resolve, 0));
+				if (started) await yieldTask();
 				started = true;
 				const backend = cachedBackend ?? await loadSvgBackend();
 				requireCurrent();
-				const { native, host, configuration } = requestContext;
-				const TeX = host.constructor as new (configuration: Record<string, unknown>) => InputJax<HTMLElement, Text, Document>;
-				// Each preview has independent labels/counters/macros. In particular, never
-				// call the host texReset or copy its already-mutated parseOptions options.
-				const input = new TeX({
-					...configuration,
-					macros: {
-						...chemistryArrows,
-						...(configuration.macros as Record<string, unknown> | undefined),
-					},
-				});
+				if (slot.preamble !== preamble) {
+					tex.loadPreamble(preamble);
+					slot.preamble = preamble;
+				}
+				const position = location && sequence
+					? await sequence.prepare(location.document, location.formulas, location.from,
+						() => alive && state.alive && context === requestContext && valid())
+					: undefined;
+				requireCurrent();
+				const key = positionedKey(source, display, position);
+				const previous = state.completed.get(key);
+				if (previous) return previous;
 				let pipeline = state.pipeline;
 				if (!pipeline) {
 					// MathJax 3's minimal DOM declarations predate nullable DOM nodeValue.
@@ -244,17 +335,19 @@ export function createSvgMathRenderer(options: SvgMathRendererOptions): {
 				const { handler, svg } = pipeline;
 				// TeX extensions register node kinds in their own MathJax module realm.
 				// A factory from the output-only bundle lacks those input node classes.
-				const Factory = native.startup.document.mmlFactory.constructor as new () => MmlFactory;
-				const output = handler.create(owner, { InputJax: input, OutputJax: svg, MmlFactory: new Factory() });
 				let result: HTMLElement;
 				try {
 					result = await backend.handleRetriesFor(() => {
 						requireCurrent();
-						return output.convert(source, { display }) as HTMLElement;
+						return tex.convert(position?.state ?? tex.initial, position?.references, input => {
+							const output = handler.create(owner, { InputJax: input, OutputJax: svg, MmlFactory: new requestContext.factory() });
+							try {
+								return output.convert(source, { display }) as HTMLElement;
+							} finally { output.clear(); }
+						});
 					}) as HTMLElement;
 					requireCurrent();
 				} finally {
-					output.clear();
 					const transient = svg as unknown as { document: unknown; math: unknown; container: unknown; nodeMap: unknown };
 					transient.document = null;
 					transient.math = null;
@@ -268,20 +361,34 @@ export function createSvgMathRenderer(options: SvgMathRendererOptions): {
 				// between its hidden SVG holder and the output root.
 				for (const tool of result.querySelectorAll('mjx-tool')) tool.classList.add('paraflow-math-tool');
 				for (const tip of result.querySelectorAll('mjx-tip')) tip.classList.add('paraflow-math-tip');
+				// Cross-formula references display the resolved value. A target may be
+				// off-screen or mounted in several views. Never navigate into a different
+				// note through MathJax's document-global equation fragments.
+				for (const link of result.querySelectorAll('a[href="#"]')) {
+					if (link.matches('.MathJax_ref') || link.querySelector('.MathJax_ref')) link.removeAttribute('href');
+				}
+				for (const link of result.querySelectorAll('a[href^="#mjx-eqn"]')) {
+					const target = link.getAttribute('href')!.slice(1);
+					let id = target;
+					try { id = decodeURIComponent(target); } catch { /* literal percent in a user link */ }
+					if (result.id === id || [...result.querySelectorAll('[id]')].some(node => node.id === id)) {
+						link.setAttribute('href', '#' + id);
+					} else link.removeAttribute('href');
+				}
 				if (result.id || result.querySelector('[id]') !== null) templatesWithIds.add(result);
 
 				state.completed.set(key, result);
 				if (state.completed.size > completedLimit) state.completed.delete(state.completed.keys().next().value!);
 				return result;
 			};
-			const pending = queue.then(render);
-			state.pending.set(key, pending);
-			queue = pending.catch(() => {});
+			const pending = serial(render);
+			state.pending.set(job, pending);
 			try { return copyOutput(await pending); }
-			finally { if (state.pending.get(key) === pending) state.pending.delete(key); }
+			finally { if (state.pending.get(job) === pending) state.pending.delete(job); }
 		},
 		destroy() {
 			alive = false;
+			inputs.clear();
 			for (const entry of [...owners.values()]) entry.cleanup();
 			context = null;
 		},

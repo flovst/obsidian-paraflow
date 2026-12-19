@@ -34,8 +34,18 @@ export function scanMathRanges(source: string): MathRangeIndex {
 	function contexts(input: string): void {
 		opaque.length = containers.length = 0;
 		sourceGfmTree(detailsMarkdownSource(input)).iterate({ enter(node) {
+			// Lezer also parses a one-token footnote body as a reference URL.
+			// Keep those bodies visible while excluding Markdown link destinations
+			// from both the document sequence and double-dollar placeholder order.
+			if (node.name === 'LinkReference' && input.startsWith('[^', node.from)) return false;
+			if (/^(?:LinkReference|LinkLabel|LinkTitle|Autolink)$/u.test(node.name) ||
+				node.name === 'URL' && /^(?:Link|Image)$/u.test(node.node.parent?.name ?? '')) {
+				opaque.push({ from: node.from, to: node.to });
+				return false;
+			}
 			if (/^(?:InlineCode|FencedCode|CodeBlock|HTMLBlock|HTMLTag|CommentBlock|Comment)$/u.test(node.name)) opaque.push({ from: node.from, to: node.to });
 			if (node.name === 'ListItem') containers.push({ from: node.from, to: node.to });
+			return true;
 		} });
 		const nativeOpaque = createRangeQuery(opaque);
 		const metadata = /^(?:\uFEFF)?---[ \t]*\r?\n[\s\S]*?(?:\r?\n(?:---|\.\.\.)[ \t]*(?=\r?\n|$)|$)/u.exec(input);
@@ -109,6 +119,8 @@ export function scanMathRanges(source: string): MathRangeIndex {
 		let close = -1;
 		for (let search = end; search < limit;) {
 			if (source[search] !== '$' || escaped(source, search)) { search++; continue; }
+			// An opaque dollar cannot close inline math or bridge it to a later close.
+			if (!double && opaqueQuery.firstContainingPoint(search)) break;
 			const stop = runEnd(source, search), size = stop - search;
 			const closingRow = rowAt(search);
 			if (double && closingRow.depth !== row.depth) { search = stop; continue; }

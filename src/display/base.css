@@ -653,7 +653,10 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	line-height: 1.5;
 	white-space: normal;
 }
-.paraflow-setting-help:not(.is-dismissed):is(:hover, :focus-within, .is-open) .paraflow-setting-help-text { display: block; }
+.paraflow-setting-help:not(.is-dismissed):not(.paraflow-preamble-action):is(:hover, :focus-within, .is-open) .paraflow-setting-help-text,
+.paraflow-preamble-action:not(.is-dismissed):hover .paraflow-setting-help-text,
+.setting-item-control:not(:hover) > .paraflow-preamble-action:not(.is-dismissed) > button:focus-visible + .paraflow-setting-help-text { display: block; }
+.paraflow-preamble-action .paraflow-setting-help-text { left: auto; right: 0; }
 @media (max-width: 600px) {
 	.setting-item.paraflow-settings { flex-wrap: wrap; gap: 0.5em; }
 	.paraflow-settings .setting-item-control { max-width: 100%; }

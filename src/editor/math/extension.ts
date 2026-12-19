@@ -1,7 +1,10 @@
+import type { MathLocation } from '../../display/math-location.js';
+import { mathDocument } from './document.js';
+import { editorMathLocation } from './table.js';
 import { createDetachedEl } from '../../dom';
 import { containerBlockFrame, wrapContainerBlock, type ContainerFrame } from '../callout/container-surface.js';
 import { EditorSelection, EditorState, Prec, StateEffect, StateField, type ChangeSet, type Extension, type Range, type Text, type Transaction } from '@codemirror/state';
-import { Decoration, EditorView, keymap, showTooltip, ViewPlugin, WidgetType, type DecorationSet, type Tooltip } from '@codemirror/view';
+import { Decoration, EditorView, keymap, showTooltip, ViewPlugin, WidgetType, type DecorationSet, type Tooltip, type ViewUpdate } from '@codemirror/view';
 import { isolateHistory } from '@codemirror/commands';
 import { createNativeDecorationOwnership, nativeBlockOwnership } from '../runtime/native-decoration-ownership.js';
 import { projectLineLayout } from '../runtime/line-layout.js';
@@ -31,8 +34,8 @@ export interface MathEditingOptions {
 	/** Display ownership for an enabled Live Preview editor, independent of focus. */
 	readonly isStateActive: (state: EditorState) => boolean;
 	readonly isFocused?: (state: EditorState) => boolean;
-	readonly renderMath: (source: string, display: boolean, document?: Document) => HTMLElement | Promise<HTMLElement>;
-	readonly getCachedMath?: (source: string, display: boolean, document?: Document) => HTMLElement | undefined;
+	readonly renderMath: (source: string, display: boolean, document?: Document, location?: MathLocation) => HTMLElement | Promise<HTMLElement>;
+	readonly getCachedMath?: (source: string, display: boolean, document?: Document, location?: MathLocation) => HTMLElement | undefined;
 	readonly finishRenderMath?: () => Promise<void>;
 }
 
@@ -52,6 +55,7 @@ interface SimpleRange { readonly from: number; readonly to: number }
 
 interface MathProjection {
 	readonly doc?: Text;
+	readonly version?: object;
 	readonly expressions?: readonly MathExpression[];
 	readonly pending?: readonly SimpleRange[];
 	readonly drafts?: readonly SimpleRange[];
@@ -65,7 +69,7 @@ interface MathProjection {
 	readonly inlineFrozen: readonly MathExpression[];
 	readonly decorations: DecorationSet;
 	readonly tooltip: Tooltip | null;
-	readonly activeSource: string | null;
+	readonly activeIndex: number;
 }
 
 function sameSimpleRanges(a: readonly SimpleRange[] | undefined, b: readonly SimpleRange[]): boolean {
@@ -152,8 +156,8 @@ const previewUpdates = ViewPlugin.define(view => {
 	};
 });
 
-function renderPreview(view: EditorView, source: string, display: boolean,
-	className: string, options: MathEditingOptions, contentWidget = false): { dom: HTMLElement; render: (source: string) => void; destroy: () => void } {
+function renderPreview(view: EditorView, source: string, display: boolean, index: number,
+	className: string, options: MathEditingOptions, contentWidget = false): { dom: HTMLElement; render: (source: string, index: number) => void; destroy: () => void } {
 	const dom = createDetachedEl(view.dom.ownerDocument, display ? 'div' : 'span');
 	dom.className = className;
 	dom.contentEditable = 'false';
@@ -170,7 +174,9 @@ function renderPreview(view: EditorView, source: string, display: boolean,
 	const rendered = (): void => {
 		queueMicrotask(() => { if (alive) view.plugin(previewUpdates)!.schedule(() => alive, contentWidget); });
 	};
-	const render = (source: string): void => {
+	const render = (source: string, index: number): void => {
+		const location = editorMathLocation(view, source, display, index);
+		if (!location) return;
 		const request = ++revision;
 		const current = (): boolean => alive && request === revision;
 		dom.setAttribute('aria-description', source);
@@ -204,9 +210,9 @@ function renderPreview(view: EditorView, source: string, display: boolean,
 			else ready();
 		};
 		const convert = (): void => { try {
-			const cached = options.getCachedMath?.(source, display, view.dom.ownerDocument);
+			const cached = options.getCachedMath?.(source, display, view.dom.ownerDocument, location);
 			if (cached) { attach(cached, true); return; }
-			const result = options.renderMath(source, display, view.dom.ownerDocument);
+			const result = options.renderMath(source, display, view.dom.ownerDocument, location);
 			if ('then' in result) {
 				rendering = true;
 				void result.then(result => attach(result), showError).finally(() => {
@@ -221,7 +227,7 @@ function renderPreview(view: EditorView, source: string, display: boolean,
 		if (className === 'paraflow-math-tooltip' && rendering) queued = convert;
 		else convert();
 	};
-	render(source);
+	render(source, index);
 	return { dom, render, destroy: () => { alive = false; } };
 }
 
@@ -230,16 +236,17 @@ const previewWidgets = new WeakMap<HTMLElement, MathWidget>();
 
 class MathWidget extends WidgetType {
 	constructor(readonly source: string, readonly display: boolean, readonly options: MathEditingOptions, readonly frame: ContainerFrame | null,
-		readonly revision: number, readonly ownerBox?: MathPreviewOwnerBox) { super(); }
+		readonly revision: number, readonly version: object, readonly index: number, readonly ownerBox?: MathPreviewOwnerBox) { super(); }
 	eq(other: MathWidget): boolean {
 		return this.revision === other.revision && this.sameContent(other);
 	}
 	private sameContent(other: MathWidget): boolean {
-		return this.source === other.source && this.display === other.display && this.options === other.options && this.frame?.key === other.frame?.key &&
+		return this.index === other.index && this.version === other.version &&
+			this.source === other.source && this.display === other.display && this.options === other.options && this.frame?.key === other.frame?.key &&
 			this.ownerBox === other.ownerBox;
 	}
 	toDOM(view: EditorView): HTMLElement {
-		const result = renderPreview(view, this.source, this.display,
+		const result = renderPreview(view, this.source, this.display, this.index,
 			'paraflow-math-rendered' + (this.display ? ' paraflow-math-block-preview' : ' math-inline'), this.options, true);
 		const content = wrapContainerBlock(view, result.dom, this.frame);
 		const dom = this.display ? blockWidgetShell(content) : content;
@@ -253,7 +260,8 @@ class MathWidget extends WidgetType {
 		if (this.display !== previous.display || this.options !== previous.options || this.frame?.key !== previous.frame?.key) return false;
 		const preview = previews.get(dom)!;
 		setMathPreviewReplacementOwner(preview.dom, this.ownerBox);
-		if (this.source !== previous.source) preview.render(this.source);
+		if (this.source !== previous.source || this.version !== previous.version || this.index !== previous.index)
+			preview.render(this.source, this.index);
 		previewWidgets.set(dom, this);
 		return true;
 	}
@@ -289,11 +297,6 @@ function navigationHead(transaction: Transaction, body: MathSource, head: number
 	return next;
 }
 
-function previewFrom(math: MathExpression, source: MathSource): number {
-	const opening = source.lines[0]!;
-	return math.display && math.from === opening.prefixTo ? opening.prefixFrom : math.from;
-}
-
 class MathBoundary extends WidgetType {
 	constructor(readonly side: 'open' | 'close') { super(); }
 	eq(other: MathBoundary): boolean { return this.side === other.side; }
@@ -319,14 +322,37 @@ class MathBadge extends WidgetType {
 	}
 }
 
-function buildProjection(state: EditorState, options: MathEditingOptions,
+function createInlineTooltip(view: EditorView, projection: StateField<MathProjection>, options: MathEditingOptions) {
+	// CodeMirror can remount a retained tooltip factory after a source edit.
+	// Resolve its owner at mount/update time, including multi-selection and drag.
+	const initial = view.state.field(mathDocument);
+	let index = view.state.field(projection).activeIndex;
+	let expression = initial.expressions[index]!;
+	let version = initial.version;
+	const preview = renderPreview(view, initial.formulas[index]!.source, false, index, 'paraflow-math-tooltip', options);
+	return { ...preview, ...mathTooltipPosition(view, () => expression, preview.dom),
+		update({ state }: ViewUpdate) {
+			const next = state.field(projection).activeIndex;
+			if (next < 0) return;
+			const snapshot = state.field(mathDocument);
+			expression = snapshot.expressions[next]!;
+			if (index !== next || version !== snapshot.version) {
+				version = snapshot.version;
+				index = next;
+				preview.render(snapshot.formulas[index]!.source, index);
+			}
+		},
+	};
+}
+
+function buildProjection(state: EditorState, options: MathEditingOptions, projection: StateField<MathProjection>,
 	previous: MathProjection | null, frozen: MathExpression | null,
 	inlineFrozen: readonly MathExpression[], previewRevision = 0, changes?: ChangeSet): MathProjection {
 	const pressed = selectionPointerPressed(state);
 	const held = inlineRevealPointerHeld(state);
 	if (!options.isStateActive(state)) return { previewRevision, active: null, frozen: null, pressed, held, inlineActive: [], inlineFrozen: [],
-		decorations: Decoration.none, tooltip: null, activeSource: null };
-	const expressions = discoverMath(state);
+		decorations: Decoration.none, tooltip: null, activeIndex: -1 };
+	const { expressions, version, formulas, previewOffsets } = state.field(mathDocument);
 	const caret = state.selection.main;
 	const mode = classifyCurrentSelectionMode(state);
 	const covered = selectionProjectionCoverage(state)?.ranges.some(range => !range.empty) ?? false;
@@ -365,13 +391,13 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 	const edge = state.field(virtualTailState, false);
 	if (!expressions.length && !pending.length && !drafts.length) {
 		return {
-			doc: state.doc, expressions, pending, drafts, inactiveEntries: [],
-			previewRevision, active: null, activeSource: null, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
+			doc: state.doc, version, expressions, pending, drafts, inactiveEntries: [],
+			previewRevision, active: null, activeIndex: -1, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
 			decorations: Decoration.none, tooltip: null,
 		};
 	}
 	if (!active && !inlineActive.length && previous?.inactiveEntries &&
-		previous.active === null && !previous.inlineActive.length &&
+		previous.version === version && previous.active === null && !previous.inlineActive.length &&
 		previous.previewRevision === previewRevision && previous.inactiveEntries.length === expressions.length) {
 		const contentStart = edge?.side === 'before' ? documentContentStart(state) : -1;
 		const atTailSide = !!(edge && edge.side !== 'before');
@@ -386,8 +412,8 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 			}
 			if (allSame) {
 				return {
-					doc: state.doc, expressions, pending, drafts, inactiveEntries: previous.inactiveEntries,
-					previewRevision, active: null, activeSource: null, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
+					doc: state.doc, version, expressions, pending, drafts, inactiveEntries: previous.inactiveEntries,
+					previewRevision, active: null, activeIndex: -1, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
 					decorations: previous.decorations, tooltip: null,
 				};
 			}
@@ -431,8 +457,8 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 						nextEntries[i]!.ownerBox.current = nextEntries[i]!.math;
 					}
 					return {
-						doc: state.doc, expressions, pending, drafts, inactiveEntries: nextEntries,
-						previewRevision, active: null, activeSource: null, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
+						doc: state.doc, version, expressions, pending, drafts, inactiveEntries: nextEntries,
+						previewRevision, active: null, activeIndex: -1, frozen, pressed, held, inlineActive: [], inlineFrozen: focused ? inlineFrozen : [],
 						decorations: previous.decorations.map(changes), tooltip: null,
 					};
 				}
@@ -451,7 +477,10 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 	for (const draft of drafts) {
 		decorations.push(Decoration.mark({ class: 'paraflow-math-draft' }).range(draft.from, draft.to));
 	}
-	for (const math of expressions) {
+	let activeIndex = -1;
+	for (let index = 0; index < expressions.length; index++) {
+		const math = expressions[index]!;
+		if (math === active) activeIndex = index;
 		if (math === active || inlineActive.includes(math)) {
 			const mapped = projectMathSource(state, math);
 			decorations.push(Decoration.mark({ class: math.display ? 'paraflow-math-source' : 'paraflow-math-source paraflow-math-source-inline' }).range(math.from, math.to));
@@ -465,7 +494,7 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 			}
 			if (math.display) {
 				decorations.push(Decoration.widget({ widget: new MathBadge(), side: -1 }).range(math.from));
-				decorations.push(Decoration.widget({ widget: new MathWidget(mapped.source, true, options, containerBlockFrame(state, math.from, math.to), previewRevision), block: true, side: 1 }).range(math.to));
+				decorations.push(Decoration.widget({ widget: new MathWidget(mapped.source, true, options, containerBlockFrame(state, math.from, math.to), previewRevision, version, index), block: true, side: 1 }).range(math.to));
 				const opening = state.doc.lineAt(math.from);
 				const closing = state.doc.lineAt(math.to);
 				const contentStartLine = mapped.bodyLines[0]?.number ?? opening.number + 1;
@@ -483,26 +512,24 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 				}
 			}
 		} else {
-			// Single-line inline content cannot cross a quote or list continuation prefix.
-			const mapped = math.display || state.doc.lineAt(math.from).to < math.to ? projectMathSource(state, math) : null;
-			const source = mapped?.source ?? state.sliceDoc(math.contentFrom, math.contentTo);
+			const source = formulas[index]!.source;
 			const frame = math.display ? containerBlockFrame(state, math.from, math.to) : null;
 			const inclusiveStart = edge?.side === 'before' && math.from === contentStart ? false : undefined;
 			const inclusiveEnd = math.display && !(atTailSide && math.to === state.doc.length);
-			const replaceFrom = mapped ? previewFrom(math, mapped) : math.from;
+			const replaceFrom = math.from + previewOffsets[index]!;
 			const oldFrom = invertedChanges ? invertedChanges.mapPos(math.from, 1) : (previous?.doc === state.doc ? math.from : -1);
 			const oldTo = invertedChanges ? invertedChanges.mapPos(math.to, -1) : (previous?.doc === state.doc ? math.to : -1);
 			const prevEntry = oldFrom >= 0 ? findPrevInactiveEntry(previous?.inactiveEntries, oldFrom, oldTo, math.display) : undefined;
 			let ownerBox: MathPreviewOwnerBox;
 			let widget: MathWidget;
-			if (prevEntry && prevEntry.source === source && prevEntry.frame?.key === frame?.key &&
+			if (prevEntry && prevEntry.widget.version === version && prevEntry.widget.index === index && prevEntry.source === source && prevEntry.frame?.key === frame?.key &&
 				prevEntry.widget.revision === previewRevision && prevEntry.widget.options === options) {
 				ownerBox = prevEntry.ownerBox;
 				ownerBox.current = math;
 				widget = prevEntry.widget;
 			} else {
 				ownerBox = { current: math };
-				widget = new MathWidget(source, math.display, options, frame, previewRevision, ownerBox);
+				widget = new MathWidget(source, math.display, options, frame, previewRevision, version, index, ownerBox);
 			}
 			const decoration = (prevEntry && prevEntry.widget === widget &&
 				replaceFrom === prevEntry.math.from + prevEntry.replaceFromOffset && math.to === prevEntry.math.to &&
@@ -527,31 +554,16 @@ function buildProjection(state: EditorState, options: MathEditingOptions,
 			});
 		}
 	}
-	const activeSource = active ? projectMathSource(state, active).source : null;
 	const tooltip: Tooltip | null = active && !active.display ? {
 		pos: active.from, end: active.to, above: false, strictSide: false, arrow: true,
 		// Tooltip factories are closures; retaining their identity reuses CodeMirror's view.
 		// eslint-disable-next-line @typescript-eslint/unbound-method -- Tooltip factory closes over its owner and never reads this.
-		create: previous?.tooltip && matching([active], previous.active) ? previous.tooltip.create : view => {
-			let expression = active;
-			let source = activeSource!;
-			const preview = renderPreview(view, source, false, 'paraflow-math-tooltip', options);
-			return { ...preview, ...mathTooltipPosition(view, () => expression, preview.dom),
-				update(update) {
-					if (!update.docChanged && !update.selectionSet) return;
-					const head = update.state.selection.main.head;
-					const next = discoverMath(update.state).find(math => !math.display && math.from <= head && head <= math.to);
-					if (!next) return;
-					expression = next;
-					const nextSource = projectMathSource(update.state, next).source;
-					if (source !== nextSource) { source = nextSource; preview.render(source); }
-				},
-			};
-		},
+		create: previous?.tooltip && matching([active], previous.active) ? previous.tooltip.create
+			: view => createInlineTooltip(view, projection, options),
 	} : null;
 	return {
-		doc: state.doc, expressions, pending, drafts, inactiveEntries: nextEntries,
-		previewRevision, active, activeSource, frozen, pressed, held, inlineActive, inlineFrozen: focused ? inlineFrozen : [],
+		doc: state.doc, version, expressions, pending, drafts, inactiveEntries: nextEntries,
+		previewRevision, active, activeIndex, frozen, pressed, held, inlineActive, inlineFrozen: focused ? inlineFrozen : [],
 		decorations: Decoration.set(decorations, true), tooltip,
 	};
 }
@@ -584,8 +596,8 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 		return true;
 	};
 	const refreshFocus = StateEffect.define<null>();
-	const projection = StateField.define<MathProjection>({
-		create: state => buildProjection(state, options, null, null, []),
+	const projection: StateField<MathProjection> = StateField.define<MathProjection>({
+		create: state => buildProjection(state, options, projection, null, null, []),
 		update(value, transaction) {
 			if (!transaction.docChanged && !transaction.selection && !transaction.reconfigured &&
 				transaction.effects.length > 0 && transaction.effects.every(effect => effect.is(refreshMathPreview))) {
@@ -599,7 +611,7 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 					const widget = spec.widget;
 					if (widget instanceof MathWidget) {
 						const nextWidget = new MathWidget(widget.source, widget.display, widget.options,
-							widget.frame, previewRevision, widget.ownerBox);
+							widget.frame, previewRevision, widget.version, widget.index, widget.ownerBox);
 						const nextSpec = { ...spec, widget: nextWidget };
 						const nextRange = (cursor.from === cursor.to ? Decoration.widget(nextSpec) : Decoration.replace(nextSpec)).range(cursor.from, cursor.to);
 						updatedWidgets.set(widget, nextWidget);
@@ -646,6 +658,7 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 			return buildProjection(
 				transaction.state,
 				options,
+				projection,
 				{ ...value, active },
 				frozen,
 				inlineFrozen,
@@ -679,7 +692,8 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 			const block = previewAt(event);
 			if (!block || !view.contentDOM.contains(block)) return;
 			const position = view.posAtDOM(block);
-			const math = discoverMath(view.state).find(item => previewFrom(item, projectMathSource(view.state, item)) <= position && position <= item.to);
+			const { expressions, previewOffsets } = view.state.field(mathDocument);
+			const math = expressions.find((item, i) => item.from + previewOffsets[i]! <= position && position <= item.to);
 			if (math?.display) {
 				const active = view.state.field(projection).active;
 				const source = projectMathSource(view.state, math);
@@ -701,7 +715,7 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 			const math = matching(discoverMath(view.state), candidate.math);
 			if (!math) return;
 			const position = view.posAtDOM(block);
-			if (position < previewFrom(math, projectMathSource(view.state, math)) || position > math.to) return;
+			if (position < math.from || position > math.to) return;
 			view.focus();
 			if (!options.isStateActive(view.state) || options.isFocused?.(view.state) === false) return;
 			event.preventDefault(); event.stopImmediatePropagation();
@@ -786,7 +800,7 @@ export function createMathEditingExtension(options: MathEditingOptions): Extensi
 		const next = navigationHead(transaction, body, head);
 		return next === head ? transaction : [transaction, { selection: EditorSelection.create([EditorSelection.cursor(next, selection.main.assoc, selection.main.bidiLevel ?? undefined, selection.main.goalColumn)]) }];
 	}));
-	return [mathEditingActivation.of(options.isEnabled ?? (() => true)), createMathCandidateExtension(options.isStateActive), createInlineRevealPointerExtension(), projection, previewUpdates, pointerEntry, protectBoundaries, createMathKeyboardEntry(options.isStateActive), createCreationHistory('math', options.isStateActive),
+	return [mathEditingActivation.of(options.isEnabled ?? (() => true)), createMathCandidateExtension(options.isStateActive), createInlineRevealPointerExtension(), mathDocument, projection, previewUpdates, pointerEntry, protectBoundaries, createMathKeyboardEntry(options.isStateActive), createCreationHistory('math', options.isStateActive),
 		createBlockBodySelection(view => {
 			if (!options.isStateActive(view.state) || view.composing || isVirtualTailActive(view.state)) return null;
 			const active = view.state.field(projection).active;

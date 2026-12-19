@@ -9,6 +9,10 @@ export interface EnhancementSettings {
 	detailsHoverBackground: boolean;
 	mermaid: boolean;
 	math: boolean;
+	mathExtendedCommands: boolean;
+	mathDocumentMacros: boolean;
+	mathNumbering: 'none' | 'ams' | 'all';
+	mathReferences: boolean;
 	inline: boolean;
 	clipboard: boolean;
 	table: boolean;
@@ -58,7 +62,7 @@ export interface EnhancementSettings {
 	mergeWarning: boolean;
 }
 
-export type EnhancementToggle = Exclude<keyof EnhancementSettings, 'calloutStyle' | 'bodyTabMode' | 'bodyTabSize' | 'sourceTabSize' | 'sourceLineNumberStyle' | 'sourceLineNumberPosition' | 'paragraphSpacingEm' | 'commentDisplay' | 'codeLanguagePosition' | 'mathSourcePalette' | 'codeSourcePalette' | 'sourcePasteMode' | 'livePreviewPasteMode'>;
+export type EnhancementToggle = Exclude<keyof EnhancementSettings, 'calloutStyle' | 'bodyTabMode' | 'bodyTabSize' | 'sourceTabSize' | 'sourceLineNumberStyle' | 'sourceLineNumberPosition' | 'paragraphSpacingEm' | 'commentDisplay' | 'codeLanguagePosition' | 'mathSourcePalette' | 'mathNumbering' | 'codeSourcePalette' | 'sourcePasteMode' | 'livePreviewPasteMode'>;
 
 export const OTHER_ENHANCEMENTS = ['virtualLineKeyboard', 'virtualLinePointer', 'sourceScrollLimit', 'readingBlankParagraphs'] as const;
 
@@ -68,6 +72,10 @@ export const DEFAULT_ENHANCEMENTS: Readonly<EnhancementSettings> = Object.freeze
 	detailsHoverBackground: true,
 	mermaid: true,
 	math: true,
+	mathExtendedCommands: true,
+	mathDocumentMacros: true,
+	mathNumbering: 'none',
+	mathReferences: false,
 	inline: true,
 	clipboard: true,
 	table: true,
@@ -139,6 +147,8 @@ export function normalizeEnhancements(value: unknown): EnhancementSettings {
 			if (candidate === 'exact' || candidate === 'smart') settings[key] = candidate;
 		} else if (key === 'mathSourcePalette') {
 			if (isMathSourcePalette(candidate)) settings[key] = candidate;
+		} else if (key === 'mathNumbering') {
+			if (candidate === 'none' || candidate === 'ams' || candidate === 'all') settings[key] = candidate;
 		} else if (key === 'codeSourcePalette') {
 			if (isCodeSourcePalette(candidate)) settings[key] = candidate;
 		} else if (key === 'commentDisplay') {

@@ -2,6 +2,7 @@ import type { EditorState } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import { Component, editorEditorField, editorInfoField, editorLivePreviewField, finishRenderMath, getIcon, loadMathJax, loadMermaid, loadPrism, MarkdownRenderChild, MarkdownRenderer, MarkdownView, Notice, normalizePath, Platform, Plugin, sanitizeHTMLToDom, TFile, type Events } from 'obsidian';
 import { createReadingMathRanges } from './reading/math-ranges';
+import { MathPreamble } from './display/math-preamble.js';
 import { createSvgMathRenderer, type NativeMathJax } from './display/math.js';
 import { createMermaidThemeRenderer } from './display/mermaid-svg.js';
 import { installBundledThemes } from './themes/builtin.js';
@@ -55,6 +56,25 @@ export default class ParaFlowPlugin extends Plugin {
 	private readingEnhancements: ReadingEnhancements | null = null;
 	private readonly detailsOpenState = new DetailsOpenState();
 	private tableEditing: ReturnType<typeof createTableEditingIntegration> | null = null;
+	private loadMathPreamble!: () => Promise<void>;
+	private async prepareMathSettings(previous: ParaFlowSettings, next: ParaFlowSettings): Promise<boolean> {
+		if (!previous.enhancements.math && next.enhancements.math) await this.loadMathPreamble();
+		return !this.disposed;
+	}
+	private refreshMathViews(path?: string): void {
+		if (this.disposed) return;
+		const report = (error: unknown) => console.error('ParaFlow math view refresh failed', error);
+		if (path === undefined) {
+			try { this.editorComposition.refreshMath(); } catch (error) { report(error); }
+		}
+		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+			try {
+				if (leaf.view instanceof MarkdownView && leaf.view.getMode() === 'preview' &&
+					(path === undefined || leaf.view.file?.path === path)) leaf.view.previewMode.rerender(true);
+			} catch (error) { report(error); }
+		}
+	}
+
 	private refreshMathMetadata: (() => Promise<void>) | null = null;
 	contentThemes: ThemeManifest[] = [];
 
@@ -91,6 +111,7 @@ export default class ParaFlowPlugin extends Plugin {
 			if (this.disposed) return;
 			this.settings = next;
 			try {
+				if (!await this.prepareMathSettings(previous, next)) return;
 				this.editorComposition.rebuildSupplementalExtensions();
 				lifecycle.setEnabled('paragraph', next.paragraphEditingEnabled);
 				lifecycle.setEnabled('break-markers', next.breakMarkersEnabled);
@@ -100,9 +121,7 @@ export default class ParaFlowPlugin extends Plugin {
 				this.themeManager.setTheme(theme);
 				this.refreshCalloutIcons();
 				await this.refreshMathMetadata?.();
-				for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
-					if (leaf.view instanceof MarkdownView && leaf.view.getMode() === 'preview') leaf.view.previewMode.rerender(true);
-				}
+				this.refreshMathViews();
 			} catch (error) {
 				this.settings = previous;
 				this.editorComposition.supplementalExtensions.splice(0, this.editorComposition.supplementalExtensions.length, ...previousExtensions);
@@ -133,15 +152,13 @@ export default class ParaFlowPlugin extends Plugin {
 			const previousExtensions=[...this.editorComposition.supplementalExtensions];
 			this.settings = next;
 			try {
+				if (!await this.prepareMathSettings(previous, next)) return;
 				this.editorComposition.rebuildSupplementalExtensions();
 				this.app.workspace.updateOptions();
 				this.readingEnhancements?.refresh();
-				if (key === 'math') {
-					await this.refreshMathMetadata?.();
-					for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
-						if (leaf.view instanceof MarkdownView && leaf.view.getMode() === 'preview') leaf.view.previewMode.rerender(true);
-					}
-				}
+				if (key === 'math') await this.refreshMathMetadata?.();
+				if (key === 'math' || key === 'mathExtendedCommands' || key === 'mathDocumentMacros' ||
+					key === 'mathNumbering' || key === 'mathReferences') this.refreshMathViews();
 			} catch(error) {
 				this.settings=previous;
 				this.editorComposition.supplementalExtensions.splice(0,this.editorComposition.supplementalExtensions.length,...previousExtensions);
@@ -402,9 +419,16 @@ export default class ParaFlowPlugin extends Plugin {
 		if (this.disposed) return;
 		let mathRenderer: ReturnType<typeof createSvgMathRenderer> | null = null;
 		const ensureMathRenderer = () => mathRenderer ??= createSvgMathRenderer({
-			document, loadMathJax,
+			document, loadMathJax, getOptions: () => this.settings.enhancements,
 			getMathJax: () => (window as unknown as { MathJax: NativeMathJax }).MathJax,
 		});
+		const preamble = new MathPreamble(this,
+			source => this.disposed ? Promise.reject(new Error('ParaFlow unloaded')) : ensureMathRenderer().validatePreamble(source),
+			source => {
+				if (this.disposed) return;
+				ensureMathRenderer().setPreamble(source);
+				this.refreshMathViews();
+			});
 		let readingMath: ReturnType<typeof createReadingMath> | null = null;
 		const ensureReadingMath = () => {
 			if (!readingMath) {
@@ -421,11 +445,32 @@ export default class ParaFlowPlugin extends Plugin {
 			readingMath?.destroy(); readingMath = null;
 			mathRenderer?.destroy(); mathRenderer = null;
 		});
+		this.loadMathPreamble = async () => {
+			try { await preamble.load(); }
+			catch (error) {
+				if (this.disposed) return;
+				console.error('ParaFlow preamble.sty', error);
+				new Notice('ParaFlow · preamble.sty\n' + String(error));
+			}
+		};
+		if (this.disposed) return;
+		const pendingRefresh = new Set<string>();
+		let frame = 0;
+		const refreshReadingMath = (path: string) => {
+			pendingRefresh.add(path);
+			if (!frame) frame = window.requestAnimationFrame(() => {
+				frame = 0;
+				const paths = [...pendingRefresh];
+				pendingRefresh.clear();
+				for (const note of paths) this.refreshMathViews(note);
+			});
+		};
+		this.register(() => { if (frame) window.cancelAnimationFrame(frame); });
 		let readingRanges: ReturnType<typeof createReadingMathRanges> | null = null;
 		const ensureReadingRanges = () => readingRanges ??= createReadingMathRanges(async (source, target, path, own) => {
 			const component = new Component(); component.load(); own(() => component.unload());
 			await MarkdownRenderer.render(this.app, source, target, path, component);
-		}, (tex, displayMode, owner) => ensureMathRenderer().renderMath(tex, displayMode, owner));
+		}, (tex, displayMode, owner, location) => ensureMathRenderer().renderMath(tex, displayMode, owner, location), refreshReadingMath);
 		this.register(() => { readingRanges?.destroy(); readingRanges = null; });
 		this.registerMarkdownPostProcessor(async (element, context) => {
 			const {math,bodyLayout}=this.settings.enhancements;
@@ -440,10 +485,11 @@ export default class ParaFlowPlugin extends Plugin {
 		this.registerMarkdownPostProcessor(element => { if (this.settings.enhancements.math) ensureReadingMath().capture(element); }, -1000);
 		this.registerMarkdownPostProcessor((element, context) => {
 			if (!this.settings.enhancements.math) return;
-			return ensureReadingMath().render(element, (math, cleanup) => {
-			const child = new MarkdownRenderChild(math);
-			child.onunload = cleanup;
-			context.addChild(child);
+			return ensureReadingMath().render(element, (math, cleanup, onload) => {
+				const child = new MarkdownRenderChild(math);
+				child.onunload = cleanup;
+				if (onload) child.onload = onload;
+				context.addChild(child);
 			});
 		}, 1000);
 		this.editorComposition = createEditorComposition({
@@ -465,9 +511,10 @@ export default class ParaFlowPlugin extends Plugin {
 			clipboard,
 			loadPrism,
 			registerBlockMoveScope: createBlockMoveScopeRegistration(this.app),
+			refreshTableMath: root => { void readingMath?.refreshTable(root); },
 			mathRendering: {
-				renderMath: (tex, displayMode, owner) => ensureMathRenderer().renderMath(tex, displayMode, owner),
-				getCachedMath: (tex, displayMode, owner) => mathRenderer ? mathRenderer.getCachedMath(tex, displayMode, owner) : undefined,
+				renderMath: (tex, displayMode, owner, location) => ensureMathRenderer().renderMath(tex, displayMode, owner, location),
+				getCachedMath: (tex, displayMode, owner, location) => mathRenderer?.getCachedMath(tex, displayMode, owner, location),
 				isFocused: state => state.field(editorEditorField, false)?.hasFocus === true,
 			},
 			openReferenceLink: linkNavigation.openFromEditor,
@@ -497,8 +544,9 @@ export default class ParaFlowPlugin extends Plugin {
 			tableEditingExtension: () => this.tableEditing?.extension ?? null,
 		});
 		this.editorLifecycle = this.editorComposition.lifecycle;
-		this.settingsTab = new ParaFlowSettingTab(this);
+		this.settingsTab = new ParaFlowSettingTab(this, (action, owner) => preamble.action(action, owner));
 		this.addSettingTab(this.settingsTab);
+		if (!this.disposed && this.settings.enhancements.math) void this.loadMathPreamble();
 		const currentEditor = () => this.currentEditor();
 		for (const mode of ['exact', 'smart'] as const) this.addCommand({
 			id: `paste-${mode}`, name: mode === 'exact' ? '本次精确粘贴 / Paste exact text' : '本次智能粘贴 / Smart paste',
