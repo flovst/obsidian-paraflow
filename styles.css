@@ -570,6 +570,33 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	line-height: 1.5;
 }
 
+.paraflow-settings-temporaryLines > .setting-items > .setting-item-heading {
+	padding: var(--size-4-4) var(--setting-items-padding-x) 0;
+	margin-bottom: 0;
+}
+
+.paraflow-settings-temporaryLines > .setting-items > .setting-item-heading .setting-item-name {
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-semibold);
+	color: var(--text-muted);
+}
+
+.paraflow-settings-temporaryLines > .setting-items > .setting-item:not(.setting-item-heading) {
+	padding-inline-start: calc(var(--setting-items-padding-x) + var(--size-4-4));
+}
+
+.paraflow-settings-temporaryLines .setting-item-heading + .setting-item {
+	padding-top: var(--size-4-3);
+}
+
+.paraflow-settings-temporaryLines .setting-item-heading + .setting-item::before {
+	display: none;
+}
+
+.paraflow-settings-temporaryLines .setting-item:not(.setting-item-heading) + .setting-item::before {
+	inset-inline-start: calc(var(--setting-items-padding-x) + var(--size-4-4));
+}
+
 .paraflow-settings .paraflow-setting-custom input[type='range'] { width: clamp(80px, 12vw, 150px); }
 .paraflow-settings .paraflow-setting-custom .slider-value { display: none; }
 .paraflow-settings .setting-item-control select.paraflow-setting-mode {
