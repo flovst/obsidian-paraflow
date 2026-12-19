@@ -27,6 +27,7 @@ import { createClipboardPasteExtension } from './clipboard-paste.js';
 import { createCommentExtension } from './comments.js';
 import { createShorthandExtension } from './shorthand/extension.js';
 import { createBodyLayoutExtension } from './body-layout.js';
+import type { MediaTableDisplayOptions } from '../display/media-table.js';
 import { createMediaTableDisplayExtension } from './media-table.js';
 import { createCodeBlockExtension } from './code-blocks/index.js';
 import { createHeadingEditing } from './paragraph/heading-editing.js';
@@ -65,6 +66,10 @@ export interface EditorCompositionDependencies {
 	tableEditingExtension: () => Extension | null;
 }
 
+const EMPTY_LINE_ORIGINS = new Set<number>();
+const INLINE_ACTIVE_ATTRS = { class: 'paraflow-inline-active' };
+const INLINE_INACTIVE_ATTRS = { class: '' };
+
 export function createEditorComposition(host: EditorExtensionLifecycleHost, dependencies: EditorCompositionDependencies) {
 	const { getSettings, isLivePreview, isPrimaryLivePreviewEditor, isPrimarySourceEditor } = dependencies;
 	const isActive = (view: EditorView) => isLivePreview(view.state) && isPrimaryLivePreviewEditor(view);
@@ -75,14 +80,8 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 		createListLineLayout(isActive, () => getSettings().structuredListEditingEnabled, () => getSettings().enhancements.callout),
 		createNativeIndentOwnership((view, row) => isActive(view) &&
 			(row.matches(LIST_LAYOUT_ROW_SELECTOR) || row.matches('.cm-line.paraflow-code-line, .cm-editor.paraflow-math-active .cm-line.paraflow-math-source-block')),
-			view => isActive(view) ? ownedLineOrigins(view, getSettings().structuredListEditingEnabled, getSettings().enhancements.callout) : new Set())];
+			view => isActive(view) ? ownedLineOrigins(view, getSettings().structuredListEditingEnabled, getSettings().enhancements.callout) : EMPTY_LINE_ORIGINS)];
 	const moduleHost: EditorExtensionLifecycleHost = { registerEditorExtension: extension => { extensionRoot.push(extension); }, updateOptions: () => host.updateOptions() };
-	const renderedBlocks = createRenderedBlockEditing({
-		isStateActive: isLivePreview, isActive, isViewSupported: isPrimarySourceEditor,
-		isKindEnabled: kind => kind === 'html' ? getSettings().enhancements.htmlBlocks : getSettings().enhancements.mermaid,
-		getCodeLanguagePosition: () => getSettings().enhancements.codeLanguagePosition,
-		sourcePath: dependencies.sourcePath, renderMarkdown: dependencies.renderMarkdown, subscribeMarkdownChanges: dependencies.subscribeMarkdownChanges,
-	});
 	const services = createStructuredListRuntimeServiceFactory({ clipboard: dependencies.clipboard });
 	moduleHost.registerEditorExtension(createMathTabExtension(view =>
 		getSettings().enhancements.math && !!dependencies.mathRendering && isActive(view)));
@@ -97,9 +96,14 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 		hideCaretWhileDragSelecting: () => getSettings().hideCaretWhileDragSelecting,
 		isActive: isPrimarySourceEditor, isLivePreview,
 	}));
-	moduleHost.registerEditorExtension(createVirtualTailExtension({ isActive, getOptions: () => ({
-		keyboard: getSettings().enhancements.virtualLineKeyboard, pointer: getSettings().enhancements.virtualLinePointer,
-	}) }));
+	let virtualTailOptions = { keyboard: false, pointer: false };
+	moduleHost.registerEditorExtension(createVirtualTailExtension({ isActive, getOptions: () => {
+		const { virtualLineKeyboard: keyboard, virtualLinePointer: pointer } = getSettings().enhancements;
+		if (virtualTailOptions.keyboard !== keyboard || virtualTailOptions.pointer !== pointer) {
+			virtualTailOptions = { keyboard, pointer };
+		}
+		return virtualTailOptions;
+	} }));
 	const settings = getSettings();
 	const lifecycle = createEditorExtensionLifecycle(moduleHost, {
 		navigationCore: () => [],
@@ -114,25 +118,84 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 		paragraph: settings.paragraphEditingEnabled,
 		structuredList: settings.structuredListEditingEnabled,
 	});
+	let sourceViewOptions: ReturnType<Parameters<typeof createSourceViewExtension>[0]['getOptions']> | null = null;
+	const getSourceViewOptions = () => {
+		const current = getSettings().enhancements;
+		if (
+			!sourceViewOptions
+			|| sourceViewOptions.enabled !== current.sourceView
+			|| sourceViewOptions.activeLine !== current.sourceActiveLine
+			|| sourceViewOptions.whitespace !== current.sourceWhitespace
+			|| sourceViewOptions.indentGuides !== current.sourceIndentGuides
+			|| sourceViewOptions.lineNumbers !== current.sourceLineNumbers
+			|| sourceViewOptions.lineNumberStyle !== current.sourceLineNumberStyle
+			|| sourceViewOptions.lineNumberPosition !== current.sourceLineNumberPosition
+			|| sourceViewOptions.newlineMarkers !== current.sourceNewlineMarkers
+			|| sourceViewOptions.tabSize !== current.sourceTabSize
+			|| sourceViewOptions.scrollLimit !== current.sourceScrollLimit
+		) {
+			sourceViewOptions = {
+				enabled: current.sourceView, activeLine: current.sourceActiveLine,
+				whitespace: current.sourceWhitespace, indentGuides: current.sourceIndentGuides,
+				lineNumbers: current.sourceLineNumbers, lineNumberStyle: current.sourceLineNumberStyle,
+				lineNumberPosition: current.sourceLineNumberPosition,
+				newlineMarkers: current.sourceNewlineMarkers, tabSize: current.sourceTabSize,
+				scrollLimit: current.sourceScrollLimit,
+			};
+		}
+		return sourceViewOptions;
+	};
+	let mediaTableOptions: MediaTableDisplayOptions | null = null;
+	const getMediaTableOptions = (): MediaTableDisplayOptions => {
+		const rootSettings = getSettings();
+		const current = rootSettings.enhancements;
+		const tableDisplay = current.table && current.tableDisplay;
+		const tableEditing = current.table && current.tableEditing;
+		const tableBreakHints = (tableDisplay || tableEditing) && rootSettings.paragraphEditingEnabled && rootSettings.htmlBreakMarkersEnabled;
+		if (
+			!mediaTableOptions
+			|| mediaTableOptions.images !== current.images
+			|| mediaTableOptions.imageCenter !== current.imageCenter
+			|| mediaTableOptions.imageSourceReveal !== current.imageSourceReveal
+			|| mediaTableOptions.tableDisplay !== tableDisplay
+			|| mediaTableOptions.tableEditing !== tableEditing
+			|| mediaTableOptions.tableAutoWrap !== current.tableAutoWrap
+			|| mediaTableOptions.tableBreakHints !== tableBreakHints
+		) {
+			mediaTableOptions = {
+				images: current.images,
+				imageCenter: current.imageCenter,
+				imageSourceReveal: current.imageSourceReveal,
+				tableDisplay,
+				tableEditing,
+				tableAutoWrap: current.tableAutoWrap,
+				tableBreakHints,
+			};
+		}
+		return mediaTableOptions;
+	};
+	let baseSupplemental: Extension[] | null = null;
+	let renderedBlocks: Extension | null = null;
+	let headingEditing: Extension | null = null;
+	let detailsEditing: Extension | null = null;
+	let mathEditing: Extension | null = null;
+	let mathPaletteCache: { palette: string; extension: Extension } | null = null;
+	let inlineExtensions: Extension[] | null = null;
+	let mediaTableDisplay: Extension | null = null;
+	let codeBlock: Extension | null = null;
+	let codePaletteCache: { palette: string; extension: Extension } | null = null;
+	let footnote: Extension | null = null;
+	let calloutPresentation: Extension | null = null;
 	const supplementalExtensions: Extension[] = [];
 	function rebuildSupplementalExtensions(): void {
-		const enhancements = getSettings().enhancements;
-		const extensions: Extension[] = [
+		const rootSettings = getSettings();
+		const enhancements = rootSettings.enhancements;
+		baseSupplemental ??= [
 			createBlockMoveExtension(isActive, dependencies.registerBlockMoveScope),
 			createMarkdownPairingPolicy(isPrimarySourceEditor),
 			createSourceViewExtension({
 				isSourceView: view => isPrimarySourceEditor(view) && !isLivePreview(view.state),
-				getOptions: () => {
-					const current = getSettings().enhancements;
-					return {
-						enabled: current.sourceView, activeLine: current.sourceActiveLine,
-						whitespace: current.sourceWhitespace, indentGuides: current.sourceIndentGuides,
-						lineNumbers: current.sourceLineNumbers, lineNumberStyle: current.sourceLineNumberStyle,
-						lineNumberPosition: current.sourceLineNumberPosition,
-						newlineMarkers: current.sourceNewlineMarkers, tabSize: current.sourceTabSize,
-						scrollLimit: current.sourceScrollLimit,
-					};
-				},
+				getOptions: getSourceViewOptions,
 			}),
 			createIndentMaintenanceSaveExtension({
 				getEnabled: () => getSettings().enhancements.maintainListIndentOnSave,
@@ -140,36 +203,61 @@ export function createEditorComposition(host: EditorExtensionLifecycleHost, depe
 				save: dependencies.saveEditor,
 				onError: error => dependencies.notify(`正文边界、列表缩进整理或保存失败：${String(error)}`),
 			}),
+			renderedDOMOwnership,
+		];
+		// Fresh clipboard paste plugin instance intentionally rotates pasteTargets so in-flight async clipboard reads cancel on supplemental reconfigure.
+		const extensions: Extension[] = [
+			...baseSupplemental,
 			createClipboardPasteExtension({
 				isActive: view => getSettings().enhancements.clipboard && isCurrentSourceEditor(view), enabled: () => getSettings().enhancements.pasteCloseCodeFences,
 				getMode: view => isLivePreview(view.state) ? getSettings().enhancements.livePreviewPasteMode : getSettings().enhancements.sourcePasteMode,
 				notify: dependencies.notify,
 			}),
 		];
-		extensions.push(renderedDOMOwnership);
-		if (getSettings().paragraphEditingEnabled || getSettings().structuredListEditingEnabled || enhancements.callout) extensions.push(listSiblingGapProjection);
-		if (enhancements.headings) extensions.push(createHeadingEditing(isActive, isLivePreview));
-		if (enhancements.htmlBlocks || enhancements.mermaid) extensions.push(renderedBlocks);
-		if (enhancements.htmlBlocks) extensions.push(createDetailsEditing(isLivePreview, () => getSettings().enhancements.detailsHoverBackground, dependencies.detailsState));
-		if (enhancements.math) extensions.push(mathSourcePaletteExtension(enhancements.mathSourcePalette),
-			dependencies.mathRendering ? createMathEditingExtension({ ...dependencies.mathRendering, isStateActive: isLivePreview }) : []);
-		if (enhancements.inline) extensions.push(
-			EditorView.editorAttributes.of(view => ({ class: isActive(view) ? 'paraflow-inline-active' : '' })),
-			createInlineSelectionProjection(isLivePreview, isActive, dependencies.renderInlineHtml, () => getSettings().editLinksOnPlainClick,
-				dependencies.linkStatus && { ...dependencies.linkStatus, sourcePath: dependencies.sourcePath }),
-			createLinkInteraction({ isActive, editLinksOnPlainClick: () => getSettings().editLinksOnPlainClick, openReferenceLink: dependencies.openReferenceLink }),
-			createCommentExtension({ isActive, getMode: () => getSettings().enhancements.commentDisplay }),
-			createShorthandExtension({ isActive, getSettings: () => getSettings().enhancements }));
-		if (enhancements.images || (enhancements.table && (enhancements.tableDisplay || enhancements.tableEditing))) extensions.push(
-			createMediaTableDisplayExtension(view => isLivePreview(view.state), () => {
-				const current = getSettings().enhancements;
-				return { ...current, tableDisplay: current.table && current.tableDisplay, tableEditing: current.table && current.tableEditing,
-					tableBreakHints: current.table && (current.tableDisplay || current.tableEditing) && getSettings().paragraphEditingEnabled && getSettings().htmlBreakMarkersEnabled };
-			}));
-		if (enhancements.code) extensions.push(codeSourcePaletteExtension(enhancements.codeSourcePalette), createCodeBlockExtension({ isActive, getOptions: () => getSettings().enhancements, loadPrism: dependencies.loadPrism }));
-		if (enhancements.footnotes) extensions.push(createFootnoteExtension({ isActive,
+		if (rootSettings.paragraphEditingEnabled || rootSettings.structuredListEditingEnabled || enhancements.callout) extensions.push(listSiblingGapProjection);
+		if (enhancements.headings) extensions.push(headingEditing ??= createHeadingEditing(isActive, isLivePreview));
+		if (enhancements.htmlBlocks || enhancements.mermaid) extensions.push(renderedBlocks ??= createRenderedBlockEditing({
+			isStateActive: isLivePreview, isActive, isViewSupported: isPrimarySourceEditor,
+			isKindEnabled: kind => kind === 'html' ? getSettings().enhancements.htmlBlocks : getSettings().enhancements.mermaid,
+			getCodeLanguagePosition: () => getSettings().enhancements.codeLanguagePosition,
+			sourcePath: dependencies.sourcePath, renderMarkdown: dependencies.renderMarkdown, subscribeMarkdownChanges: dependencies.subscribeMarkdownChanges,
+		}));
+		if (enhancements.htmlBlocks) extensions.push(detailsEditing ??= createDetailsEditing(isLivePreview, () => getSettings().enhancements.detailsHoverBackground, dependencies.detailsState));
+		if (enhancements.math) {
+			if (mathPaletteCache?.palette !== enhancements.mathSourcePalette) {
+				mathPaletteCache = { palette: enhancements.mathSourcePalette, extension: mathSourcePaletteExtension(enhancements.mathSourcePalette) };
+			}
+			extensions.push(
+				mathPaletteCache.extension,
+				dependencies.mathRendering ? (mathEditing ??= createMathEditingExtension({ ...dependencies.mathRendering, isStateActive: isLivePreview })) : [],
+			);
+		}
+		if (enhancements.inline) {
+			inlineExtensions ??= [
+				EditorView.editorAttributes.of(view => isActive(view) ? INLINE_ACTIVE_ATTRS : INLINE_INACTIVE_ATTRS),
+				createInlineSelectionProjection(isLivePreview, isActive, dependencies.renderInlineHtml, () => getSettings().editLinksOnPlainClick,
+					dependencies.linkStatus && { ...dependencies.linkStatus, sourcePath: dependencies.sourcePath }),
+				createLinkInteraction({ isActive, editLinksOnPlainClick: () => getSettings().editLinksOnPlainClick, openReferenceLink: dependencies.openReferenceLink }),
+				createCommentExtension({ isActive, getMode: () => getSettings().enhancements.commentDisplay }),
+				createShorthandExtension({ isActive, getSettings: () => getSettings().enhancements }),
+			];
+			extensions.push(...inlineExtensions);
+		}
+		if (enhancements.images || (enhancements.table && (enhancements.tableDisplay || enhancements.tableEditing))) {
+			extensions.push(mediaTableDisplay ??= createMediaTableDisplayExtension(view => isLivePreview(view.state), getMediaTableOptions));
+		}
+		if (enhancements.code) {
+			if (codePaletteCache?.palette !== enhancements.codeSourcePalette) {
+				codePaletteCache = { palette: enhancements.codeSourcePalette, extension: codeSourcePaletteExtension(enhancements.codeSourcePalette) };
+			}
+			extensions.push(
+				codePaletteCache.extension,
+				codeBlock ??= createCodeBlockExtension({ isActive, getOptions: () => getSettings().enhancements, loadPrism: dependencies.loadPrism }),
+			);
+		}
+		if (enhancements.footnotes) extensions.push(footnote ??= createFootnoteExtension({ isActive,
 			hideDefinitionMarkers: () => getSettings().enhancements.footnoteHideDefinitionMarkers, notify: dependencies.notify }));
-		if (enhancements.callout) extensions.push(createCalloutPresentation({ isActive,
+		if (enhancements.callout) extensions.push(calloutPresentation ??= createCalloutPresentation({ isActive,
 			getStyle: () => getSettings().enhancements.calloutStyle,
 			isViewSupported: isPrimarySourceEditor, isActiveState: isLivePreview, renderHeader: dependencies.renderCalloutHeader }));
 		const tableEditing = dependencies.tableEditingExtension();

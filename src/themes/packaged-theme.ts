@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 import type { ConvertedTheme, ThemeDiagnostic } from './model.js';
 import { parseManifest, parseThemePackage, validateRelativePath, validateThemeId } from './store.js';
 import { resolveThemeUrls, scopeOverrides } from './runtime-css.js';

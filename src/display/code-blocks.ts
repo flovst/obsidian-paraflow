@@ -115,10 +115,10 @@ export function createCodeBlockDisplay(root: HTMLElement, options: CodeBlockOpti
 		const restorePrintWidth = ownPrintCodeWidth(pre);
 		const classes=['paraflow-code-display',...(codeWordWrap ? ['paraflow-code-wrap'] : []),...(codeLineNumbers ? ['paraflow-code-numbers'] : [])];
 		pre.classList.add(...classes);
-		const original=[...code.childNodes];
+		const original=codeLineNumbers ? [...code.childNodes] : [];
 		const ownedRows=codeLineNumbers ? wrapLogicalLines(code) : [];
 		if(ownedRows.length) { classes.push('paraflow-code-numbered-lines');pre.classList.add('paraflow-code-numbered-lines'); }
-		const ownedMarkup=code.innerHTML;
+		const ownedMarkup=codeLineNumbers ? code.innerHTML : '';
 		let label: HTMLElement | null=null;
 		let frame: HTMLElement | null=null;
 		let restoreFrameMargin: (() => void) | null = null;
@@ -148,6 +148,7 @@ export function createCodeBlockDisplay(root: HTMLElement, options: CodeBlockOpti
 			if(codeLineNumbers) {
 				if(code.innerHTML===ownedMarkup && code.childNodes.length===ownedRows.length && ownedRows.every((row,index)=>code.childNodes[index]===row))code.replaceChildren(...original);
 				else for(const row of ownedRows)if(code.contains(row))row.replaceWith(...row.childNodes);
+				ownedRows.length=0;original.length=0;
 			}
 			button?.removeEventListener('click',copy);button?.remove();
 			label?.remove();

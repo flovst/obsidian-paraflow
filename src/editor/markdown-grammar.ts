@@ -6,7 +6,7 @@ import type { MathExpression } from './math/range-scanner.js';
 export const standaloneBreakGrammar: MarkdownConfig = {
 	defineNodes: [{ name: 'StandaloneBreaks', block: true }],
 	parseBlock: [{ name: 'StandaloneBreaks', before: 'HTMLBlock', parse(context, line) {
-		if (line.indent >= line.baseIndent + 4 || !/^(?:<br[ \t]*\/?[ \t]*>[ \t]*)+$/iu.test(line.text.slice(line.pos))) return false;
+		if (line.indent >= line.baseIndent + 4 || line.text.charCodeAt(line.pos) !== 60 || !/^(?:<br[ \t]*\/?[ \t]*>[ \t]*)+$/iu.test(line.text.slice(line.pos))) return false;
 		context.addElement(context.elt('StandaloneBreaks', context.lineStart + line.pos, context.lineStart + line.text.length));
 		context.nextLine();
 		return true;
@@ -16,8 +16,11 @@ export const standaloneBreakGrammar: MarkdownConfig = {
 /** Empty bullets outside a quote end its lazy continuation. Ordered lists can start at any number. */
 export const containerListGrammar: MarkdownConfig = {
 	parseBlock: [{ name: 'ContainerListBoundary', parse: () => false,
-		endLeaf: (context, line) => /^\d{1,9}[.)][ \t]+/u.test(line.text.slice(line.pos)) ||
-			(context.parentType().name === 'Blockquote' && /^[ \t]*[-+*][ \t]+$/u.test(line.text)) }],
+		endLeaf: (context, line) => {
+			const ch = line.text.charCodeAt(line.pos);
+			return (ch >= 48 && ch <= 57 && /^\d{1,9}[.)][ \t]+/u.test(line.text.slice(line.pos))) ||
+				(context.parentType().name === 'Blockquote' && /^[ \t]*[-+*][ \t]+$/u.test(line.text));
+		} }],
 };
 
 function closingToken(text: string, start: number, token: string): number {
@@ -29,8 +32,18 @@ function closingToken(text: string, start: number, token: string): number {
 }
 
 export function nativeInlineGrammarFor(expressions: readonly MathExpression[], pending: readonly PendingMathRange[] = []): MarkdownConfig {
-	const math = new Map(expressions.filter(expression => !pending.some(range => range.from <= expression.from && expression.from <= range.to))
-		.map(expression => [expression.from, expression]));
+	const math = new Map<number, MathExpression>();
+	if (!pending.length) {
+		for (let i = 0; i < expressions.length; i++) {
+			const expression = expressions[i]!;
+			math.set(expression.from, expression);
+		}
+	} else {
+		for (let i = 0; i < expressions.length; i++) {
+			const expression = expressions[i]!;
+			if (!pending.some(range => range.from <= expression.from && expression.from <= range.to)) math.set(expression.from, expression);
+		}
+	}
 	return {
 	defineNodes: ['CalloutNativeInline', { name: 'CalloutNativeBlock', block: true }],
 	parseBlock: [{

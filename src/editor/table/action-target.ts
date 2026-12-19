@@ -4,6 +4,16 @@ import type {TableEditSession} from './edit-session';
 import type {RowStructureChange} from './group-reconciliation';
 import type {TableFocusBookmark} from './focus-handoff';
 
+const htmlTableOffsets=new WeakMap<HTMLElement,()=>number>();
+export function registerHtmlTableDom(dom:HTMLElement,readFrom:()=>number):void {htmlTableOffsets.set(dom,readFrom);}
+export function unregisterHtmlTableDom(dom:HTMLElement):void {htmlTableOffsets.delete(dom);}
+export function resolveHtmlTableFrom(view:EditorView,dom:HTMLElement):number {
+	const reader=htmlTableOffsets.get(dom);
+	if(reader)return reader();
+	const attr=dom.dataset.pfTableFrom;
+	return attr!==undefined?Number(attr):view.posAtDOM(dom);
+}
+
 export interface TextBookmark {readonly cell:CellPosition;readonly from:number;readonly to:number;readonly afterBreak?:number;}
 export interface TableActionTarget {
 	readonly view:EditorView;

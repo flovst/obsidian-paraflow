@@ -63,20 +63,50 @@ export class TableFocusToolbar {
 	private resizeObserver:ResizeObserver|null=null;
 	private observed:HTMLElement[]=[];
 	private positioningFrame:number|null=null;
+	private mountedDoc:Document|null=null;
+	private pointerDoc:Document|null=null;
 	constructor(private readonly view:EditorView,private readonly options:TableEditingOptions,private readonly resolve:(context:HTMLElement|null)=>TableToolbarTarget|null){
 		toolbars.add(this);
 		view.dom.addEventListener('focusin',this.focus,true);view.dom.addEventListener('pointerdown',this.pointerDown,true);
-		view.dom.ownerDocument.addEventListener('pointerup',this.pointerEnd,true);view.dom.ownerDocument.addEventListener('pointercancel',this.pointerEnd,true);
-		view.dom.ownerDocument.addEventListener('focusin',this.outside,true);view.dom.ownerDocument.addEventListener('pointerdown',this.outside,true);
-		view.dom.ownerDocument.addEventListener('scroll',this.position,true);view.dom.ownerDocument.defaultView!.addEventListener('resize',this.position);
 	}
-	private focus=(event:Event)=>{const context=event.target as HTMLElement;this.schedule(context);};
+	private bindPointerEnd():void {
+		if(this.pointerDoc)return;
+		const doc=this.pointerDoc=this.view.dom.ownerDocument;
+		doc.addEventListener('pointerup',this.pointerEnd,true);doc.addEventListener('pointercancel',this.pointerEnd,true);
+	}
+	private releasePointerEnd():void {
+		const doc=this.pointerDoc;if(!doc)return;this.pointerDoc=null;
+		doc.removeEventListener('pointerup',this.pointerEnd,true);doc.removeEventListener('pointercancel',this.pointerEnd,true);
+	}
+	private bindMounted():void {
+		if(this.mountedDoc)return;
+		const doc=this.mountedDoc=this.view.dom.ownerDocument;
+		doc.addEventListener('focusin',this.outside,true);doc.addEventListener('pointerdown',this.outside,true);
+		doc.addEventListener('scroll',this.position,true);doc.defaultView!.addEventListener('resize',this.position);
+	}
+	private releaseMounted():void {
+		const doc=this.mountedDoc;if(!doc)return;this.mountedDoc=null;
+		doc.removeEventListener('focusin',this.outside,true);doc.removeEventListener('pointerdown',this.outside,true);
+		doc.removeEventListener('scroll',this.position,true);doc.defaultView!.removeEventListener('resize',this.position);
+	}
+	hasActiveContext():boolean {
+		if(this.dom!==null||this.pointerCell!==null)return true;
+		const active=this.view.dom.ownerDocument.activeElement as HTMLElement|null;
+		if(active&&this.view.dom.contains(active)&&active.closest?.('td,th,.cm-table-widget,.paraflow-html-table-editor'))return true;
+		return this.view.dom.getElementsByClassName('cm-table-widget').length>0 && this.view.dom.getElementsByClassName('has-focus').length>0;
+	}
+	private focus=(event:Event)=>{
+		const context=event.target as HTMLElement;
+		if(!this.dom&&!context.closest?.('td,th,.cm-table-widget,.paraflow-html-table-editor')&&!this.hasActiveContext())return;
+		this.schedule(context);
+	};
 	private pointerDown=(event:PointerEvent)=>{
 		if(event.button!==0)return;
 		this.pointerCell=(event.target as HTMLElement).closest<HTMLElement>('td,th');
-		if(this.pointerCell)this.schedule(this.pointerCell);
+		if(this.pointerCell){this.bindPointerEnd();this.schedule(this.pointerCell);}
 	};
 	private pointerEnd=(event:PointerEvent)=>{
+		this.releasePointerEnd();
 		const cell=this.pointerCell;this.pointerCell=null;
 		const target=event.target as HTMLElement;
 		if(event.type==='pointercancel'){if(cell)this.hide();return;}
@@ -179,7 +209,7 @@ export class TableFocusToolbar {
 			catch(error){if(!(error instanceof TableSerializationError))throw error;this.options.showMenu!(doc,point,nativeSourceMenu(this.view,target.source,target.cell,this.options));}
 		});
 		button('删除表格','delete',target=>{if(target.html)target.html.commit(null,true);else this.view.dispatch(replaceTableSource(this.view.state,target.source,''));this.hide();});
-		this.dom=root;doc.body.append(root);
+		this.dom=root;doc.body.append(root);this.bindMounted();
 	}
 	private clippingAncestors(element:HTMLElement):HTMLElement[] {
 		const ancestors:HTMLElement[]=[];const win=element.ownerDocument.defaultView!;
@@ -219,11 +249,9 @@ export class TableFocusToolbar {
 		this.dom.style.top=`${table.top-box.height}px`;
 		this.dom.hidden=table.top-box.height<viewport.top;
 	};
-	hide():void {this.pointerCell=null;this.queued=false;this.queuedContext=null;this.sourceMenu?.close();this.sourceMenu=null;this.popup?.close();this.popup=null;this.resizeObserver?.disconnect();this.observed=[];if(this.positioningFrame!==null)this.view.dom.ownerDocument.defaultView!.cancelAnimationFrame(this.positioningFrame);this.positioningFrame=null;this.dom?.remove();this.dom=null;this.target=null;}
+	hide():void {this.releasePointerEnd();this.releaseMounted();this.pointerCell=null;this.queued=false;this.queuedContext=null;this.sourceMenu?.close();this.sourceMenu=null;this.popup?.close();this.popup=null;this.resizeObserver?.disconnect();this.observed=[];if(this.positioningFrame!==null)this.view.dom.ownerDocument.defaultView!.cancelAnimationFrame(this.positioningFrame);this.positioningFrame=null;this.dom?.remove();this.dom=null;this.target=null;}
 	destroy():void {
-		this.destroyed=true;toolbars.delete(this);this.hide();const doc=this.view.dom.ownerDocument;
+		this.destroyed=true;toolbars.delete(this);this.hide();
 		this.view.dom.removeEventListener('focusin',this.focus,true);this.view.dom.removeEventListener('pointerdown',this.pointerDown,true);
-		doc.removeEventListener('pointerup',this.pointerEnd,true);doc.removeEventListener('pointercancel',this.pointerEnd,true);
-		doc.removeEventListener('focusin',this.outside,true);doc.removeEventListener('pointerdown',this.outside,true);doc.removeEventListener('scroll',this.position,true);doc.defaultView!.removeEventListener('resize',this.position);
 	}
 }

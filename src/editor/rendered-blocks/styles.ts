@@ -102,11 +102,11 @@ export const renderedBlockLayoutStyles = `
 .paraflow-rendered-block-fence { height: 0; min-height: 0; padding: 0; margin: 0; }
 .paraflow-rendered-block-fence.paraflow-rendered-block-empty { height: auto; padding: .5em; }
 .paraflow-rendered-source-text,
-.paraflow-rendered-source-text * { font-family: inherit; font-weight: normal; font-style: normal; color: var(--text-normal); }
-.paraflow-html-tag, .paraflow-html-tag * { color: var(--paraflow-html-tag-color, #4078f2); }
-.paraflow-html-attribute, .paraflow-html-attribute * { color: var(--paraflow-html-attribute-color, #a626a4); }
-.paraflow-html-string, .paraflow-html-string * { color: var(--paraflow-html-string-color, #50a14f); }
-.paraflow-html-punctuation, .paraflow-html-punctuation *, .paraflow-html-comment, .paraflow-html-comment * { color: var(--paraflow-source-color, var(--text-faint)); }
+.paraflow-rendered-source-text :where(span, a) { font-family: inherit; font-weight: normal; font-style: normal; color: var(--text-normal); }
+.paraflow-html-tag, .paraflow-html-tag :where(span, a) { color: var(--paraflow-html-tag-color, #4078f2); }
+.paraflow-html-attribute, .paraflow-html-attribute :where(span, a) { color: var(--paraflow-html-attribute-color, #a626a4); }
+.paraflow-html-string, .paraflow-html-string :where(span, a) { color: var(--paraflow-html-string-color, #50a14f); }
+.paraflow-html-punctuation, .paraflow-html-punctuation :where(span, a), .paraflow-html-comment, .paraflow-html-comment :where(span, a) { color: var(--paraflow-source-color, var(--text-faint)); }
 .theme-dark .paraflow-rendered-source-html {
   --paraflow-html-tag-color: #61afef;
   --paraflow-html-attribute-color: #c678dd;

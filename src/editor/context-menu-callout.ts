@@ -1,7 +1,7 @@
 import { EditorSelection, type EditorState, type TransactionSpec } from '@codemirror/state';
-import { GFM, parser } from '@lezer/markdown';
 import { calloutCards, quoteContainers, type CalloutCard } from './callout/presentation-model.js';
 import { quotePrefix } from './callout/prefix.js';
+import { sourceGfmTreeFromDoc } from './runtime/source-markdown.js';
 
 export const calloutMenuTypes = [
 	{ type: 'info', title: '信息', icon: 'info' },
@@ -42,7 +42,7 @@ export function convertSelectionToCallout(state: EditorState): TransactionSpec |
 		const quote = quoteContainers(state).filter(card => card.from <= from && from <= card.to).sort((a, b) => b.depth - a.depth)[0];
 		if (quote) { from = quote.from; to = quote.to; containerPrefix = quotePrefix(state.doc.lineAt(from).text, quote.depth); }
 		else {
-			let node = parser.configure(GFM).parse(state.doc.toString()).resolveInner(from, 1);
+			let node = sourceGfmTreeFromDoc(state.doc).resolveInner(from, 1);
 			while (node.parent && node.name !== 'Paragraph') node = node.parent;
 			if (node.name === 'Paragraph') { from = node.from; to = node.to; }
 		}

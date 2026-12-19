@@ -18,7 +18,7 @@ const wikiGrammar = {
 export function createReadingLineBreakDisplay(): (root: HTMLElement, source: string | null, owns?: (element: Element) => boolean) => () => void {
  const owners = new WeakMap<HTMLBRElement, { users: number; hidden: boolean }>();
  return (root, source, owns = () => true) => {
-  if (source === null) return () => {};
+  if (source === null || root.getElementsByTagName('br').length < 2 || !/<br[ \t]*\/?[ \t]*>/iu.test(source)) return () => {};
   const tags: { from: number; to: number }[] = [];
   const hidden = new Uint8Array(source.length);
   parser.configure([GFM, metadataGrammar, wikiGrammar, nativeInlineGrammarFor(scanMathRanges(source).expressions)])

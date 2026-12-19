@@ -142,7 +142,11 @@ function selectionPresentationExclusions(state: EditorState): readonly SourceRan
 class SelectionExclusionSnapshot {
 	private paragraph = getParagraphProjectionState(this.view.state);
 	private structuredList = getStructuredListProjectionState(this.view.state);
-	ranges = selectionPresentationExclusions(this.view.state);
+	private cached?: readonly SourceRange[];
+
+	get ranges(): readonly SourceRange[] {
+		return this.cached ??= selectionPresentationExclusions(this.view.state);
+	}
 
 	constructor(private readonly view: EditorView) {}
 
@@ -153,7 +157,7 @@ class SelectionExclusionSnapshot {
 			structuredList === this.structuredList) return;
 		this.paragraph = paragraph;
 		this.structuredList = structuredList;
-		this.ranges = selectionPresentationExclusions(update.state);
+		this.cached = undefined;
 	}
 }
 
@@ -445,7 +449,10 @@ export function createGapSelectionPresentation(
 			markers(view): readonly LayerMarker[] {
 				// CodeMirror may run an already queued layer measure after unmount.
 				if (!mountedViews.has(view)) return [];
-				if (!presentsSelection(view, options)) { setCodeRanges(view, []); return []; }
+				if (!presentsSelection(view, options) || view.state.selection.ranges.every(range => range.empty)) {
+					setCodeRanges(view, []);
+					return [];
+				}
 				const exclusions = selectionPresentationExclusionsForView(view);
 				const paintRanges = selectionPaintRangesInVisibleRanges(
 					view.state,

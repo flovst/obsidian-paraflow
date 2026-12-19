@@ -1,29 +1,56 @@
-import { EditorSelection, EditorState, RangeSet, RangeValue, type Extension } from '@codemirror/state';
+import { EditorSelection, EditorState, RangeSet, RangeValue, type Extension, type Text } from '@codemirror/state';
 import { EditorView, ViewPlugin } from '@codemirror/view';
 import { getParagraphProjectionState } from '../paragraph/projection.js';
-import { classifyCurrentSelectionMode, compositionStateField, excludedSelectionModeForTransaction, recognizedNormalSelectionTransaction } from '../runtime/input-state.js';
+import { classifyCurrentSelectionMode, compositionStarted, compositionStateField, excludedSelectionModeForTransaction, recognizedNormalSelectionTransaction } from '../runtime/input-state.js';
 import { createVisualNavigationAdapter, requireGoalXStore } from '../runtime/navigation-core.js';
-import { quoteContainers } from './presentation-model.js';
-import { projectQuoteContent, quotePrefix } from './projection.js';
+import { quoteContainerDelta, quoteContainers, type CalloutCard } from './presentation-model.js';
+import { getCalloutLineage, hasQuoteMarker, projectQuoteContent, quotePrefix } from './projection.js';
+import { containerBodyContext, sameContainerBody } from './source-context.js';
 import { calloutListEntries } from './list-presentation.js';
 import { createParagraphEndpointIndex, paragraphGapTags } from '../paragraph/model.js';
 import {emptyBodies} from '../runtime/empty-body-state.js';
 import { discoverMath } from '../math/syntax.js';
 
-interface Gap { readonly from: number; readonly to: number; readonly before?: string; readonly after?: string; readonly edge?: 'leading' | 'trailing' }
+export interface Gap { readonly from: number; readonly to: number; readonly before?: string; readonly after?: string; readonly edge?: 'leading' | 'trailing' }
+interface VirtualGap { readonly from: number; readonly to: number; readonly before?: string; readonly after?: string; readonly leading?: boolean; readonly trailing?: boolean }
 const cache = new WeakMap<EditorState, readonly Gap[]>();
+const sourceGapCache = new WeakMap<Text, { context: ReturnType<typeof containerBodyContext>; gaps: readonly Gap[] }>();
+const atomicCache = new WeakMap<EditorState, RangeSet<GapRange>>();
+const virtualGapCache = new WeakMap<EditorState, readonly VirtualGap[]>();
 class GapRange extends RangeValue {}
 const atomic = new GapRange();
+const noGaps: readonly Gap[] = [];
 
-/** Reuse paragraph ownership in the stripped body, then map both endpoints through quote prefixes. */
-export function calloutGaps(state: EditorState): readonly Gap[] {
-	const previous = cache.get(state);
-	if (previous) return previous;
+function virtualGapsForContent(virtualState: EditorState): readonly VirtualGap[] {
+	const cached = virtualGapCache.get(virtualState);
+	if (cached) return cached;
+	const paragraph = getParagraphProjectionState(virtualState)!;
+	const drafts = emptyBodies(virtualState);
+	const endpoints = createParagraphEndpointIndex(paragraph.authority.blocks);
+	const editableStart = paragraph.authority.runs.some(run => run.editableAnchors.includes(0));
+	const list: VirtualGap[] = [];
+	for (const run of paragraph.authority.runs) {
+		if (!run.gaps.length) continue;
+		const tags = paragraphGapTags(paragraph.authority.blocks, run, endpoints);
+		for (const gap of run.gaps) {
+			const leading = gap.from === 0 && !editableStart;
+			const { before, after } = tags(gap.from);
+			list.push({ from: gap.from, to: gap.to, before, after, ...(leading ? { leading: true } : {}) });
+		}
+	}
+	// A single terminal separator folds; longer runs retain ordinary empty bodies.
+	const tail = paragraph.authority.runs.find(run => run.kind === 'trailing' && !run.gaps.length);
+	if (tail && !drafts.includes(tail.to)) {
+		list.push({ from: tail.from, to: tail.to, trailing: true });
+	}
+	virtualGapCache.set(virtualState, list);
+	return list;
+}
+
+export function calloutGapsForCards(state: EditorState, cards: readonly CalloutCard[]): readonly Gap[] {
+	if (!cards.length) return noGaps;
 	const gaps = new Map<number, Gap>();
-	for (const card of quoteContainers(state)) {
-		const listEntries = calloutListEntries(state, [card]);
-		const contentBoundary = (position: number): number => listEntries.find(entry =>
-			entry.prefix.from <= position && position < entry.prefix.to)?.prefix.to ?? position;
+	for (const card of cards) {
 		const first = state.doc.lineAt(card.from).number + (card.kind === 'callout' ? 1 : 0);
 		const last = state.doc.lineAt(card.to).number;
 		if (first > last) continue;
@@ -32,33 +59,78 @@ export function calloutGaps(state: EditorState): readonly Gap[] {
 		if (prefix === null) continue;
 		const projection = projectQuoteContent(state, line.from, state.doc.line(last).to, card.depth);
 		if (!projection || projection.depth !== card.depth) continue;
-		const paragraph = getParagraphProjectionState(projection.state)!;
-		const drafts = emptyBodies(projection.state);
-		const endpoints = createParagraphEndpointIndex(paragraph.authority.blocks);
-		const editableStart = paragraph.authority.runs.some(run => run.editableAnchors.includes(0));
-		for (const run of paragraph.authority.runs) {
-			const tags = paragraphGapTags(paragraph.authority.blocks, run, endpoints);
-			for (const gap of run.gaps) {
-				const leading = gap.from === 0 && !editableStart;
-				const from = leading ? card.kind === 'callout' ? card.headerTo : line.from : projection.toSource(gap.from);
-				const end = projection.toSource(gap.to);
-				const { before, after } = tags(gap.from);
-				gaps.set(from, { from, to: contentBoundary(end), before, after,
-					...(leading ? {edge:'leading' as const} : {}) });
+		const vGaps = virtualGapsForContent(projection.state);
+		if (!vGaps.length) continue;
+		let listEntries: ReturnType<typeof calloutListEntries> | undefined;
+		const contentBoundary = (position: number): number => {
+			listEntries ??= calloutListEntries(state, [card]);
+			return listEntries.find(entry => entry.prefix.from <= position && position < entry.prefix.to)?.prefix.to ?? position;
+		};
+		for (const vg of vGaps) {
+			if (vg.trailing) {
+				const from = projection.toSource(vg.from);
+				gaps.set(from, { from, to: projection.toSource(vg.to), edge: 'trailing' });
+			} else {
+				const from = vg.leading ? (card.kind === 'callout' ? card.headerTo : line.from) : projection.toSource(vg.from);
+				const end = projection.toSource(vg.to);
+				gaps.set(from, {
+					from,
+					to: contentBoundary(end),
+					...(vg.before !== undefined ? { before: vg.before } : {}),
+					...(vg.after !== undefined ? { after: vg.after } : {}),
+					...(vg.leading ? { edge: 'leading' as const } : {}),
+				});
 			}
 		}
-		// A single terminal separator folds; longer runs retain ordinary empty bodies.
-		const tail = paragraph.authority.runs.find(run => run.kind === 'trailing' && !run.gaps.length);
-		if (tail && !drafts.includes(tail.to)) {
-			const from = projection.toSource(tail.from);
-			gaps.set(from, {from,to:projection.toSource(tail.to),edge:'trailing'});
+	}
+	if (!gaps.size) return noGaps;
+	const mathBodies = discoverMath(state).filter(math => math.display);
+	// Retained formula source remains editable when an interior delimiter changes paragraph parsing.
+	return [...gaps.values()].filter(gap => !mathBodies.some(math =>
+		math.contentFrom <= gap.from && gap.to <= math.contentTo)).sort((a, b) => a.from - b.from);
+}
+
+/** Reuse paragraph ownership in the stripped body, then map both endpoints through quote prefixes. */
+export function calloutGaps(state: EditorState): readonly Gap[] {
+	const previous = cache.get(state);
+	if (previous) return previous;
+	if (!hasQuoteMarker(state.doc)) {
+		cache.set(state, noGaps);
+		return noGaps;
+	}
+	const context = containerBodyContext(state);
+	const shared = sourceGapCache.get(state.doc);
+	if (shared && sameContainerBody(shared.context, context)) {
+		cache.set(state, shared.gaps);
+		return shared.gaps;
+	}
+	const delta = quoteContainerDelta(state);
+	if (delta.kind === 'outside-shift') {
+		const lineage = getCalloutLineage(state.doc);
+		const prevGaps = lineage
+			? (cache.get(lineage.prevState) ?? sourceGapCache.get(lineage.prevDoc)?.gaps)
+			: undefined;
+		if (lineage && prevGaps) {
+			if (prevGaps.length === 0) {
+				cache.set(state, noGaps);
+				sourceGapCache.set(state.doc, { context, gaps: noGaps });
+				return noGaps;
+			}
+			let firstChange = Infinity;
+			lineage.changes.iterChangedRanges(fromA => { if (fromA < firstChange) firstChange = fromA; });
+			const mapped = prevGaps.map(g => g.to < firstChange ? g : {
+				...g,
+				from: lineage.changes.mapPos(g.from, 1),
+				to: lineage.changes.mapPos(g.to, -1),
+			});
+			cache.set(state, mapped);
+			sourceGapCache.set(state.doc, { context, gaps: mapped });
+			return mapped;
 		}
 	}
-	const mathBodies = gaps.size ? discoverMath(state).filter(math => math.display) : [];
-	// Retained formula source remains editable when an interior delimiter changes paragraph parsing.
-	const result = [...gaps.values()].filter(gap => !mathBodies.some(math =>
-		math.contentFrom <= gap.from && gap.to <= math.contentTo)).sort((a, b) => a.from - b.from);
+	const result = calloutGapsForCards(state, quoteContainers(state));
 	cache.set(state, result);
+	sourceGapCache.set(state.doc, { context, gaps: result });
 	return result;
 }
 
@@ -90,22 +162,58 @@ export function moveAcrossCalloutGap(view: EditorView, forward: boolean): boolea
 	return true;
 }
 
+function calloutGapAtomicRanges(state: EditorState): RangeSet<GapRange> {
+	let cached = atomicCache.get(state);
+	if (!cached) {
+		const gaps = calloutGaps(state);
+		cached = gaps.length ? RangeSet.of(gaps.map(gap => atomic.range(gap.from, gap.to)), true) : RangeSet.empty;
+		atomicCache.set(state, cached);
+	}
+	return cached;
+}
+
+function endpointMayTouchQuote(doc: Text, position: number): boolean {
+	const line = doc.lineAt(Math.max(0, Math.min(position, doc.length)));
+	if (line.text.includes('>')) return true;
+	const minLine = Math.max(1, line.number - 16);
+	for (let n = line.number - 1; n >= minLine; n--) {
+		const prev = doc.line(n).text;
+		if (prev.trim().length === 0) return false;
+		if (prev.includes('>')) return true;
+	}
+	return line.number > 17 && doc.line(minLine).text.trim().length > 0;
+}
+
 export function createCalloutGapProtection(isActive: (view: EditorView) => boolean): Extension {
 	const views = new Set<EditorView>();
 	return [ViewPlugin.fromClass(class {
 		constructor(readonly view: EditorView) { views.add(view); }
 		destroy(): void { views.delete(this.view); }
 	}), EditorView.atomicRanges.of(view => isActive(view)
-		? RangeSet.of(calloutGaps(view.state).map(gap => atomic.range(gap.from, gap.to)), true) : RangeSet.empty),
+		? calloutGapAtomicRanges(view.state) : RangeSet.empty),
 	EditorState.transactionFilter.of(transaction => {
 		if (!(recognizedNormalSelectionTransaction(transaction) || transaction.isUserEvent('move.character') || transaction.isUserEvent('move.line'))) return transaction;
 		const owners = [...views].filter(view => view.state === transaction.startState);
 		if (!owners.length || owners.some(view => !isActive(view) || view.composing) ||
-			transaction.startState.field(compositionStateField, false) || transaction.state.field(compositionStateField, false) ||
-			transaction.newSelection.ranges.length !== 1 || excludedSelectionModeForTransaction(transaction) !== null) return transaction;
+			transaction.startState.field(compositionStateField, false) ||
+			transaction.effects.some(effect => effect.is(compositionStarted)) ||
+			transaction.newSelection.ranges.length !== 1) return transaction;
 		const selection = transaction.newSelection.main;
 		if (selection.from === 0 && selection.to === transaction.newDoc.length) return transaction;
-		const gaps = calloutGaps(transaction.state);
+		if (!hasQuoteMarker(transaction.newDoc)) return transaction;
+		if (!endpointMayTouchQuote(transaction.newDoc, selection.head) &&
+			(selection.empty || !endpointMayTouchQuote(transaction.newDoc, selection.anchor))) {
+			return transaction;
+		}
+		if (excludedSelectionModeForTransaction(transaction) !== null) return transaction;
+		const stateForLookup = !transaction.docChanged && transaction.effects.length === 0
+			? transaction.startState
+			: transaction.state;
+		const cards = quoteContainers(stateForLookup);
+		if (!cards.some(c => (c.from <= selection.anchor && selection.anchor <= c.to) || (c.from <= selection.head && selection.head <= c.to))) {
+			return transaction;
+		}
+		const gaps = calloutGaps(stateForLookup);
 		const normalize = (position: number, bias: -1 | 1): number => {
 			const edge = gaps.find(gap => gap.edge === 'leading' ? gap.from <= position && position < gap.to :
 				gap.edge === 'trailing' && gap.from < position && position <= gap.to);

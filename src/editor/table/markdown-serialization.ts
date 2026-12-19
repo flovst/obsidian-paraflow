@@ -5,7 +5,7 @@ import type { TableCell, TableModel } from './model';
 import {normalizeInlineNodes} from './inline-semantics';
 import {decodeHighlightPrefix,highlightColorPrefix,type HighlightColor} from './highlight';
 import {createWikiAnchor,decodeWikiSource,encodeWikiSource,isWikiAnchor,readWikiAnchor} from './wiki-links';
-import {ident} from 'css-tree';
+import {ident} from 'css-tree/utils';
 
 const gfmParser = parser.configure(GFM);
 const highlightDelimiter={resolve:'PFHighlight',mark:'PFHighlightMark'};

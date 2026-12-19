@@ -37,7 +37,7 @@ export function planCalloutClipboard(state: EditorState, action: 'copy' | 'cut')
 	});
 	if (result.kind !== 'clipboard') return null;
 	if (!result.edit) return { text, transaction: null };
-	validateEditPlan(virtual.doc.toString(), result.edit, {
+	validateEditPlan(virtual.doc, result.edit, {
 		expectedOperation: 'normal-selection', expectedScope: context.editScope,
 		authoritativeProtectedRanges: enumerateListItems(virtual).map((item) => item.prefix.full),
 	});

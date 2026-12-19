@@ -232,7 +232,9 @@ function rangeIndexFor(state: EditorState): StructuredListRangeIndex {
 }
 
 function snapshotRanges(rangeIndex: StructuredListRangeIndex) {
-	return Object.freeze(rangeIndex.protectedRanges.map((range) => Object.freeze({ ...range })));
+	return Object.isFrozen(rangeIndex.protectedRanges)
+		? rangeIndex.protectedRanges
+		: Object.freeze(rangeIndex.protectedRanges.map((range) => Object.freeze({ ...range })));
 }
 
 function destinationRuntime(

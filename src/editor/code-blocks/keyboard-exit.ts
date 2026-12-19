@@ -19,8 +19,17 @@ export function createCodeKeyboardExit(isActive:(view:EditorView)=>boolean):Exte
 			const selection=view.state.selection;
 			if(selection.ranges.length!==1||!selection.main.empty)return;
 			const head=selection.main.head;
-			const block=discoverCodeBlocks(view.state).find(block=>block.closed&&!block.indented&&
-				(block.lines.length ? head>=block.lines.at(-1)!.from&&head<=block.lines.at(-1)!.to : head===codeBodyStart(view.state,block)));
+			const allBlocks = discoverCodeBlocks(view.state);
+			let lo = 0, hi = allBlocks.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (allBlocks[mid]!.from <= head) lo = mid + 1;
+				else hi = mid;
+			}
+			const candidate = lo > 0 ? allBlocks[lo - 1] : undefined;
+			const block = candidate && head <= candidate.to && candidate.closed && !candidate.indented &&
+				(candidate.lines.length ? head >= candidate.lines.at(-1)!.from && head <= candidate.lines.at(-1)!.to : head === codeBodyStart(view.state, candidate))
+				? candidate : undefined;
 			if(!block)return;
 			if(event.key==='ArrowRight'&&head!==(block.lines.at(-1)?.to??codeBodyStart(view.state,block)))return;
 			const caret=view.coordsAtPos(head,selection.main.assoc<0?-1:1),end=view.coordsAtPos(block.lines.at(-1)?.to ?? codeBodyStart(view.state,block),-1);

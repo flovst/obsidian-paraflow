@@ -60,7 +60,7 @@ export class InlineHtmlWidget extends WidgetType {
 		private readonly isOwnerActive: () => boolean, private readonly editLinksOnPlainClick: () => boolean = editLinksByDefault) { super(); }
 
 	eq(other: InlineHtmlWidget): boolean {
-		return this.source === other.source && this.render === other.render && this.from === other.from && this.isOwnerActive === other.isOwnerActive && this.editLinksOnPlainClick === other.editLinksOnPlainClick;
+		return this.source === other.source && this.render === other.render && this.isOwnerActive === other.isOwnerActive && this.editLinksOnPlainClick === other.editLinksOnPlainClick;
 	}
 
 	toDOM(view: EditorView): HTMLElement {
@@ -68,13 +68,19 @@ export class InlineHtmlWidget extends WidgetType {
 		container.className = 'paraflow-inline-html';
 		const disposeRender = this.render(this.source, container, view);
 		const mapping = htmlTextSourceMap(this.source, container.ownerDocument);
+		const currentFrom = (): number => {
+			if (view.dom.contains(container)) {
+				try { return view.posAtDOM(container); } catch { /* detached fallback */ }
+			}
+			return this.from;
+		};
 		const resolve = (node: Node, offset: number): number | null => {
 			const range = container.ownerDocument.createRange();
 			range.selectNodeContents(container);
 			range.setEnd(node, offset);
 			const length = range.toString().length;
 			const sourceOffset = offset === 0 ? mapping[length]?.from : mapping[length - 1]?.to;
-			return sourceOffset === undefined ? null : this.from + sourceOffset;
+			return sourceOffset === undefined ? null : currentFrom() + sourceOffset;
 		};
 		sourcePositions.set(container, resolve);
 		const disposeClick = bindRenderedSourceClick(view, container, (node, offset) => {

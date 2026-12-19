@@ -1,27 +1,72 @@
-import type { EditorState } from '@codemirror/state';
+import type { EditorState, Text } from '@codemirror/state';
 import { decorationsFor, projectionEntries, taskDecorationsFor, type ProjectionEntry } from '../structured-list/projection.js';
 import { Decoration, type DecorationSet } from '@codemirror/view';
 import type { SourceRange } from '../structured-list/model.js';
-import { quoteContainers, type CalloutCard } from './presentation-model.js';
-import { projectQuoteContent, quotePrefix } from './projection.js';
+import { quoteContainerDelta, quoteContainers, type CalloutCard } from './presentation-model.js';
+import { getCalloutLineage, projectQuoteContent, quotePrefix } from './projection.js';
+import { containerBodyContext, sameContainerBody } from './source-context.js';
 import { discoverMath } from '../math/syntax.js';
 import { mapListBlankRuns } from '../structured-list/blank-runs.js';
 
 interface ListContext {
 	readonly byCard: Map<CalloutCard, readonly ProjectionEntry[]>;
 	displayMath?: readonly SourceRange[];
+	allEntries?: readonly ProjectionEntry[];
 }
 const cache = new WeakMap<EditorState, ListContext>();
+const sourceEntriesCache = new WeakMap<Text, { bodyCtx: ReturnType<typeof containerBodyContext>; allEntries: readonly ProjectionEntry[] }>();
+const virtualEntriesCache = new WeakMap<EditorState, { nestedKey: string; entries: readonly ProjectionEntry[] }>();
+
+function shiftRange(range: SourceRange, delta: number): SourceRange {
+	return delta === 0 ? range : { from: range.from + delta, to: range.to + delta };
+}
+
+function shiftProjectionEntry(entry: ProjectionEntry, delta: number): ProjectionEntry {
+	if (delta === 0) return entry;
+	return {
+		...entry,
+		blankRuns: entry.blankRuns && mapListBlankRuns(entry.blankRuns, at => at + delta),
+		item: shiftRange(entry.item, delta),
+		prefix: shiftRange(entry.prefix, delta),
+		replacement: shiftRange(entry.replacement, delta),
+		collapsedSeparator: entry.collapsedSeparator ? shiftRange(entry.collapsedSeparator, delta) : null,
+		taskToken: entry.taskToken ? shiftRange(entry.taskToken, delta) : null,
+		ownedLines: entry.ownedLines.map(line => ({
+			...line,
+			range: shiftRange(line.range, delta),
+			prefix: shiftRange(line.prefix, delta),
+			...(line.listExitGaps ? { listExitGaps: { ...line.listExitGaps, separators: line.listExitGaps.separators.map(at => at + delta) } } : {}),
+		})),
+	};
+}
 
 function entriesForCard(state: EditorState, card: CalloutCard, context: ListContext): readonly ProjectionEntry[] {
 	const first = card.kind === 'callout' ? card.headerTo + 1 : card.from;
 	const content = projectQuoteContent(state, first, card.to, card.depth);
 	if (!content) return [];
+	let nestedLines: Set<number> | null = null;
+	let nestedKey = '';
+	for (const line of content.lines) {
+		if (quotePrefix(state.doc.lineAt(line.from).text, card.depth + 1) !== null) {
+			(nestedLines ??= new Set()).add(line.virtualFrom);
+			nestedKey += `${line.virtualFrom},`;
+		}
+	}
+	let virtualCached = virtualEntriesCache.get(content.state);
+	if (!virtualCached || virtualCached.nestedKey !== nestedKey) {
+		const excluded = nestedLines;
+		const entries = projectionEntries(
+			content.state,
+			undefined,
+			excluded ? (lineFrom => !excluded.has(lineFrom)) : undefined,
+		);
+		virtualCached = { nestedKey, entries };
+		virtualEntriesCache.set(content.state, virtualCached);
+	}
+	const entries = virtualCached.entries;
+	if (!entries.length) return [];
 	const mapRange = (range: SourceRange): SourceRange => ({ from: content.toSource(range.from), to: content.toSource(range.to) });
 	const physicalRange = (range: SourceRange): SourceRange => ({ ...mapRange(range), from: state.doc.lineAt(content.toSource(range.from)).from });
-	const entries = projectionEntries(content.state, undefined, lineFrom =>
-		quotePrefix(state.doc.lineAt(content.toSource(lineFrom)).text, card.depth + 1) === null);
-	if (!entries.length) return [];
 	// All cards in this state share one outer discovery and one line-boundary conversion.
 	const math = context.displayMath ??= discoverMath(state).filter(expression => expression.display)
 		.map(expression => ({ from: state.doc.lineAt(expression.from).from, to: expression.to }));
@@ -41,14 +86,69 @@ function entriesForCard(state: EditorState, card: CalloutCard, context: ListCont
 	}));
 }
 
-export function calloutListEntries(state: EditorState, cards: readonly CalloutCard[] = quoteContainers(state)): readonly ProjectionEntry[] {
+export function calloutListEntries(state: EditorState, cards?: readonly CalloutCard[]): readonly ProjectionEntry[] {
+	const allCards = quoteContainers(state);
+	const isFullQuery = cards === undefined || cards === allCards;
+	const targetCards = cards ?? allCards;
+	if (targetCards.length === 0) return [];
 	let context = cache.get(state);
 	if (!context) {
 		context = { byCard: new Map() };
 		cache.set(state, context);
 	}
+	if (isFullQuery && context.allEntries) return context.allEntries;
+	const bodyCtx = isFullQuery ? containerBodyContext(state) : undefined;
+	if (isFullQuery && bodyCtx) {
+		const shared = sourceEntriesCache.get(state.doc);
+		if (shared && sameContainerBody(shared.bodyCtx, bodyCtx)) {
+			context.allEntries = shared.allEntries;
+			return shared.allEntries;
+		}
+		const lineage = getCalloutLineage(state.doc);
+		const prevEntries = lineage
+			? (cache.get(lineage.prevState)?.allEntries ?? sourceEntriesCache.get(lineage.prevDoc)?.allEntries)
+			: undefined;
+		if (lineage && prevEntries) {
+			const deltaInfo = quoteContainerDelta(state);
+			const shift = state.doc.length - lineage.prevDoc.length;
+			let firstChange = Infinity;
+			lineage.changes.iterChangedRanges(fromA => { if (fromA < firstChange) firstChange = fromA; });
+			if (deltaInfo.kind === 'outside-shift') {
+				const mapped = prevEntries.length === 0
+					? prevEntries
+					: prevEntries.map(e => e.item.to < firstChange ? e : shiftProjectionEntry(e, shift));
+				context.allEntries = mapped;
+				sourceEntriesCache.set(state.doc, { bodyCtx, allEntries: mapped });
+				return mapped;
+			}
+			if (deltaInfo.kind === 'interior-body') {
+				const oldDirtyFrom = deltaInfo.dirtyFrom;
+				const oldDirtyTo = deltaInfo.dirtyTo - shift;
+				const before: ProjectionEntry[] = [];
+				const after: ProjectionEntry[] = [];
+				for (const e of prevEntries) {
+					if (e.item.to < oldDirtyFrom) before.push(e);
+					else if (e.prefix.from > oldDirtyTo) after.push(shiftProjectionEntry(e, shift));
+				}
+				const ctx = context;
+				const dirtyCards = allCards.filter(c => c.from >= deltaInfo.dirtyFrom && c.to <= deltaInfo.dirtyTo);
+				const middle = dirtyCards.flatMap(card => {
+					let entries = ctx.byCard.get(card);
+					if (!entries) {
+						entries = entriesForCard(state, card, ctx);
+						ctx.byCard.set(card, entries);
+					}
+					return entries;
+				});
+				const combined = [...before, ...middle, ...after];
+				context.allEntries = combined;
+				sourceEntriesCache.set(state.doc, { bodyCtx, allEntries: combined });
+				return combined;
+			}
+		}
+	}
 	const { byCard } = context;
-	return cards.flatMap(card => {
+	const computed = targetCards.flatMap(card => {
 		let entries = byCard.get(card);
 		if (!entries) {
 			entries = entriesForCard(state, card, context);
@@ -56,6 +156,11 @@ export function calloutListEntries(state: EditorState, cards: readonly CalloutCa
 		}
 		return entries;
 	});
+	if (isFullQuery && bodyCtx) {
+		context.allEntries = computed;
+		sourceEntriesCache.set(state.doc, { bodyCtx, allEntries: computed });
+	}
+	return computed;
 }
 
 /** Only container indentation is removed here; marker and task rendering are shared. */

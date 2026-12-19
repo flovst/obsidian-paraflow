@@ -12,6 +12,7 @@ import { discoverMath } from './math/syntax.js';
 import { mathBlockEdit } from './math/operations.js';
 import { compositionStateField, selectionModeAnnotation } from './runtime/input-state.js';
 import { detailsContainers } from './rendered-blocks/details-source.js';
+import { markdownText } from './runtime/source-markdown.js';
 import { documentBodyStart } from './runtime/virtual-tail.js';
 import type { RegisterBlockMoveScope } from './block-move-scope.js';
 
@@ -60,7 +61,7 @@ function movementScope(state: EditorState, range: Unit, direction: -1 | 1): Move
 	}
 	const blocks = discoverParagraphAuthority(state).blocks;
 	if (blocks.some(block => block.kind === 'table' && contains(block, range))) return { units: [], delegated: true };
-	const source = state.sliceDoc(), details = detailsContainers(source);
+	const source = markdownText(state.doc), details = detailsContainers(source);
 	const enclosing = details.filter(block => contains(block, range) && !contains(range, block))
 		.sort((a, b) => a.to - a.from - (b.to - b.from))[0];
 	if (enclosing && (range.from < enclosing.bodyFrom || range.to >= enclosing.bodyTo)) return { units: [] };

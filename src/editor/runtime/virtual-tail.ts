@@ -1,4 +1,5 @@
 import { createDetachedEl } from '../../dom';
+import { syntaxTree } from '@codemirror/language';
 import {EditorSelection, EditorState, Facet, Prec, StateEffect, StateField, Transaction, type Extension, type Text, type TransactionSpec} from '@codemirror/state';
 import {Decoration, EditorView, ViewPlugin, WidgetType, getDrawSelectionConfig} from '@codemirror/view';
 import {invertedEffects, isolateHistory} from '@codemirror/commands';
@@ -12,6 +13,7 @@ import {normalizeParagraphSelectionEndpoint} from '../paragraph/selection-protec
 import {paragraphBoundaryTag} from '../paragraph/model';
 import {quoteContainers,calloutTitleBlock} from '../callout/presentation-model';
 import {documentBodyStart} from './document-body-start';
+import {isSingleLineBlockStructureStable} from './source-markdown';
 export {documentBodyStart} from './document-body-start';
 
 export interface VirtualTail {
@@ -47,6 +49,29 @@ export const virtualTailState = StateField.define<VirtualTail|null>({
 /** An edge range paints its head here, but retains ordinary source replacement semantics. */
 export function isVirtualEdgeActive(state:EditorState):boolean {return !!state.field(virtualTailState,false);}
 export function isVirtualTailActive(state:EditorState):boolean {return state.selection.main.empty&&isVirtualEdgeActive(state);}
+/** Evaluate post-transaction virtual-tail activity without forcing premature `tr.state` materialization. */
+export function willVirtualTailBeActive(tr:Transaction):boolean {
+	if(!tr.newSelection.main.empty)return false;
+	const before=tr.startState.field(virtualTailState,false)??null;
+	let hasEffect=false;
+	let latestSet:VirtualTail|null|undefined;
+	let replayTail:VirtualTail|null|undefined;
+	for(let i=0;i<tr.effects.length;i++){
+		const effect=tr.effects[i]!;
+		if(effect.is(setVirtualTail)){hasEffect=true;latestSet=effect.value;}
+		else if(effect.is(restoreVirtualTail)&&replayTail===undefined){hasEffect=true;replayTail=effect.value.tail;}
+	}
+	if(!before&&!hasEffect)return false;
+	const readOnly=tr.reconfigured?tr.state.readOnly:tr.startState.readOnly;
+	if(readOnly)return false;
+	if(latestSet!==undefined)return latestSet!==null;
+	if(replayTail!==undefined)return replayTail!==null;
+	if(!before||tr.docChanged)return false;
+	const edgePos=before.side==='before'?documentBodyStart(tr.startState):tr.newDoc.length;
+	if(tr.newSelection.main.head===edgePos)return true;
+	if(tr.selection&&!tr.newSelection.eq(tr.startState.selection))return false;
+	return true;
+}
 
 function terminalNewlineStart(state:EditorState):number {
 	let end=state.doc.length;
@@ -61,9 +86,19 @@ function existingTrailingParagraph(state:EditorState):boolean {
 		(getParagraphProjectionState(state)?.rangeIndex.editableAnchors.includes(state.doc.length)??false);
 }
 
+const unclosedEofFenceByDoc = new WeakMap<Text, boolean>();
+
+function hasUnclosedEofCodeFence(doc: Text): boolean {
+	const cached = unclosedEofFenceByDoc.get(doc);
+	if (cached !== undefined) return cached;
+	const found = codeBlocksIn(doc).some(block => !block.indented && !block.closed && block.to === doc.length);
+	unclosedEofFenceByDoc.set(doc, found);
+	return found;
+}
+
 /** Only root separator rows belong to the tail; block-internal blanks remain source. */
 export function documentContentEnd(state:EditorState):number {
-	if(codeBlocksIn(state.doc).some(block=>!block.indented&&!block.closed&&block.to===state.doc.length)&&!state.facet(codeDraft)?.typed)return state.doc.length;
+	if(hasUnclosedEofCodeFence(state.doc)&&!state.facet(codeDraft)?.typed)return state.doc.length;
 	const length=state.doc.length,newlines=length-terminalNewlineStart(state);
 	if(newlines===length)return length;
 	// Earlier pairs are real empty paragraphs. The final gap also owns its odd folded LF.
@@ -72,7 +107,13 @@ export function documentContentEnd(state:EditorState):number {
 	return anchors?.at(-1)??from;
 }
 
-export function documentContentStart(state:EditorState):number {const start=documentBodyStart(state);return start+(state.sliceDoc(start).match(/^[ \t]*\n(?:[ \t]*\n)*/u)?.[0].length??0);}
+export function documentContentStart(state: EditorState): number {
+	let start = documentBodyStart(state);
+	for (let length = firstBlankRowLength(state.doc, start); length; length = firstBlankRowLength(state.doc, start)) {
+		start += length;
+	}
+	return start;
+}
 function firstBlankRowLength(doc:Text,from=0):number {const line=doc.lineAt(from);return /^[ \t]*$/u.test(line.text)&&line.number<doc.lines?line.to+1-from:0;}
 function edgePosition(state:EditorState,tail:VirtualTail):number {return tail.side==='before'?documentBodyStart(state):state.doc.length;}
 
@@ -127,8 +168,8 @@ class TailWidget extends WidgetType {
 const activateTail=StateEffect.define<boolean>();
 const tailEnabled=StateField.define({create:()=>false,update:(value,tr)=>tr.effects.find(effect=>effect.is(activateTail))?.value??value});
 const disabledPointerEndpoint=EditorState.transactionFilter.of(tr=>{
-	if(!tr.startState.field(tailEnabled)||entryEnabled(tr.state,'pointer')||tr.docChanged||!tr.selection||
-		!tr.isUserEvent('select.pointer')||tr.newSelection.ranges.length!==1)return tr;
+	if(tr.docChanged||!tr.selection||!tr.isUserEvent('select.pointer')||tr.newSelection.ranges.length!==1||
+		!tr.startState.field(tailEnabled)||entryEnabled(tr.reconfigured?tr.state:tr.startState,'pointer'))return tr;
 	if(existingTrailingParagraph(tr.state))return tr;
 	const end=documentContentEnd(tr.state),range=tr.newSelection.main;
 	if(range.head<=end)return tr;
@@ -139,17 +180,22 @@ const disabledPointerEndpoint=EditorState.transactionFilter.of(tr=>{
 });
 const endpointSelection=EditorState.transactionExtender.of(tr=>{
 	const history=tr.isUserEvent('undo')||tr.isUserEvent('redo');
-	if(tr.docChanged&&!history||tr.isUserEvent('input')||tr.state.readOnly||tr.effects.some(effect=>effect.is(setVirtualTail)))return null;
+	if((tr.docChanged&&!history)||tr.isUserEvent('input'))return null;
 	const activated=tr.effects.find(effect=>effect.is(activateTail))?.value;
-	if(!(activated??tr.startState.field(tailEnabled))||!tr.selection&&!activated)return null;
+	if(!(activated??tr.startState.field(tailEnabled))||(!tr.selection&&!activated))return null;
+	if((!tr.reconfigured&&tr.startState.readOnly)||tr.effects.some(effect=>effect.is(setVirtualTail)))return null;
+	const facetState=tr.reconfigured?tr.state:tr.startState;
 	// Native mouse selection is followed by unannotated DOM selection echoes.
 	// Only explicit navigation may create an edge; history/mode restore retains
 	// its own source endpoint without classifying a programmatic update as a key.
 	const input=tr.isUserEvent('select.pointer')?'pointer':tr.isUserEvent('move')||tr.isUserEvent('select')?'keyboard':undefined;
-	if(input?!entryEnabled(tr.state,input):!history&&!activated)return null;
-	if(!input&&!entryEnabled(tr.state,'keyboard')&&!entryEnabled(tr.state,'pointer'))return null;
+	if(input?!entryEnabled(facetState,input):!history&&!activated)return null;
+	if(!input&&!entryEnabled(facetState,'keyboard')&&!entryEnabled(facetState,'pointer'))return null;
 	const selection=tr.newSelection;
 	if(selection.ranges.length!==1)return null;
+	if(selection.main.empty&&selection.main.head!==tr.newDoc.length)return null;
+	if(!selection.main.empty&&selection.main.head!==tr.newDoc.length&&!tr.docChanged&&selection.main.head!==documentBodyStart(tr.startState))return null;
+	if(tr.reconfigured&&tr.state.readOnly)return null;
 	if(!selection.main.empty&&selection.main.head===documentBodyStart(tr.state)&&documentContentStart(tr.state)>documentBodyStart(tr.state))
 		return {effects:setVirtualTail.of({side:'before',input,returnTo:tr.startState.selection.main.head})};
 	if(selection.main.head!==tr.newDoc.length)return null;
@@ -159,21 +205,141 @@ const endpointSelection=EditorState.transactionExtender.of(tr=>{
 	// Source history carries a source caret, so LP must reclaim its replaced EOF destination.
 	return {effects:setVirtualTail.of({side:'after',input,returnTo:Math.min(tr.startState.selection.main.head,end)})};
 });
+interface TailDecoMeta {
+	readonly bodyStart: number;
+	readonly headGapLen: number;
+	readonly tailGapLen: number;
+	readonly existing: boolean;
+	readonly edgeMode: 'none' | 'before' | 'after';
+	readonly blinkRate: number;
+	readonly beforeTag: string;
+	readonly afterTag: string;
+	readonly firstBlockTo: number;
+	readonly partialAuthorityEnd: number;
+	readonly safeTailFrom: number;
+	readonly safeAfterHeadPos: number;
+	readonly line2SetextCandidate: boolean;
+	readonly unclosedEofFence: boolean;
+}
+const tailDecoMeta = new WeakMap<object, TailDecoMeta>();
+const TAIL_FAST_SENSITIVE_WINDOW_RE = /[`~<>|[\]]/u;
+const TAIL_PLAIN_FIRST_LINE_RE = /^[a-zA-Z0-9\p{L}]/u;
+const TAIL_ORDERED_LIST_FIRST_LINE_RE = /^\d{1,9}[.)](?:[ \t]|$)/u;
+const TAIL_LINE2_SETEXT_OR_TABLE_RE = /^[ \t]*(?:[-=]+[ \t]*|\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*)$/u;
+const TAIL_SAFE_HEAD_EDITABLE_LINE_RE = /^(?:#{1,6}[ \t]+\S|[a-zA-Z\p{Script=Han}])/u;
+
+function isPlainFirstParagraphLine(text: string): boolean {
+	return TAIL_PLAIN_FIRST_LINE_RE.test(text) &&
+		!TAIL_ORDERED_LIST_FIRST_LINE_RE.test(text) &&
+		!text.includes('|') && !text.includes('$$') && !text.includes('%%') && !text.includes('<!--');
+}
+
+function countQuoteMarkers(text: string): number {
+	let n = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 62) n++;
+	return n;
+}
+
 const tailDecoration=StateField.define({
 	create:()=>Decoration.none,
-	update(_value,tr){
-		if(!tr.state.field(tailEnabled)||!tr.newDoc.length)return Decoration.none;
-		const end=tr.newDoc.length,contentEnd=documentContentEnd(tr.state),start=documentContentStart(tr.state),edge=tr.state.field(virtualTailState);
-		const blocks=getParagraphProjectionState(tr.state)?.authority.blocks;
-		const codes=codeBlocksIn(tr.newDoc),beforeTag=codes.some(block=>block.from===start)?'code-block':paragraphBoundaryTag(blocks?.[0]),afterTag=codes.some(block=>block.to===contentEnd)?'code-block':paragraphBoundaryTag(blocks?.at(-1));
+	update(prev,tr){
+		const isTailEnabled=tr.state.field(tailEnabled);
+		if(!isTailEnabled||!tr.newDoc.length)return Decoration.none;
+		const edge=tr.state.field(virtualTailState);
+		const blinkRate=getDrawSelectionConfig(tr.state).cursorBlinkRate!;
+		if(!tr.docChanged&&!tr.reconfigured&&isTailEnabled===tr.startState.field(tailEnabled)&&edge===tr.startState.field(virtualTailState)){
+			return prev;
+		}
+		const edgeMode:'none'|'before'|'after'=!edge?'none':edge.side==='before'?'before':'after';
+		const prevMeta=prev!==Decoration.none?tailDecoMeta.get(prev):undefined;
+		if(prevMeta&&tr.docChanged&&!tr.reconfigured&&
+			isTailEnabled===tr.startState.field(tailEnabled)&&
+			prevMeta.edgeMode===edgeMode&&prevMeta.blinkRate===blinkRate){
+			let count=0,fromA=0,toA=0,fromB=0,toB=0;
+			tr.changes.iterChangedRanges((fA,tA,fB,tB)=>{count++;fromA=fA;toA=tA;fromB=fB;toB=tB;});
+			// When authority is only partially parsed (e.g. JSDOM viewport 0..1.1KB), edits strictly past
+			// `partialAuthorityEnd` and before `safeTailFrom` (near actual EOF) cannot change either `afterTag` or `contentEnd`!
+			if(count===1&&toA<prevMeta.safeTailFrom&&(prevMeta.partialAuthorityEnd<0||fromA>prevMeta.partialAuthorityEnd)){
+				const oldLine=tr.startState.doc.lineAt(fromA),newLine=tr.newDoc.lineAt(fromB);
+				if(toA<=oldLine.to&&toB<=newLine.to&&
+					(/\S/u.test(oldLine.text))===(/\S/u.test(newLine.text))&&
+					countQuoteMarkers(oldLine.text)===countQuoteMarkers(newLine.text)){
+					const oldWin=tr.startState.doc.sliceString(Math.max(oldLine.from,fromA-3),Math.min(oldLine.to,toA+3));
+					const newWin=tr.newDoc.sliceString(Math.max(newLine.from,fromB-3),Math.min(newLine.to,toB+3));
+					if(!TAIL_FAST_SENSITIVE_WINDOW_RE.test(oldWin)&&!TAIL_FAST_SENSITIVE_WINDOW_RE.test(newWin)&&
+						isSingleLineBlockStructureStable(tr.startState.doc,tr.newDoc,fromA,toA,fromB,toB)){
+						const afterFirstBlock=fromA>prevMeta.firstBlockTo;
+						const safeFirstParagraph=!afterFirstBlock&&
+							prevMeta.bodyStart===0&&prevMeta.headGapLen===0&&prevMeta.beforeTag!=='code-block'&&
+							oldLine.number===1&&!prevMeta.line2SetextCandidate&&
+							isPlainFirstParagraphLine(oldLine.text)&&isPlainFirstParagraphLine(newLine.text);
+						if(afterFirstBlock||safeFirstParagraph){
+							unclosedEofFenceByDoc.set(tr.newDoc,prevMeta.unclosedEofFence);
+							const delta=toB-toA;
+							const mapped=prev.map(tr.changes);
+							tailDecoMeta.set(mapped,{
+								...prevMeta,
+								firstBlockTo:afterFirstBlock?prevMeta.firstBlockTo:prevMeta.firstBlockTo+delta,
+								partialAuthorityEnd:prevMeta.partialAuthorityEnd<0?-1:(prevMeta.partialAuthorityEnd<fromA?prevMeta.partialAuthorityEnd:prevMeta.partialAuthorityEnd+delta),
+								safeTailFrom:prevMeta.safeTailFrom+delta,
+								safeAfterHeadPos:prevMeta.safeAfterHeadPos<0?-1:(afterFirstBlock?prevMeta.safeAfterHeadPos:prevMeta.safeAfterHeadPos+delta),
+							});
+							return mapped;
+						}
+					}
+				}
+			}
+		}
+		const codes=codeBlocksIn(tr.newDoc);
+		const unclosedEofFence=codes.some(block=>!block.indented&&!block.closed&&block.to===tr.newDoc.length);
+		unclosedEofFenceByDoc.set(tr.newDoc,unclosedEofFence);
+		const end=tr.newDoc.length,contentEnd=documentContentEnd(tr.state),start=documentContentStart(tr.state);
+		const authority=getParagraphProjectionState(tr.state)?.authority;
+		const blocks=authority?.blocks;
+		const beforeTag=codes.some(block=>block.from===start)?'code-block':paragraphBoundaryTag(blocks?.[0]),afterTag=codes.some(block=>block.to===contentEnd)?'code-block':paragraphBoundaryTag(blocks?.at(-1));
 		const existing=existingTrailingParagraph(tr.state);
-		const ranges=!existing&&contentEnd<end?[Decoration.replace({block:true,inclusiveStart:false,inclusiveEnd:false}).range(contentEnd,end)]:[];
 		const bodyStart=documentBodyStart(tr.state);
-		if(edge?.side==='before'&&start>bodyStart)ranges.push(Decoration.replace({block:true,inclusiveStart:false,inclusiveEnd:false}).range(bodyStart,start));
+		const tailGapLen=!existing&&contentEnd<end?end-contentEnd:0;
+		const headGapLen=edgeMode==='before'&&start>bodyStart?start-bodyStart:0;
+		const firstBlock=blocks?.[0];
+		const lastBlock=blocks?.at(-1);
+		const lastCode=codes.at(-1);
+		const firstCode=codes[0];
+		const firstBlockTo=Math.max(bodyStart+headGapLen,firstBlock?.to??tr.newDoc.lineAt(Math.min(end,start)).to,firstCode?.from===start?firstCode.to:0)+2;
+		const authorityComplete=authority?authority.complete:true;
+		const partialAuthorityEnd=!authorityComplete?(lastBlock?lastBlock.to+2:firstBlockTo):-1;
+		const lastEndStart=Math.min(
+			contentEnd,
+			authorityComplete&&lastBlock?lastBlock.from:contentEnd,
+			lastCode&&lastCode.to>=contentEnd?lastCode.from:contentEnd,
+			tr.newDoc.line(Math.max(1,tr.newDoc.lines-2)).from,
+		);
+		const safeTailFrom=Math.max(0,lastEndStart-2);
+		const startLine=tr.newDoc.lineAt(Math.min(end,start));
+		const safeAfterHeadPos=!codes.some(c=>c.from<=startLine.from&&startLine.from<=c.to)&&
+			TAIL_SAFE_HEAD_EDITABLE_LINE_RE.test(startLine.text)&&
+			!startLine.text.includes('|')&&!startLine.text.includes('$$')&&!startLine.text.includes('%%')&&!startLine.text.includes('<!--')
+			?startLine.to:-1;
+		const line2SetextCandidate=tr.newDoc.lines>=2&&TAIL_LINE2_SETEXT_OR_TABLE_RE.test(tr.newDoc.line(2).text);
+		const nextMeta:TailDecoMeta={bodyStart,headGapLen,tailGapLen,existing,edgeMode,blinkRate,beforeTag,afterTag,firstBlockTo,partialAuthorityEnd,safeTailFrom,safeAfterHeadPos,line2SetextCandidate,unclosedEofFence};
+		if(prevMeta&&tr.docChanged&&
+			prevMeta.bodyStart===bodyStart&&prevMeta.headGapLen===headGapLen&&prevMeta.tailGapLen===tailGapLen&&
+			prevMeta.existing===existing&&prevMeta.edgeMode===edgeMode&&prevMeta.blinkRate===blinkRate&&
+			prevMeta.beforeTag===beforeTag&&prevMeta.afterTag===afterTag&&
+			!tr.changes.touchesRange(0,bodyStart+headGapLen)&&
+			!tr.changes.touchesRange(tr.startState.doc.length-tailGapLen,tr.startState.doc.length)){
+			const mapped=prev.map(tr.changes);
+			tailDecoMeta.set(mapped,nextMeta);
+			return mapped;
+		}
+		const ranges=tailGapLen>0?[Decoration.replace({block:true,inclusiveStart:false,inclusiveEnd:false}).range(contentEnd,end)]:[];
+		if(headGapLen>0)ranges.push(Decoration.replace({block:true,inclusiveStart:false,inclusiveEnd:false}).range(bodyStart,start));
 		// Block endings at EOF use side 1; the outside paragraph follows those surfaces.
-		if(!existing)ranges.push(Decoration.widget({widget:new TailWidget(!!edge&&edge.side!=='before',getDrawSelectionConfig(tr.state).cursorBlinkRate!,'after',afterTag),block:true,side:2}).range(end));
-		ranges.push(Decoration.widget({widget:new TailWidget(edge?.side==='before',getDrawSelectionConfig(tr.state).cursorBlinkRate!,'before',beforeTag),block:true,side:-2}).range(bodyStart));
-		return Decoration.set(ranges,true);
+		if(!existing)ranges.push(Decoration.widget({widget:new TailWidget(edgeMode==='after',blinkRate,'after',afterTag),block:true,side:2}).range(end));
+		ranges.push(Decoration.widget({widget:new TailWidget(edgeMode==='before',blinkRate,'before',beforeTag),block:true,side:-2}).range(bodyStart));
+		const built=Decoration.set(ranges,true);
+		tailDecoMeta.set(built,nextMeta);
+		return built;
 	},
 	provide:field=>EditorView.decorations.from(field),
 });
@@ -189,8 +355,9 @@ const tailInput=Prec.highest(EditorState.transactionFilter.of(tr=>{
 }));
 const edgePointerSelection=Prec.highest(EditorState.transactionFilter.of(tr=>{
 	const side=tr.startState.field(edgePointer);
-	if(!side||!entryEnabled(tr.state,'pointer')||tr.docChanged||!tr.selection||!tr.isUserEvent('select.pointer')||tr.newSelection.ranges.length!==1)return tr;
-	const head=side==='before'?documentBodyStart(tr.state):tr.newDoc.length;
+	if(!side||tr.docChanged||!tr.selection||!tr.isUserEvent('select.pointer')||tr.newSelection.ranges.length!==1||
+		!entryEnabled(tr.reconfigured?tr.state:tr.startState,'pointer'))return tr;
+	const head=side==='before'?documentBodyStart(tr.reconfigured?tr.state:tr.startState):tr.newDoc.length;
 	return [tr,{selection:EditorSelection.single(tr.newSelection.main.empty?head:tr.newSelection.main.anchor,head),effects:setVirtualTail.of({side,input:'pointer',returnTo:tr.startState.field(virtualTailState)?.returnTo??tr.startState.selection.main.head}),sequential:true}];
 }));
 const prepareTailComposition=StateEffect.define<boolean>();
@@ -220,7 +387,7 @@ function commitCompositionHead(view:EditorView):void {
 	if(prefix<=1)return;
 	const inserted=view.state.doc.length-session.doc.length;
 	// The deferred native commit may already have been undone.
-	if(inserted<1||view.state.sliceDoc(0,session.from)!==session.doc.sliceString(0,session.from)||view.state.sliceDoc(session.from+inserted)!==session.doc.sliceString(session.from))return;
+	if(inserted<1||session.from+inserted>view.state.doc.length||!view.state.doc.eq(session.doc.replace(session.from,session.from,view.state.doc.slice(session.from,session.from+inserted))))return;
 	const from=session.from+inserted+prefix-1;
 	view.dispatch({changes:{from:from-(prefix-1),to:from},userEvent:'input.type.compose'});
 }
@@ -251,11 +418,11 @@ const compositionTailInput=Prec.highest(EditorView.domEventHandlers({composition
 		if(!view.plugin(tailView)||view.compositionStarted)return;
 		const {doc,tail,appendOnly,from,beforeInsert}=session;
 		if(tail.side==='before'){
-			if(view.state.doc.toString()!==doc.sliceString(0,from)+beforeInsert+doc.sliceString(from))return;
+			if(!view.state.doc.eq(doc.replace(from,from,view.state.toText(beforeInsert))))return;
 			view.dispatch({changes:{from,to:from+beforeInsert.length},selection:{anchor:from},effects:[setVirtualTail.of(tail),prepareTailComposition.of(false)],annotations:Transaction.addToHistory.of(false)});return;
 		}
-		const expected=doc.sliceString(0,from)+(from?'\n\n':'')+'\n\n';
-		if(view.state.doc.toString()!==expected)return;
+		const expectedSuffix=(from?'\n\n':'')+'\n\n';
+		if(!view.state.doc.eq(doc.replace(from,doc.length,view.state.toText(expectedSuffix))))return;
 		view.dispatch({changes:appendOnly?{from:doc.length,to:view.state.doc.length}:{from,to:view.state.doc.length,insert:doc.sliceString(from)},selection:{anchor:doc.length},effects:[setVirtualTail.of(tail),prepareTailComposition.of(false)],annotations:Transaction.addToHistory.of(false)});
 	});
 	return false;
@@ -263,13 +430,17 @@ const compositionTailInput=Prec.highest(EditorView.domEventHandlers({composition
 
 const tailHistory=invertedEffects.of(tr=>{
 	if(!tr.docChanged)return [];
-	const before=tr.startState.field(virtualTailState,false)??null,after=tr.state.field(virtualTailState,false)??null;
+	const before=tr.startState.field(virtualTailState,false)??null;
+	if(!before&&!tr.effects.some(effect=>effect.is(setVirtualTail)||effect.is(restoreVirtualTail)))return [];
+	const after=tr.state.field(virtualTailState,false)??null;
 	return before||after?[restoreVirtualTail.of({tail:before,anchor:before?.side==='before'?documentBodyStart(tr.startState):tr.startState.doc.length})]:[];
 });
 
 const tailView=ViewPlugin.define(view=>{
 	let destroyed=false;
 	let pending=false;
+	let edgeBoundCache:{doc:Text;tree:unknown;beforeMax:number|null;afterMin:number|null}|null=null;
+	const styledCarriers=new Set<HTMLElement>();
 	const refresh=()=>{if(pending||view.state.field(tailEnabled)===enabled(view))return;pending=true;queueMicrotask(()=>{pending=false;if(!destroyed)view.dispatch({effects:activateTail.of(enabled(view)),annotations:Transaction.addToHistory.of(false)});});};
 	refresh();
 	const leave=(extend:boolean)=>{const tail=view.state.field(virtualTailState)!;view.dispatch({selection:extend?{anchor:view.state.selection.main.anchor,head:tail.returnTo}:{anchor:tail.returnTo},effects:setVirtualTail.of(null),userEvent:'move.line',scrollIntoView:true});};
@@ -291,6 +462,14 @@ const tailView=ViewPlugin.define(view=>{
 			if(!entryEnabled(view.state,'keyboard'))return;
 			if(!['ArrowDown','ArrowRight','ArrowUp','ArrowLeft'].includes(event.key))return;
 			const before=event.key==='ArrowUp'||event.key==='ArrowLeft',head=selection.main.head;
+			const meta=tailDecoMeta.get(view.state.field(tailDecoration));
+			if(before&&meta&&meta.safeAfterHeadPos>=0&&head>meta.safeAfterHeadPos)return;
+			const currentTree=syntaxTree(view.state);
+			if(!edgeBoundCache||edgeBoundCache.doc!==view.state.doc||edgeBoundCache.tree!==currentTree){
+				edgeBoundCache={doc:view.state.doc,tree:currentTree,beforeMax:null,afterMin:null};
+			}
+			if(before&&edgeBoundCache.beforeMax!==null&&head>edgeBoundCache.beforeMax)return;
+			if(!before&&edgeBoundCache.afterMin!==null&&head<edgeBoundCache.afterMin)return;
 			const boundary=before?documentContentStart(view.state):documentContentEnd(view.state);
 			const boundaryLine=view.state.doc.lineAt(boundary);
 			const quote=before&&boundaryLine.text.includes('>')?quoteContainers(view.state).find(card=>card.from===boundary&&card.depth===1):undefined;
@@ -299,11 +478,16 @@ const tailView=ViewPlugin.define(view=>{
 			const quoteStart=quote?.kind==='callout'?calloutTitleBlock(view.state,quote)?.positions[0]:
 				firstText!==undefined&&view.state.doc.lineAt(firstText).from===quote?.from?firstText:undefined;
 			let endpoint=quoteStart??normalizeParagraphSelectionEndpoint(view.state,boundary,before?1:-1);
+			if(before){
+				// Leave a generous 128-char / full-line margin so near-BOF keys always run exact checks.
+				edgeBoundCache.beforeMax=view.state.doc.lineAt(Math.min(view.state.doc.length,endpoint)).to+128;
+			}
 			if(!before) {
 				const possibleSetext=/[=-][ \t]*$/u.test(boundaryLine.text);
 				// A Setext suffix can move the edge back one source row. Other hidden
 				// code/math/container boundaries have already been normalized above.
 				const earliest=possibleSetext&&boundaryLine.number>1?Math.min(endpoint,boundaryLine.from-1):endpoint;
+				edgeBoundCache.afterMin=Math.max(0,view.state.doc.lineAt(earliest).from-128);
 				if(event.key==='ArrowRight'?head<earliest:view.state.doc.lineAt(head).number<view.state.doc.lineAt(earliest).number)return;
 				if(possibleSetext) {
 					const setext=discoverSetextHeadings(view.state).find(heading=>heading.to===boundary);
@@ -325,28 +509,43 @@ const tailView=ViewPlugin.define(view=>{
 	view.dom.addEventListener('keydown',capture,true);
 	return {update(update){
 		refresh();
-		if(update.docChanged||update.selectionSet||update.viewportChanged||update.geometryChanged||update.transactions.some(tr=>tr.effects.length)||update.startState.field(virtualTailState)!==view.state.field(virtualTailState)||update.startState.field(tailEnabled)!==view.state.field(tailEnabled))view.requestMeasure({key:'paraflow-edge-carriers',read:()=>{
-			if(destroyed)return [];
-			const tail=view.state.field(virtualTailState),start=documentContentStart(view.state),end=documentContentEnd(view.state);
-			const length=view.state.doc.length;
-			const retainedEnd=end<length&&end>terminalNewlineStart(view.state);
-			// An unfinished code block's empty final line remains an ordinary source destination.
-			const internalEmptyEnd=end===length&&view.state.doc.lineAt(length).length===0;
-			const ownsEnd=view.state.field(tailEnabled)&&length>0&&!internalEmptyEnd&&!existingTrailingParagraph(view.state);
-			let neighbor=false;
-			return Array.from(view.contentDOM.children).map(node=>{
-				const row=node as HTMLElement;
-				const eligible=!row.textContent&&(row.classList.contains('cm-line')||row.classList.contains('paraflow-block-boundary-gap'));
-				const at=eligible?view.posAtDOM(row):0;
-				const collapse=eligible&&((tail?.side==='before'&&at<=start)||(ownsEnd&&at>=end&&!(retainedEnd&&at===end)));
-				const first=tail?.side==='before'&&!neighbor&&!collapse&&!row.matches('.paraflow-virtual-head,.paraflow-virtual-tail')&&row.getBoundingClientRect().height>0;
-				if(first)neighbor=true;
-				return {row,collapse,first};
-			});
-		},write:rows=>{if(destroyed)return;for(const {row,collapse,first} of rows){
-			row.classList.toggle('paraflow-edge-carrier',collapse);
-			row.classList.toggle('paraflow-edge-first-block',first);
-		}}});
+		if(update.docChanged||update.selectionSet||update.viewportChanged||update.geometryChanged||update.transactions.some(tr=>tr.effects.length)||update.startState.field(virtualTailState)!==view.state.field(virtualTailState)||update.startState.field(tailEnabled)!==view.state.field(tailEnabled)){
+			const currentTail=view.state.field(virtualTailState);
+			// Edge carriers only exist at `before` head or within the final 3 trailing newlines at EOF.
+			const nearEof=view.viewport.to>=view.state.doc.length-4;
+			if(currentTail?.side==='before'||nearEof||styledCarriers.size>0){
+				view.requestMeasure({key:'paraflow-edge-carriers',read:()=>{
+					if(destroyed)return [];
+					const tail=view.state.field(virtualTailState),start=documentContentStart(view.state),end=documentContentEnd(view.state);
+					const length=view.state.doc.length;
+					const retainedEnd=end<length&&end>terminalNewlineStart(view.state);
+					// An unfinished code block's empty final line remains an ordinary source destination.
+					const internalEmptyEnd=end===length&&view.state.doc.lineAt(length).length===0;
+					const ownsEnd=view.state.field(tailEnabled)&&length>0&&!internalEmptyEnd&&!existingTrailingParagraph(view.state);
+					let neighbor=false;
+					const children=view.contentDOM.children;
+					const results:{row:HTMLElement;collapse:boolean;first:boolean}[]=[];
+					for(let i=0;i<children.length;i++){
+						const row=children[i] as HTMLElement;
+						const isLineOrGap=row.classList.contains('cm-line')||row.classList.contains('paraflow-block-boundary-gap');
+						const eligible=isLineOrGap&&row.childElementCount<=1&&!row.textContent;
+						const at=eligible?view.posAtDOM(row):0;
+						const collapse=eligible&&((tail?.side==='before'&&at<=start)||(ownsEnd&&at>=end&&!(retainedEnd&&at===end)));
+						const first=tail?.side==='before'&&!neighbor&&!collapse&&!row.classList.contains('paraflow-virtual-head')&&!row.classList.contains('paraflow-virtual-tail')&&row.getBoundingClientRect().height>0;
+						if(first)neighbor=true;
+						results.push({row,collapse,first});
+					}
+					return results;
+				},write:rows=>{if(destroyed)return;
+					styledCarriers.clear();
+					for(const {row,collapse,first} of rows){
+						if(row.classList.contains('paraflow-edge-carrier')!==collapse)row.classList.toggle('paraflow-edge-carrier',collapse);
+						if(row.classList.contains('paraflow-edge-first-block')!==first)row.classList.toggle('paraflow-edge-first-block',first);
+						if(collapse||first)styledCarriers.add(row);
+					}
+				}});
+			}
+		}
 		// Follow an explicit caret movement, not viewport updates from manual scrolling.
 		if(isVirtualEdgeActive(view.state)&&(update.transactions.some(tr=>tr.scrollIntoView)||update.startState.field(virtualTailState)!==view.state.field(virtualTailState)))view.requestMeasure({key:tailView,read:()=>{
 			if(destroyed)return 0;
@@ -356,6 +555,8 @@ const tailView=ViewPlugin.define(view=>{
 		const active=view.state.field(virtualTailState);
 		if(active&&(!enabled(view)||active.input&&!entryEnabled(view.state,active.input)))queueMicrotask(()=>{if(!destroyed&&isVirtualEdgeActive(view.state))view.dispatch({effects:setVirtualTail.of(null),annotations:Transaction.addToHistory.of(false)});});
 	},destroy(){destroyed=true;
+		for(const row of styledCarriers)row.classList.remove('paraflow-edge-carrier','paraflow-edge-first-block');
+		styledCarriers.clear();
 		for(const row of view.contentDOM.querySelectorAll<HTMLElement>('.paraflow-edge-carrier,.paraflow-edge-first-block'))row.classList.remove('paraflow-edge-carrier','paraflow-edge-first-block');
 		view.dom.removeEventListener('keydown',capture,true);}};
 });

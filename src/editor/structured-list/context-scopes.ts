@@ -430,6 +430,13 @@ export function buildSelectionScope(
 		: createEditScope(runtime.operation, 'selection-only', [], sourceLength);
 }
 
+export function buildSelectionOnlyOrdinaryScope(
+	runtime: ContextRuntime,
+	sourceLength: number,
+): EditScope {
+	return createEditScope(runtime.operation, 'selection-only', [], sourceLength);
+}
+
 export function buildSelectionIndentScope(
 	operation: 'tab' | 'shift-tab',
 	ranges: readonly SourceRange[],

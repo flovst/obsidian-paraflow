@@ -1,4 +1,5 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
+import { isColorNode, isLineWidthNode } from './named-colors.mjs';
 
 const length = (value: string): string => value === '0' ? '0px' :
 	({ thin: '1px', medium: '3px', thick: '5px' }[value] ?? value).replace(/([\d.]+)em\b/gu, 'calc($1 * var(--font-text-size))');
@@ -41,8 +42,8 @@ export function projectQuoteThemeTokens(ast: css.CssNode): void {
 			else if (property === 'border-color') emit('border', leftSide(declaration.value));
 			else if (['border', 'border-left', 'border-inline-start'].includes(property) && declaration.value.type === 'Value') {
 				const parts = declaration.value.children.toArray();
-				const width = parts.find(part => !css.lexer.matchType('line-width', part).error);
-				const color = parts.find(part => !css.lexer.matchType('color', part).error);
+				const width = parts.find(isLineWidthNode);
+				const color = parts.find(isColorNode);
 				emit('border-width', width ? length(css.generate(width)) : '3px');
 				emit('border', color ? css.generate(color) : 'currentColor');
 			} else if (property === 'color') emit('text', value);

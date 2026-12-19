@@ -44,6 +44,28 @@ export type ParagraphKeyOperation =
 	| 'home'
 	| 'end';
 
+const headingOrSpecialPrefix = /^(?:[ \t]*>[ \t]?)*[ \t]*(?:#{1,6}[ \t]|[ \t]|`{3,}|~{3,})/u;
+const inlineBoundaryHazard = /[*_~=\x60$<>[\]\\^%]/u;
+
+function canFastBailoutParagraphDelete(state: EditorState, forward: boolean): boolean {
+	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
+	const head = state.selection.main.head;
+	const line = state.doc.lineAt(head);
+	if (line.text.trim().length === 0 || headingOrSpecialPrefix.test(line.text)) return false;
+	return forward ? head < line.to : head > line.from + 1;
+}
+
+function canFastBailoutParagraphHorizontal(state: EditorState, forward: boolean): boolean {
+	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
+	const head = state.selection.main.head;
+	const line = state.doc.lineAt(head);
+	if (line.text.trim().length === 0 || headingOrSpecialPrefix.test(line.text)) return false;
+	if (forward ? head >= line.to - 1 : head <= line.from + 1) return false;
+	const winFrom = Math.max(line.from, head - 2);
+	const winTo = Math.min(line.to, head + 2);
+	return !inlineBoundaryHazard.test(state.doc.sliceString(winFrom, winTo));
+}
+
 export function dispatchParagraphOperation(
 	view: EditorView,
 	operation: ParagraphKeyOperation,
@@ -52,6 +74,15 @@ export function dispatchParagraphOperation(
 	if (!options.isLivePreview(view.state) || !options.isSurface(view)) return false;
 	const composing = requireCompositionState(view.state);
 	if (view.composing || composing) return false;
+	if ((operation === 'backspace' || operation === 'delete') &&
+		canFastBailoutParagraphDelete(view.state, operation === 'delete')) {
+		return false;
+	}
+	if ((operation === 'left' || operation === 'right') &&
+		canFastBailoutParagraphHorizontal(view.state, operation === 'right')) {
+		requireGoalXStore(view).write(null);
+		return false;
+	}
 	if (classifyCurrentSelectionMode(view.state) !== 'caret') return false;
 	// A standalone math opener belongs to the later math creation keymap.
 	if (operation === 'enter' && hasMathCreationDraft(view.state)) return false;

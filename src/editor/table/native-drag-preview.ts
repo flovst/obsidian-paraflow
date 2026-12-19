@@ -13,12 +13,22 @@ export class NativeTableDragPreview {
 	private table:HTMLTableElement|null=null;
 	private observer:MutationObserver|null=null;
 	private reorder:{target:NativeTableTarget;axis:'row'|'column';index:number;last:number;destination:number}|null=null;
+	private activeDoc:Document|null=null;
 	constructor(private readonly view:EditorView,private readonly isActive:()=>boolean){
-		const doc=view.dom.ownerDocument;
-		doc.addEventListener('pointerdown',this.start,true);doc.addEventListener('mousedown',this.start,true);
+		view.dom.addEventListener('pointerdown',this.start,true);view.dom.addEventListener('mousedown',this.start,true);
+	}
+	private bindActiveListeners():void {
+		if(this.activeDoc)return;
+		const doc=this.activeDoc=this.view.dom.ownerDocument;
 		doc.addEventListener('pointermove',this.move,true);doc.addEventListener('mousemove',this.move,true);
 		doc.addEventListener('pointerup',this.end,true);doc.addEventListener('mouseup',this.end,true);doc.addEventListener('pointercancel',this.end,true);
 		doc.addEventListener('keydown',this.key,true);doc.addEventListener('contextmenu',this.cancel,true);doc.addEventListener('dragstart',this.cancel,true);doc.addEventListener('drop',this.cancel,true);doc.defaultView!.addEventListener('blur',this.cancel);
+	}
+	private releaseActiveListeners():void {
+		const doc=this.activeDoc;if(!doc)return;this.activeDoc=null;
+		doc.removeEventListener('pointermove',this.move,true);doc.removeEventListener('mousemove',this.move,true);
+		doc.removeEventListener('pointerup',this.end,true);doc.removeEventListener('mouseup',this.end,true);doc.removeEventListener('pointercancel',this.end,true);
+		doc.removeEventListener('keydown',this.key,true);doc.removeEventListener('contextmenu',this.cancel,true);doc.removeEventListener('dragstart',this.cancel,true);doc.removeEventListener('drop',this.cancel,true);doc.defaultView!.removeEventListener('blur',this.cancel);
 	}
 	private start=(event:MouseEvent|PointerEvent):void=>{
 		this.refreshOwnership();
@@ -34,6 +44,7 @@ export class NativeTableDragPreview {
 		this.input=event.type==='pointerdown'?'pointer':'mouse';this.pointerId='pointerId' in event?event.pointerId:null;
 		this.cursor=new TableTrackDragCursor(this.view.dom,axis);this.cursor.move(event.target);
 		this.table=table;this.preview=new TableDragPreview(table,cells,axis,{x:event.clientX,y:event.clientY});
+		this.bindActiveListeners();
 		this.observer=new MutationObserver(()=>this.refreshOwnership());this.observer.observe(this.view.dom,{childList:true,subtree:true});
 	};
 	private matches(event:MouseEvent|PointerEvent):boolean {return this.input===(event.type.startsWith('pointer')?'pointer':'mouse')&&(!('pointerId' in event)||event.pointerId===this.pointerId);}
@@ -54,13 +65,10 @@ export class NativeTableDragPreview {
 		}
 	}};
 	private key=(event:KeyboardEvent):void=>{if(event.key==='Escape')this.cancel();};
-	private cancel=():void=>{this.cursor?.destroy();this.cursor=null;this.observer?.disconnect();this.observer=null;this.preview?.destroy();this.preview=null;this.table=null;this.input=null;this.pointerId=null;this.reorder=null;};
-	refreshOwnership():void {if(!this.isActive()||this.table&&(!this.view.dom.contains(this.table)||!this.preview?.dom.isConnected))this.cancel();}
+	private cancel=():void=>{this.releaseActiveListeners();this.cursor?.destroy();this.cursor=null;this.observer?.disconnect();this.observer=null;this.preview?.destroy();this.preview=null;this.table=null;this.input=null;this.pointerId=null;this.reorder=null;};
+	refreshOwnership():void {if(!this.preview)return;if(!this.isActive()||this.table&&(!this.view.dom.contains(this.table)||!this.preview.dom.isConnected))this.cancel();}
 	destroy():void {
-		this.cancel();const doc=this.view.dom.ownerDocument;
-		doc.removeEventListener('pointerdown',this.start,true);doc.removeEventListener('mousedown',this.start,true);
-		doc.removeEventListener('pointermove',this.move,true);doc.removeEventListener('mousemove',this.move,true);
-		doc.removeEventListener('pointerup',this.end,true);doc.removeEventListener('mouseup',this.end,true);doc.removeEventListener('pointercancel',this.end,true);
-		doc.removeEventListener('keydown',this.key,true);doc.removeEventListener('contextmenu',this.cancel,true);doc.removeEventListener('dragstart',this.cancel,true);doc.removeEventListener('drop',this.cancel,true);doc.defaultView!.removeEventListener('blur',this.cancel);
+		this.cancel();
+		this.view.dom.removeEventListener('pointerdown',this.start,true);this.view.dom.removeEventListener('mousedown',this.start,true);
 	}
 }

@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 
 /** CSS identifiers keep their escapes in css-tree's AST. */
 export function cssName(name: string): string {

@@ -306,7 +306,7 @@ function authorizeChange(
 }
 
 export function validateEditPlan(
-	source: string,
+	source: string | { readonly length: number },
 	plan: EditPlan,
 	input: EditValidationInput,
 ): void {
@@ -361,7 +361,7 @@ export function dispatchEditPlan(
 	plan: EditPlan,
 	validation: Omit<EditValidationInput, 'expectedOperation' | 'expectedScope'>,
 ): void {
-	validateEditPlan(view.state.doc.toString(), plan, {
+	validateEditPlan(view.state.doc, plan, {
 		...validation,
 		expectedOperation,
 		expectedScope,
@@ -395,7 +395,7 @@ function applyClipboardResult(
 		if (view.state !== state) {
 			throw new Error('Editor state changed while writing Cut clipboard data');
 		}
-		validateEditPlan(view.state.doc.toString(), result.edit, {
+		validateEditPlan(view.state.doc, result.edit, {
 			...services.validation,
 			expectedOperation,
 			expectedScope,

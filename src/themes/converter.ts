@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 import { blockProperties, mapSelector, paintProperties, rootTokens, tableTags, textProperties } from './css-mapping';
 import type { ConvertedTheme, ThemeDiagnostic, ThemeInput } from './model';
 import { projectHeadingThemeSelectors } from './heading-selectors.js';

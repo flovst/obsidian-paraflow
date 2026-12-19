@@ -1,12 +1,14 @@
-import { EditorSelection, Prec, type Extension } from '@codemirror/state';
+import { ensureSyntaxTree, syntaxTreeAvailable } from '@codemirror/language';
+import { EditorSelection, Prec, type EditorState, type Extension } from '@codemirror/state';
 import { keymap, type EditorView, type KeyBinding } from '@codemirror/view';
 import { classifyCurrentSelectionMode, requireCompositionState } from '../runtime/input-state.js';
+import { requireGoalXStore } from '../runtime/navigation-core.js';
 import { dispatchParagraphSelection, paragraphNavigationAnnotation, type ParagraphNavigationOperationId } from '../paragraph/edit-plan.js';
 import { buildListContext, buildNavigationContext, buildSelectionContext } from './context.js';
 import { applyOperationResult } from './edit-plan.js';
 import { createNavigationDestinationResolver } from './navigation-adapter.js';
 import { planSelectionIndent } from './selection-indent.js';
-import { projectedQuoteMarkerOffset } from './projection.js';
+import { isPositionDefinitelyOutsideProjectedLists, projectedQuoteMarkerOffset } from './projection.js';
 import { headingBodyLineAt } from '../paragraph/heading-projection.js';
 import { normalizeParagraphSelectionEndpoint } from '../paragraph/selection-protection.js';
 import { hasMathCreationDraft } from '../math/native-ownership.js';
@@ -112,6 +114,61 @@ function exitCollapsedCallout(view: EditorView, intent: NavigationIntent<Navigat
 	return true;
 }
 
+const nonPlainHorizontalPrefix = /^(?:[ \t>]|#{1,6}[ \t]|`{3,}|~{3,})/u;
+const horizontalInlineHazard = /[*_~=\x60$<>[\]\\^%]/u;
+
+function ensureSyntaxNearCaret(state: EditorState, position: number): void {
+	const line = state.doc.lineAt(Math.max(0, Math.min(position, state.doc.length)));
+	const targetEnd = line.number < state.doc.lines ? state.doc.line(line.number + 1).to : state.doc.length;
+	if (!syntaxTreeAvailable(state, targetEnd)) {
+		ensureSyntaxTree(state, targetEnd, 100);
+	}
+}
+
+function canFastBailoutStructuralOutsideList(state: EditorState, intent: StructuralIntent<StructuralOperationId>): boolean {
+	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
+	return isPositionDefinitelyOutsideProjectedLists(state, state.selection.main.head) &&
+		intent.operation.length > 0;
+}
+
+function isSimpleCollapsedHorizontalIntent(
+	view: EditorView,
+	intent: NavigationIntent<NavigationOperationId>,
+): boolean {
+	if (intent.extend || view.composing || requireCompositionState(view.state)) return false;
+	if (intent.operation !== 'left-content-start' && intent.operation !== 'right') return false;
+	return view.state.selection.ranges.length === 1 && view.state.selection.main.empty;
+}
+
+function isMidLinePlainOutsideListCaret(state: EditorState, head: number, forward: boolean): boolean {
+	if (!isPositionDefinitelyOutsideProjectedLists(state, head)) return false;
+	const line = state.doc.lineAt(head);
+	if (line.text.trim().length === 0 || nonPlainHorizontalPrefix.test(line.text)) return false;
+	if (forward ? head >= line.to - 1 : head <= line.from + 1) return false;
+	const winFrom = Math.max(line.from, head - 2);
+	const winTo = Math.min(line.to, head + 2);
+	return !horizontalInlineHazard.test(state.doc.sliceString(winFrom, winTo));
+}
+
+function canFastBailoutHorizontalOutsideList(
+	view: EditorView,
+	intent: NavigationIntent<NavigationOperationId>,
+): boolean {
+	if (!isSimpleCollapsedHorizontalIntent(view, intent)) return false;
+	return isMidLinePlainOutsideListCaret(view.state, view.state.selection.main.head, intent.operation === 'right');
+}
+
+function shouldFastBailoutKeyIntent(view: EditorView, intent: DispatchIntent): boolean {
+	if (intent.family === 'structural') {
+		return canFastBailoutStructuralOutsideList(view.state, intent);
+	}
+	if (!canFastBailoutHorizontalOutsideList(view, intent)) return false;
+	if (classifyCurrentSelectionMode(view.state) === 'caret') {
+		requireGoalXStore(view).write(null);
+	}
+	return true;
+}
+
 function dispatchStructural<K extends StructuralOperationId>(
 	view: EditorView,
 	intent: StructuralIntent<K>,
@@ -123,6 +180,7 @@ function dispatchStructural<K extends StructuralOperationId>(
 		const selection = planSelectionIndent(view.state, intent.operation, runtime, services.structural.prefixPolicy);
 		if (selection) return applyOperationResult(view, intent.operation, selection.scope, selection.result, services.result);
 	}
+	ensureSyntaxNearCaret(view.state, view.state.selection.main.head);
 	const context = buildListContext(view.state, view.state.selection.main.head, runtime);
 	if (!context) return false;
 	const result = executeRegisteredOperation({ context, intent, services: services.structural });
@@ -141,6 +199,7 @@ export function dispatchOperation(
 	options: StructuredListExtensionOptions,
 ): boolean {
 	if (!options.isLivePreview(view.state) || options.isSurface?.(view) === false) return false;
+	if (shouldFastBailoutKeyIntent(view, intent)) return false;
 	const services = options.services.forView(view);
 	const runtime = contextRuntime(view, intent, services);
 	return intent.family === 'navigation'

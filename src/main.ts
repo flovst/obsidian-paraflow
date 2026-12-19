@@ -400,30 +400,47 @@ export default class ParaFlowPlugin extends Plugin {
 		this.register(() => { metadata?.destroy(); metadata = null; });
 		await this.refreshMathMetadata();
 		if (this.disposed) return;
-		const mathRenderer = createSvgMathRenderer({ document, loadMathJax,
-			getMathJax: () => (window as unknown as { MathJax: NativeMathJax }).MathJax });
-		const readingMath = createReadingMath({ loadMathJax, finishRenderMath, renderMath: mathRenderer.renderMath, getCachedMath: mathRenderer.getCachedMath,
-			onError: error => { console.error('ParaFlow reading math rendering failed', error); } });
-		this.register(() => { readingMath.destroy(); mathRenderer.destroy(); });
-		const readingRanges = createReadingMathRanges(async (source, target, path, own) => {
+		let mathRenderer: ReturnType<typeof createSvgMathRenderer> | null = null;
+		const ensureMathRenderer = () => mathRenderer ??= createSvgMathRenderer({
+			document, loadMathJax,
+			getMathJax: () => (window as unknown as { MathJax: NativeMathJax }).MathJax,
+		});
+		let readingMath: ReturnType<typeof createReadingMath> | null = null;
+		const ensureReadingMath = () => {
+			if (!readingMath) {
+				const renderer = ensureMathRenderer();
+				readingMath = createReadingMath({
+					loadMathJax, finishRenderMath,
+					renderMath: renderer.renderMath, getCachedMath: renderer.getCachedMath,
+					onError: error => { console.error('ParaFlow reading math rendering failed', error); },
+				});
+			}
+			return readingMath;
+		};
+		this.register(() => {
+			readingMath?.destroy(); readingMath = null;
+			mathRenderer?.destroy(); mathRenderer = null;
+		});
+		let readingRanges: ReturnType<typeof createReadingMathRanges> | null = null;
+		const ensureReadingRanges = () => readingRanges ??= createReadingMathRanges(async (source, target, path, own) => {
 			const component = new Component(); component.load(); own(() => component.unload());
 			await MarkdownRenderer.render(this.app, source, target, path, component);
-		}, mathRenderer.renderMath);
-		this.register(() => readingRanges.destroy());
+		}, (tex, displayMode, owner) => ensureMathRenderer().renderMath(tex, displayMode, owner));
+		this.register(() => { readingRanges?.destroy(); readingRanges = null; });
 		this.registerMarkdownPostProcessor(async (element, context) => {
 			const {math,bodyLayout}=this.settings.enhancements;
 			if (!math && !bodyLayout) return;
-			await readingRanges.render(element, context.getSectionInfo(element), context.sourcePath, (cleanup, onload) => {
+			await ensureReadingRanges().render(element, context.getSectionInfo(element), context.sourcePath, (cleanup, onload) => {
 				const child = new MarkdownRenderChild(element); child.onunload = cleanup;
 				if (onload) child.onload = onload;
 				context.addChild(child);
 			}, context.docId,{math,bodyTabs:bodyLayout});
 		}, -1100);
-		this.registerMarkdownPostProcessor(element => { if (this.settings.enhancements.math || this.settings.enhancements.bodyLayout) readingRanges.finish(element); }, 2100);
-		this.registerMarkdownPostProcessor(element => { if (this.settings.enhancements.math) readingMath.capture(element); }, -1000);
+		this.registerMarkdownPostProcessor(element => { if (this.settings.enhancements.math || this.settings.enhancements.bodyLayout) readingRanges?.finish(element); }, 2100);
+		this.registerMarkdownPostProcessor(element => { if (this.settings.enhancements.math) ensureReadingMath().capture(element); }, -1000);
 		this.registerMarkdownPostProcessor((element, context) => {
 			if (!this.settings.enhancements.math) return;
-			return readingMath.render(element, (math, cleanup) => {
+			return ensureReadingMath().render(element, (math, cleanup) => {
 			const child = new MarkdownRenderChild(math);
 			child.onunload = cleanup;
 			context.addChild(child);
@@ -448,7 +465,11 @@ export default class ParaFlowPlugin extends Plugin {
 			clipboard,
 			loadPrism,
 			registerBlockMoveScope: createBlockMoveScopeRegistration(this.app),
-			mathRendering: { renderMath: mathRenderer.renderMath, getCachedMath: mathRenderer.getCachedMath, isFocused: state => state.field(editorEditorField, false)?.hasFocus === true },
+			mathRendering: {
+				renderMath: (tex, displayMode, owner) => ensureMathRenderer().renderMath(tex, displayMode, owner),
+				getCachedMath: (tex, displayMode, owner) => mathRenderer ? mathRenderer.getCachedMath(tex, displayMode, owner) : undefined,
+				isFocused: state => state.field(editorEditorField, false)?.hasFocus === true,
+			},
 			openReferenceLink: linkNavigation.openFromEditor,
 			linkStatus: linkNavigation.linkStatus,
 			renderInlineHtml: (source, element, view) => {

@@ -87,17 +87,17 @@ export function planCalloutInput(state: EditorState, from: number, to: number, t
 	if (!cut && protectedRanges.some(range => range.from < selection.to && range.to > selection.from)) return null;
 	let changes = ChangeSet.of(cut?.changes ?? [{ from: selection.from, to: selection.to, insert: '' }], virtual.doc.length);
 	const caret = cut?.selection?.main.head ?? selection.from;
-	if (cut) validateEditPlan(virtual.doc.toString(), cut, { expectedOperation: 'normal-selection', expectedScope: scope,
+	if (cut) validateEditPlan(virtual.doc, cut, { expectedOperation: 'normal-selection', expectedScope: scope,
 		authoritativeProtectedRanges: protectedRanges });
 	const afterCut = virtual.update({ changes, selection: EditorSelection.single(caret) }).state;
 	const insertionScope = createEditScope('normal-selection', 'editable', [{ id, range: { from: caret, to: caret }, protection: 'ordinary' }], afterCut.doc.length);
-	if (text.length > 0) validateEditPlan(afterCut.doc.toString(), { changes: [{ from: caret, insert: text }], selection: EditorSelection.single(caret + text.length),
+	if (text.length > 0) validateEditPlan(afterCut.doc, { changes: [{ from: caret, insert: text }], selection: EditorSelection.single(caret + text.length),
 		ownership: { regionIds: [id] }, exceptionId: null }, { expectedOperation: 'normal-selection', expectedScope: insertionScope,
 		authoritativeProtectedRanges: enumerateListItems(afterCut).map(item => item.prefix.full) });
 	changes = changes.compose(ChangeSet.of({ from: caret, insert: text }, changes.newLength));
 	const plan: EditPlan = { changes: [changes], selection: EditorSelection.single(caret + text.length),
 		ownership: cut?.ownership ?? { regionIds: [id] }, exceptionId: cut?.exceptionId ?? null };
-	if (!cut) validateEditPlan(virtual.doc.toString(), plan, { expectedOperation: 'normal-selection', expectedScope: scope,
+	if (!cut) validateEditPlan(virtual.doc, plan, { expectedOperation: 'normal-selection', expectedScope: scope,
 		authoritativeProtectedRanges: protectedRanges });
 	return mapCalloutPlan(state, projection, plan);
 }
@@ -260,7 +260,7 @@ function planListStructural(virtual: EditorState, key: CalloutKey): EditPlan | n
 			if (key === 'Delete' && context.caretContent.kind !== 'marker-line') return continuationPlan(virtual, key, context);
 			continue;
 		}
-		validateEditPlan(virtual.doc.toString(), result.plan, {
+		validateEditPlan(virtual.doc, result.plan, {
 			expectedOperation: operation, expectedScope: context.editScope,
 			authoritativeProtectedRanges: enumerateListItems(virtual).map((item) => item.prefix.full),
 		});
@@ -310,7 +310,7 @@ function continuationDelete(state: EditorState, key: 'Backspace' | 'Delete',
 	}], state.doc.length);
 	const plan: EditPlan = { changes: [{ from, to, insert: '' }], selection: EditorSelection.single(from),
 		ownership: { regionIds: [id] }, exceptionId: null };
-	validateEditPlan(state.doc.toString(), plan, { expectedOperation: 'backspace-delete-inside-content', expectedScope: scope,
+	validateEditPlan(state.doc, plan, { expectedOperation: 'backspace-delete-inside-content', expectedScope: scope,
 		authoritativeProtectedRanges: enumerateListItems(state).map((item) => item.prefix.full) });
 	return plan;
 }
@@ -338,7 +338,7 @@ function selectionKey(source: EditorState, projection: CalloutProjection, key: C
 	}
 	const cut = createSelectionCutPlan(context);
 	if (!cut) return null;
-	validateEditPlan(virtual.doc.toString(), cut, { expectedOperation: 'normal-selection', expectedScope: context.editScope,
+	validateEditPlan(virtual.doc, cut, { expectedOperation: 'normal-selection', expectedScope: context.editScope,
 		authoritativeProtectedRanges: enumerateListItems(virtual).map((item) => item.prefix.full) });
 	const isolated = EditorState.create({ doc: source.doc, selection: source.selection });
 	const first = isolated.update(mapCalloutPlan(source, projection, cut));

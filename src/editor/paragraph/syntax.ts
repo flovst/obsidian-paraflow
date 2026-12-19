@@ -1,7 +1,8 @@
+import { DOC_TOKEN_DETAILS, changedSpan, createTextInput, docTokenMask } from '../runtime/source-markdown.js';
 import { DocInput, language, syntaxTree as nativeSyntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import { mathSyntaxTree as syntaxTree } from '../math/semantic-tree.js';
-import type { EditorState, Text } from '@codemirror/state';
-import type { SyntaxNode, Tree } from '@lezer/common';
+import { ChangeSet, type EditorState, type Text } from '@codemirror/state';
+import { TreeFragment, type SyntaxNode, type Tree } from '@lezer/common';
 import { GFM, parser as markdownParser } from '@lezer/markdown';
 import type {
 	AtxHeadingBlock,
@@ -23,7 +24,7 @@ import { pendingMathAt, pendingMathRanges, type PendingMathRange } from '../math
 import { codeDraft } from '../code-blocks/draft-state.js';
 import { discoverSetextHeadings } from './setext.js';
 import { standaloneBreakGrammar } from '../markdown-grammar.js';
-import { detailsContainers, detailsMarkdownSource } from '../rendered-blocks/details-source.js';
+import { detailsContainersInDoc } from '../rendered-blocks/details-source.js';
 import { middleBlankRows as middleRows } from './blank-rows.js';
 import { documentBodyStart } from '../runtime/document-body-start.js';
 import { nodeNameTokens } from '../runtime/node-name-tokens.js';
@@ -34,6 +35,10 @@ const newlineRunPattern = /^\n{2,}$/u;
 export function confirmedSyntaxEnd(state: EditorState): number {
 	let from = 0, to = state.doc.length;
 	if (syntaxTreeAvailable(state, to)) return to;
+	const treeLen = nativeSyntaxTree(state).length;
+	if (treeLen < to && syntaxTreeAvailable(state, treeLen) && !syntaxTreeAvailable(state, treeLen + 1)) {
+		return treeLen;
+	}
 	while (from < to) {
 		const middle = Math.ceil((from + to) / 2);
 		if (syntaxTreeAvailable(state, middle)) from = middle;
@@ -115,7 +120,69 @@ function isHypermdBlockNodeForState(state: EditorState, node: SyntaxNode): boole
 }
 
 const htmlBoundaryCache = new WeakMap<Text, { readonly end: number; readonly blocks: readonly TopLevelBlockBoundary[] }>();
-export const htmlBoundaryGrammar=markdownParser.configure(standaloneBreakGrammar);
+export const htmlBoundaryGrammar = markdownParser.configure(standaloneBreakGrammar);
+let previousHtmlParse: { readonly docRef: WeakRef<Text>; readonly treeRef: WeakRef<Tree> } | undefined;
+
+function maskDetailsTagLines(slice: string): string {
+	return slice.split('\n').map(line => {
+		const prefix = /^(?:[ \t]*>[ \t]?)+/u.exec(line)?.[0] ?? '';
+		return prefix + line.slice(prefix.length).replace(/[^\r]/g, ' ');
+	}).join('\n');
+}
+
+function detailsMaskedSliceDoc(doc: Text, end: number): Text {
+	const base = end === doc.length ? doc : doc.slice(0, end);
+	if ((docTokenMask(doc) & DOC_TOKEN_DETAILS) === 0) return base;
+	const containers = detailsContainersInDoc(doc);
+	if (containers.length === 0) return base;
+	const ranges = containers.flatMap(block => [
+		{ from: block.from, to: Math.min(end, block.headerTo) },
+		{ from: block.closingFrom, to: Math.min(end, block.to) },
+	]).filter(r => r.from < r.to).sort((a, b) => a.from - b.from);
+	if (ranges.length === 0) return base;
+	const specs = ranges.map(r => ({
+		from: r.from,
+		to: r.to,
+		insert: maskDetailsTagLines(base.sliceString(r.from, r.to)),
+	}));
+	return ChangeSet.of(specs, base.length).apply(base);
+}
+
+function docHasBlockAngleCandidate(doc: Text): boolean {
+	const iter = doc.iter();
+	let tail = '\n';
+	while (!iter.next().done) {
+		const chunk = iter.value;
+		if (!chunk) continue;
+		if (chunk.includes('<') && /(?:^|\n)[ \t]{0,3}</u.test(tail + chunk)) return true;
+		tail = chunk.slice(-8);
+	}
+	return false;
+}
+
+function diffMaskedHtmlDocs(before: Text, after: Text): { fromA: number; toA: number; fromB: number; toB: number } | null {
+	if (before === after) return null;
+	let from = 0, oldTo = before.length, newTo = after.length;
+	const aKids = before.children, bKids = after.children;
+	if (aKids && bKids) {
+		let i = 0;
+		const limit = Math.min(aKids.length, bKids.length);
+		while (i < limit && aKids[i] === bKids[i]) {
+			from += aKids[i]!.length + 1;
+			i++;
+		}
+		let aEnd = aKids.length - 1, bEnd = bKids.length - 1;
+		while (aEnd > i && bEnd > i && aKids[aEnd] === bKids[bEnd]) {
+			oldTo -= aKids[aEnd]!.length + 1;
+			newTo -= bKids[bEnd]!.length + 1;
+			aEnd--;
+			bEnd--;
+		}
+	}
+	const inner = changedSpan(before.sliceString(from, oldTo), after.sliceString(from, newTo));
+	const fromA = from + inner.from, toA = from + inner.oldTo, toB = from + inner.newTo;
+	return fromA === toA && toA === toB ? null : { fromA, toA, fromB: fromA, toB };
+}
 
 /** HyperMD HTML tokens identify tags, not block boundaries. Admit only grammar-confirmed HTML blocks. */
 function htmlGrammarBoundaries(state: EditorState): readonly TopLevelBlockBoundary[] {
@@ -123,28 +190,51 @@ function htmlGrammarBoundaries(state: EditorState): readonly TopLevelBlockBounda
 	const cached = htmlBoundaryCache.get(state.doc);
 	if (cached?.end === end) return cached.blocks;
 	const blocks: TopLevelBlockBoundary[] = [];
-	const source=detailsMarkdownSource(state.sliceDoc(0, end));
-	if (!source.includes('<')) {
+	const maskedDoc = detailsMaskedSliceDoc(state.doc, end);
+	if (!docHasBlockAngleCandidate(maskedDoc)) {
 		htmlBoundaryCache.set(state.doc, { end, blocks });
 		return blocks;
 	}
-	const tree = htmlBoundaryGrammar.parse(source);
-	let extents:ReturnType<typeof htmlBlockExtents>|undefined;
-	let consumed=0;
+	const prevDoc = previousHtmlParse?.docRef.deref();
+	const prevTree = previousHtmlParse?.treeRef.deref();
+	let tree: Tree;
+	if (prevDoc && prevTree) {
+		const diff = diffMaskedHtmlDocs(prevDoc, maskedDoc);
+		if (diff === null) {
+			tree = prevTree;
+		} else {
+			const fragments = TreeFragment.applyChanges(TreeFragment.addTree(prevTree), [diff]);
+			tree = htmlBoundaryGrammar.parse(createTextInput(maskedDoc), fragments);
+		}
+	} else {
+		tree = htmlBoundaryGrammar.parse(createTextInput(maskedDoc));
+	}
+	previousHtmlParse = { docRef: new WeakRef(maskedDoc), treeRef: new WeakRef(tree) };
+	collectHtmlBlocks(maskedDoc, tree, blocks);
+	htmlBoundaryCache.set(state.doc, { end, blocks });
+	return blocks;
+}
+
+function collectHtmlBlocks(doc: Text, tree: Tree, blocks: TopLevelBlockBoundary[]): void {
+	let extents: ReturnType<typeof htmlBlockExtents> | undefined;
+	let fullSource: string | undefined;
+	let consumed = 0;
 	for (let node = tree.topNode.firstChild; node; node = node.nextSibling) {
-		if(node.from<consumed||node.name!=='HTMLBlock')continue;
-		const tag=/^<([A-Za-z][\w-]*)(?:\s|>)/u.exec(source.slice(node.from,node.to))?.[1]?.toLowerCase();
-		const extent=tag?(extents??=htmlBlockExtents(source)).get(node.from):null;
-		if(extent){
-			let ending=tree.resolveInner(extent.to,-1);while(ending.parent?.parent)ending=ending.parent;
-			if(!source.slice(extent.to,ending.to).trim()){
-				blocks.push({from:node.from,to:ending.to,kind:tag==='table'&&!extent.nested?'table':'html-block'});consumed=ending.to;continue;
+		if (node.from < consumed || node.name !== 'HTMLBlock') continue;
+		const head = doc.sliceString(node.from, Math.min(node.to, node.from + 48));
+		const tag = /^<([A-Za-z][\w-]*)(?:\s|>)/u.exec(head)?.[1]?.toLowerCase();
+		const extent = tag ? (extents ??= htmlBlockExtents(fullSource ??= doc.toString())).get(node.from) : null;
+		if (extent) {
+			let ending = tree.resolveInner(extent.to, -1);
+			while (ending.parent?.parent) ending = ending.parent;
+			if (!doc.sliceString(extent.to, ending.to).trim()) {
+				blocks.push({ from: node.from, to: ending.to, kind: tag === 'table' && !extent.nested ? 'table' : 'html-block' });
+				consumed = ending.to;
+				continue;
 			}
 		}
 		blocks.push({ from: node.from, to: node.to, kind: 'html-block' });
 	}
-	htmlBoundaryCache.set(state.doc, {end, blocks});
-	return blocks;
 }
 
 function isHypermdHeadingName(name: string): boolean {
@@ -371,11 +461,16 @@ export function hypermdBlockRangesAround(
 	return merged;
 }
 
+function cachedDetailsContainers(doc: Text): ReturnType<typeof detailsContainersInDoc> {
+	if ((docTokenMask(doc) & DOC_TOKEN_DETAILS) === 0) return [];
+	return detailsContainersInDoc(doc);
+}
+
 function hypermdParagraphs(state: EditorState): readonly TopLevelBlockBoundary[] {
 	// HyperMD omits syntax nodes for unstyled text. Complete token coverage still
 	// proves ordinary lines by excluding every host-marked block line.
 	const blocked = new Set(blockedHypermdLines(state));
-	for (const block of detailsContainers(state.sliceDoc())) {
+	for (const block of cachedDetailsContainers(state.doc)) {
 		for (let number = state.doc.lineAt(block.from).number; number <= state.doc.lineAt(block.headerTo).number; number++) blocked.add(number);
 		blocked.add(state.doc.lineAt(block.closingFrom).number);
 	}
@@ -977,10 +1072,52 @@ function validateBoundaryBlocks(
 	return sorted;
 }
 
+const mediaTokenCache = new WeakMap<Text, boolean>();
+const mediaChunkPattern = /!\[|<img\b/iu;
+
+function scanMediaTokenChunks(doc: Text): boolean {
+	const iter = doc.iter();
+	let tail = '';
+	while (!iter.next().done) {
+		const chunk = iter.value;
+		if (!chunk) continue;
+		const probe = tail ? tail + chunk.slice(0, 6) : '';
+		if ((probe && mediaChunkPattern.test(probe)) || mediaChunkPattern.test(chunk)) return true;
+		tail = chunk.slice(-6);
+	}
+	return false;
+}
+
+function docHasMediaToken(doc: Text): boolean {
+	let cached = mediaTokenCache.get(doc);
+	if (cached === undefined) {
+		cached = scanMediaTokenChunks(doc);
+		mediaTokenCache.set(doc, cached);
+	}
+	return cached;
+}
+
 function classifyMediaBlocks(state: EditorState, blocks: readonly TopLevelBlockBoundary[]): readonly TopLevelBlockBoundary[] {
-	return blocks.map(block => block.kind === 'paragraph' &&
-		standaloneMediaKind(state.sliceDoc(block.from, block.to)) === 'image'
-		? { ...block, kind: 'media' } : block);
+	if (!docHasMediaToken(state.doc)) return blocks;
+	return blocks.map(block => {
+		if (block.kind !== 'paragraph' || block.to - block.from < 4) return block;
+		const head = state.doc.sliceString(block.from, Math.min(block.to, block.from + 8));
+		if (!/^[ \t]*[!<[*_~]/u.test(head)) return block;
+		return standaloneMediaKind(state.sliceDoc(block.from, block.to)) === 'image'
+			? { ...block, kind: 'media' } : block;
+	});
+}
+
+function isWhitespaceOnlyDocument(doc: Text): boolean {
+	const iter = doc.iter();
+	while (!iter.next().done) {
+		const chunk = iter.value;
+		for (let i = 0; i < chunk.length; i++) {
+			const c = chunk.charCodeAt(i);
+			if (c !== 32 && c !== 9 && c !== 10) return false;
+		}
+	}
+	return true;
 }
 
 function admitEmptyBodies(
@@ -989,17 +1126,22 @@ function admitEmptyBodies(
 	from: number,
 	to: number,
 ): readonly TopLevelBlockBoundary[] {
-	const admitted = [...blocks];
-	const emptyDocument = /^[ \t\n]*$/u.test(state.sliceDoc());
+	const sortedBlocks = validateBoundaryBlocks(blocks);
+	const emptyDocument = sortedBlocks.length === 0 && isWhitespaceOnlyDocument(state.doc);
 	const confirmedTo = confirmedSyntaxEnd(state);
+	const extra: TopLevelBlockBoundary[] = [];
+	let blockIndex = 0;
 	for (let number = state.doc.lineAt(from).number; number <= state.doc.lineAt(to).number; number += 1) {
 		const line = state.doc.line(number);
-		if (line.to > confirmedTo || !/^[ \t]*$/u.test(line.text)) continue;
+		if (line.to > confirmedTo) break;
+		if (!/^[ \t]*$/u.test(line.text)) continue;
 		if (!line.text.length && !(emptyDocument && (number === 1 || number === state.doc.lines))) continue;
-		if (blocks.some(block => block.from <= line.from && line.to <= block.to)) continue;
-		admitted.push({ from: line.from, to: line.to, kind: 'paragraph' });
+		while (blockIndex < sortedBlocks.length && sortedBlocks[blockIndex]!.to < line.from) blockIndex++;
+		const candidate = sortedBlocks[blockIndex];
+		if (candidate && candidate.from <= line.from && line.to <= candidate.to) continue;
+		extra.push({ from: line.from, to: line.to, kind: 'paragraph' });
 	}
-	return validateBoundaryBlocks(admitted);
+	return extra.length === 0 ? sortedBlocks : validateBoundaryBlocks([...sortedBlocks, ...extra]);
 }
 
 function boundaryNeighborhood(
@@ -1023,9 +1165,11 @@ function boundaryNeighborhood(
 }
 
 function withDetailsBoundaries(state: EditorState, blocks: readonly TopLevelBlockBoundary[]): readonly TopLevelBlockBoundary[] {
+	const containers = cachedDetailsContainers(state.doc);
+	if (containers.length === 0) return blocks;
 	const boundaries: TopLevelBlockBoundary[] = [];
 	let content = [...blocks];
-	for (const details of detailsContainers(state.sliceDoc())) {
+	for (const details of containers) {
 		if (blocks.some(block => block.from <= details.from && details.to <= block.to)) continue;
 		// Masked closing lines can remain in a list node's trailing whitespace.
 		let bodyEnd = details.closingFrom;
@@ -1313,25 +1457,58 @@ function authorityFromBlocks(
 }
 
 const authorities = new WeakMap<EditorState, {
-	readonly nativeTree: Tree;
-	readonly semanticTree: Tree;
+	nativeTree: Tree | undefined;
+	semanticTree: Tree | undefined;
 	readonly confirmedTo: number;
+	readonly provedComplete: boolean;
 	readonly authority: ParagraphAuthority;
 }>();
 
-/** Share an authority whose unchanged structure was proved by the projection's edit guard. */
-export function retainParagraphAuthority(state: EditorState, authority: ParagraphAuthority): void {
-	authorities.set(state, { nativeTree: nativeSyntaxTree(state), semanticTree: syntaxTree(state),
-		confirmedTo: confirmedSyntaxEnd(state), authority });
+/** Share an authority whose unchanged structure was proved by the projection's edit guard without forcing LanguageState. */
+export function retainParagraphAuthority(
+	state: EditorState,
+	authority: ParagraphAuthority,
+	confirmedTo?: number,
+): void {
+	authorities.set(state, {
+		nativeTree: undefined,
+		semanticTree: undefined,
+		confirmedTo: confirmedTo ?? (authority.complete ? state.doc.length : confirmedSyntaxEnd(state)),
+		provedComplete: authority.complete,
+		authority,
+	});
+}
+
+function matchesRetainedAuthority(
+	state: EditorState,
+	cached: {
+		nativeTree: Tree | undefined;
+		semanticTree: Tree | undefined;
+		readonly confirmedTo: number;
+		readonly provedComplete: boolean;
+		readonly authority: ParagraphAuthority;
+	} | undefined,
+): ParagraphAuthority | null {
+	if (!cached) return null;
+	if (cached.provedComplete && cached.confirmedTo === state.doc.length &&
+		syntaxTreeAvailable(state, state.doc.length)) {
+		return cached.authority;
+	}
+	const end = confirmedSyntaxEnd(state);
+	if (cached.confirmedTo !== end) return null;
+	const native = nativeSyntaxTree(state);
+	if (cached.nativeTree !== undefined && cached.nativeTree !== native) return null;
+	if (cached.semanticTree !== undefined && cached.semanticTree !== syntaxTree(state)) return null;
+	cached.nativeTree = native;
+	return cached.authority;
 }
 
 /** Code ownership needs whole definition bodies, not paragraph spacing or marker-only footnote indexes. */
 export function discoverFootnoteDefinitionBoundaries(state: EditorState): readonly TopLevelBlockBoundary[] {
 	const definitions = (blocks: readonly TopLevelBlockBoundary[]): readonly TopLevelBlockBoundary[] =>
 		blocks.filter(block => block.kind === 'footnote-definition');
-	const cached = authorities.get(state);
-	if (cached?.nativeTree === nativeSyntaxTree(state) && cached.semanticTree === syntaxTree(state) &&
-		cached.confirmedTo === confirmedSyntaxEnd(state)) return definitions(cached.authority.blocks);
+	const retained = matchesRetainedAuthority(state, authorities.get(state));
+	if (retained) return definitions(retained.blocks);
 	if (!isHypermdState(state)) return [];
 	// These transforms depend on surrounding containers and may remove or split definitions.
 	if (pendingMathRanges(state).length || state.facet(codeDraft)) return definitions(discoverParagraphAuthority(state).blocks);
@@ -1353,15 +1530,14 @@ export function discoverParagraphAuthority(
 	within?: readonly ParagraphGap[],
 ): ParagraphAuthority {
 	if (within !== undefined) return authorityFromBlocks(state, topLevelBoundaries(state, within));
-	const nativeTree = nativeSyntaxTree(state), semanticTree = syntaxTree(state), confirmedTo = confirmedSyntaxEnd(state);
-	const cached = authorities.get(state);
-	if (cached?.nativeTree === nativeTree && cached.semanticTree === semanticTree && cached.confirmedTo === confirmedTo) {
-		return cached.authority;
-	}
+	const retained = matchesRetainedAuthority(state, authorities.get(state));
+	if (retained) return retained;
+	const nativeTree = nativeSyntaxTree(state), confirmedTo = confirmedSyntaxEnd(state);
+	const semanticTree = syntaxTree(state);
 	// State identity owns draft/container facets. Coverage can advance before CM
 	// publishes a new native tree, so tree identities alone do not prove freshness.
 	const authority = authorityFromBlocks(state, topLevelBoundaries(state));
-	authorities.set(state, { nativeTree, semanticTree, confirmedTo, authority });
+	authorities.set(state, { nativeTree, semanticTree, confirmedTo, provedComplete: authority.complete, authority });
 	return authority;
 }
 

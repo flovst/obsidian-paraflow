@@ -1,12 +1,13 @@
+import { ensureSyntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import { EditorSelection, findClusterBreak, type EditorState } from '@codemirror/state';
 import type { VisualAssociation, VisualNavigationAdapter } from '../runtime/navigation-core.js';
 import type { ParagraphEditPlan } from './edit-plan.js';
 import { bodyEnterText } from './body-enter.js';
 import { requireParagraphProjectionState } from './projection.js';
-import { ordinaryParagraphAtCaret } from './syntax.js';
+import { discoverAtxHeadings, discoverParagraphAuthority, ordinaryParagraphAtCaret } from './syntax.js';
 import { discoverInlineSemanticConstructs, literalFormattingMarkers } from './inline-selection-projection.js';
 import {
-	headingAtCaret,
+	containerHeadingBodyLines,
 	getHeadingProjectionState,
 	normalizeHeadingSelectionEndpoint,
 } from './heading-projection.js';
@@ -64,6 +65,26 @@ function blockAcrossGap(
 		: block.to === gap.from) ?? null;
 }
 
+function ensureSyntaxThroughPosition(state: EditorState, position: number): void {
+	const line = state.doc.lineAt(Math.max(0, Math.min(position, state.doc.length)));
+	const targetEnd = line.number < state.doc.lines ? state.doc.line(line.number + 1).to : state.doc.length;
+	if (!syntaxTreeAvailable(state, targetEnd)) {
+		ensureSyntaxTree(state, targetEnd, 100);
+	}
+}
+
+function resolveAtxHeadingAtCaret(state: EditorState, position: number) {
+	const headingProjection = getHeadingProjectionState(state);
+	if (!headingProjection) return undefined;
+	const projected = headingProjection.headings.find(candidate =>
+		candidate.contentFrom <= position && position <= candidate.to);
+	if (projected || headingProjection.complete) return projected;
+	ensureSyntaxThroughPosition(state, position);
+	const bodyLines = state.facet(containerHeadingBodyLines).flatMap(provider => provider(state));
+	return discoverAtxHeadings(state, bodyLines).find(candidate =>
+		candidate.contentFrom <= position && position <= candidate.to);
+}
+
 export function planHeadingEnter(state: EditorState, operation: ParagraphEnterOperation): ParagraphEditPlan | null {
 	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return null;
 	const position = state.selection.main.head;
@@ -79,8 +100,7 @@ export function planHeadingEnter(state: EditorState, operation: ParagraphEnterOp
 			change: Object.freeze({ from, to: from, insert }), ownedRange: setext,
 			selection: EditorSelection.create([EditorSelection.cursor((atStart ? position : from) + insert.length)]) });
 	}
-	const headingProjection = getHeadingProjectionState(state);
-	const heading = headingProjection?.headings.find(candidate => candidate.contentFrom <= position && position <= candidate.to);
+	const heading = resolveAtxHeadingAtCaret(state, position);
 	if (heading) {
 		const atStart = position === heading.contentFrom;
 		const from = atStart ? heading.from : position;
@@ -103,7 +123,10 @@ export function planParagraphEnter(
 	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return null;
 	const projection = requireParagraphProjectionState(state);
 	const position = state.selection.main.head;
-	const breakParagraph = projection.authority.paragraphs.find(paragraph =>
+	const authority = projection.authority.complete
+		? projection.authority
+		: (ensureSyntaxThroughPosition(state, position), discoverParagraphAuthority(state));
+	const breakParagraph = authority.paragraphs.find(paragraph =>
 		paragraph.from <= position && position <= paragraph.to);
 	if (breakParagraph &&
 		/<br[ \t]*\/?[ \t]*>$/iu.test(state.sliceDoc(state.doc.lineAt(position).from, position)) &&
@@ -124,8 +147,8 @@ export function planParagraphEnter(
 	const paragraph = ordinaryParagraphAtCaret(
 		state,
 		position,
-		projection.authority.paragraphs,
-	) ?? literalParagraphAtEdge(state, position, projection.authority.paragraphs);
+		authority.paragraphs,
+	) ?? literalParagraphAtEdge(state, position, authority.paragraphs);
 	const editableAnchor = projection.rangeIndex.editableAnchors.includes(position);
 	if (!paragraph && !editableAnchor) return null;
 	const insert = bodyEnterText(operation);
@@ -239,8 +262,10 @@ export function planGapDeletion(
 export function planHeadingBackspace(state: EditorState): ParagraphEditPlan | null {
 	if (!getHeadingProjectionState(state)) return null;
 	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return null;
-	const heading = headingAtCaret(state, state.selection.main.head);
-	if (!heading || state.selection.main.head !== heading.contentFrom) return null;
+	const position = state.selection.main.head;
+	if (!state.doc.lineAt(position).text.includes('#')) return null;
+	const heading = resolveAtxHeadingAtCaret(state, position);
+	if (!heading || position !== heading.contentFrom) return null;
 	return Object.freeze({
 		change: Object.freeze({ from: heading.prefixFrom, insert: '', to: heading.prefixTo }),
 		operation: 'backspace-heading-prefix',

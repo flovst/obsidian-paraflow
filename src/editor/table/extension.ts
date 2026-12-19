@@ -1,9 +1,13 @@
 import { createDetachedEl } from '../../dom';
 import { blockWidgetShell, blockWidgetContent } from '../runtime/block-widget-shell.js';
-import {clearTableActivationResume,clearTableFocus,hasTableActivationRequest,hasTableFocusRequest,requestTableFocus,resumeHtmlActivationFocus,restoreTableFocus,tableFocusOwner,type TableFocusBookmark} from './focus-handoff';
-import {Prec,StateEffect,StateField,type EditorState,type Extension,type Range} from '@codemirror/state';
+import {clearTableActivationResume,clearTableFocus,hasTableActivationRequest,hasTableFocusOrActivation,hasTableFocusRequest,requestTableFocus,resumeHtmlActivationFocus,restoreTableFocus,tableFocusOwner,type TableFocusBookmark} from './focus-handoff';
+import {Language} from '@codemirror/language';
+import {Prec,StateEffect,StateField,type EditorState,type Extension,type Range,type StateEffectType} from '@codemirror/state';
 import {Decoration,EditorView,ViewPlugin,WidgetType} from '@codemirror/view';
-import {findEditableTableSources,TableEditSession,type TableSource} from './edit-session';
+import {compositionEnded,compositionStarted} from '../runtime/input-state';
+import {isSingleLineBlockStructureStable} from '../runtime/source-markdown';
+import {isNumberingIntentEffect} from '../structured-list/numbering-intent';
+import {findEditableTableSources,recordTableDocChange,TableEditSession,type TableSource} from './edit-session';
 import type {TableEditingOptions} from './editing-types';
 import {HtmlTableController,insertedRowFocus} from './html-editor';
 import {createTable,gridToHtml,TableSerializationError,type HtmlTable} from './serialization';
@@ -27,8 +31,10 @@ import {createTableKeyboardEntry} from './keyboard-entry';
 import {createTableKeyboardBoundaries} from './keyboard-boundaries';
 import {listTableBoundaryRows} from './list-boundary-spacing';
 import {containerBlockFrame,containerPresentation,wrapContainerBlock,type ContainerFrame} from '../callout/container-surface';
+import {recordCalloutLineage} from '../callout/projection';
 import {admittedFragment} from './admitted-dom';
-import {virtualTailState} from '../runtime/virtual-tail';
+import {setEdgePointer,setVirtualTail,virtualTailState} from '../runtime/virtual-tail';
+import {isLineAttributesEffect} from '../runtime/rendered-dom-ownership';
 import {renderedSourcePointerPosition} from '../runtime/rendered-source-click';
 import {selectionPointerPressed} from '../runtime/selection-session';
 import {moveTableTracks} from './track-movement';
@@ -106,30 +112,126 @@ class TableWidget extends WidgetType {
 	ignoreEvent():boolean{return true;}
 }
 
+const quoteLinePrefixPattern = /^(?:[ \t]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)*[ \t]*>/u;
+interface BuiltTableEntry {
+	readonly table: TableSource;
+	readonly before: boolean;
+	readonly after: boolean;
+	readonly frame: ContainerFrame | null;
+	readonly envelope: HtmlTable;
+	readonly range: Range<Decoration>;
+}
+
 export function createTableEditingExtension(options:TableEditingOptions):Extension {
 	const activation=StateEffect.define<{active:boolean;containers:boolean}>();
-	const build=(state:EditorState,tables:readonly TableSource[],active:boolean,containers:boolean,previous:ReadonlyMap<string,HtmlTable>)=>{
+	const build=(
+		state:EditorState,
+		tables:readonly TableSource[],
+		active:boolean,
+		containers:boolean,
+		previous:ReadonlyMap<string,HtmlTable>,
+		prevEntries:readonly BuiltTableEntry[]=[],
+		reuse:{oldEditFrom:number;oldEditTo:number;delta:number}|null=null,
+	)=>{
 		const models=new Map<string,HtmlTable>();
-		if(!active)return {decorations:Decoration.none,models};const ranges:Range<Decoration>[]=[];
-		for(const table of tables){if(table.container?table.container.kind==='quote'&&!containers:table.kind!=='html')continue;
-			if(state.field(tableSourceRevealState)?.from===table.from)continue;
-			try{const key=table.kind+':'+table.source,session=new TableEditSession(table,table.to,models.get(key)??previous.get(key)),edge=state.field(virtualTailState,false);
+		const entries:BuiltTableEntry[]=[];
+		if(!active)return {decorations:Decoration.none,models,entries};
+		const ranges:Range<Decoration>[]=[];
+		const edge=state.field(virtualTailState,false);
+		const revealedFrom=state.field(tableSourceRevealState)?.from;
+		let prevCursor=0;
+		for(const table of tables){
+			if(table.container?table.container.kind==='quote'&&!containers:table.kind!=='html')continue;
+			if(revealedFrom===table.from)continue;
+			let matchedPrev:BuiltTableEntry|undefined;
+			if(reuse){
+				while(prevCursor<prevEntries.length){
+					const cand=prevEntries[prevCursor]!;
+					if(cand.table===table||(cand.table.from+reuse.delta===table.from&&cand.table.to+reuse.delta===table.to&&cand.table.source===table.source&&cand.table.kind===table.kind)){
+						matchedPrev=cand;prevCursor++;break;
+					}
+					if(cand.table.from+Math.min(0,reuse.delta)>table.from)break;
+					prevCursor++;
+				}
+			}
+			try{
+				const before=!!edge&&edge.side==='before'&&!table.container&&!state.sliceDoc(0,Math.min(table.from,256)).trim()&&!state.sliceDoc(0,table.from).trim();
+				const after=!!edge&&edge.side!=='before'&&!table.container&&!state.sliceDoc(table.to,Math.min(state.doc.length,table.to+256)).trim()&&!state.sliceDoc(table.to).trim();
+				const lineText=state.doc.lineAt(table.from).text;
+				const needsQuoteFrame=table.container?.kind==='quote'||quoteLinePrefixPattern.test(lineText);
+				let frame:ContainerFrame|null=null;
+				if(needsQuoteFrame){
+					const outer=matchedPrev?.frame?.rails.cards[0];
+					if(matchedPrev?.frame&&outer&&reuse&&(
+						(matchedPrev.table===table&&reuse.oldEditFrom>outer.to+2)||
+						(matchedPrev.table.from+reuse.delta===table.from&&reuse.oldEditTo+2<outer.from&&(outer.listDepth??0)===0&&lineText.startsWith('>'))
+					)){
+						frame=matchedPrev.frame;
+					}else{
+						frame=containerBlockFrame(state,table.from,table.to);
+					}
+				}
+				const key=table.kind+':'+table.source;
+				if(matchedPrev&&matchedPrev.table===table&&matchedPrev.before===before&&matchedPrev.after===after&&matchedPrev.frame?.key===frame?.key){
+					models.set(key,matchedPrev.envelope);
+					entries.push(matchedPrev);
+					ranges.push(matchedPrev.range);
+					continue;
+				}
+				const session=new TableEditSession(table,table.to,matchedPrev?.envelope??models.get(key)??previous.get(key));
 				models.set(key,session.envelope);
-				const before=!!edge&&edge.side==='before'&&!table.container&&!state.sliceDoc(0,table.from).trim();
-				const after=!!edge&&edge.side!=='before'&&!table.container&&!state.sliceDoc(table.to).trim();
-				ranges.push(Decoration.replace({block:true,...(before?{inclusiveStart:false}:{}),...(after?{inclusiveEnd:false}:{}),widget:new TableWidget(session,options,containerBlockFrame(state,table.from,table.to))}).range(table.from,table.to));}
-			catch{/* Unsupported HTML retains the native/source editor; commands report its exact reason. */}
+				const range=Decoration.replace({block:true,...(before?{inclusiveStart:false}:{}),...(after?{inclusiveEnd:false}:{}),widget:new TableWidget(session,options,frame)}).range(table.from,table.to);
+				entries.push({table,before,after,frame,envelope:session.envelope,range});
+				ranges.push(range);
+			}catch{/* Unsupported HTML retains the native/source editor; commands report its exact reason. */}
 		}
-		for(const [from,edge] of listTableBoundaryRows(state,tables))ranges.push(Decoration.line({class:'paraflow-block-boundary-gap',attributes:{'data-paraflow-before':edge.before,'data-paraflow-after':edge.after}}).range(from));
-		return {decorations:Decoration.set(ranges,true),models};
+		const hasListTable=tables.some(t=>t.container?.kind==='list');
+		if(hasListTable){
+			for(const [from,gap] of listTableBoundaryRows(state,tables))ranges.push(Decoration.line({class:'paraflow-block-boundary-gap',attributes:{'data-paraflow-before':gap.before,'data-paraflow-after':gap.after}}).range(from));
+		}
+		return {decorations:Decoration.set(ranges,true),models,entries};
 	};
 	const field=StateField.define({
-		create(state){return {tables:findEditableTableSources(state),active:false,containers:false,decorations:Decoration.none,models:new Map<string,HtmlTable>()};},
-		update(value,tr){const active=tr.effects.find(effect=>effect.is(activation))?.value;
+		create(state){return {tables:findEditableTableSources(state),active:false,containers:false,decorations:Decoration.none,models:new Map<string,HtmlTable>(),entries:[] as readonly BuiltTableEntry[]};},
+		update(value,tr){
+			if(tr.docChanged){
+				recordTableDocChange(tr.startState.doc,tr.newDoc,tr.changes);
+				recordCalloutLineage(tr);
+			}
+			const active=tr.effects.find(effect=>effect.is(activation))?.value;
+			const languageSetState=Reflect.get(Language,'setState') as StateEffectType<unknown>;
+			const hasTableEffect=tr.effects.some(effect=>!effect.is(compositionStarted)&&!effect.is(compositionEnded)&&!effect.is(setVirtualTail)&&!effect.is(setEdgePointer)&&!isNumberingIntentEffect(effect)&&!isLineAttributesEffect(effect)&&!effect.is(languageSetState));
 			const tables=findEditableTableSources(tr.state);
-			if(tables===value.tables&&active===undefined&&!tr.reconfigured&&tr.startState.field(virtualTailState,false)===tr.state.field(virtualTailState,false)&&tr.startState.field(tableSourceRevealState)===tr.state.field(tableSourceRevealState))return value;
+			if(active===undefined&&!tr.reconfigured&&tr.startState.field(virtualTailState,false)===tr.state.field(virtualTailState,false)&&tr.startState.field(tableSourceRevealState,false)===tr.state.field(tableSourceRevealState,false)){
+				if(tables===value.tables&&(!hasTableEffect||!tables.some(t=>t.container?.kind==='quote')))return value;
+				if(!value.active)return {...value,tables};
+				if(!tables.length&&!value.tables.length)return value;
+				const needsBuild=(list:readonly TableSource[])=>list.some(t=>t.container?t.container.kind!=='quote'||value.containers:t.kind==='html');
+				if(!needsBuild(tables)&&!needsBuild(value.tables))return {...value,tables};
+				if(tables.length===value.tables.length&&!tr.state.field(virtualTailState,false)&&tables.every((t,i)=>t===value.tables[i])&&!tables.some(t=>t.container?.kind==='list'||t.container?.kind==='quote'))return value;
+			}
+			let reuse:{oldEditFrom:number;oldEditTo:number;delta:number}|null=null;
+			if(tr.docChanged&&!tr.reconfigured&&!hasTableEffect){
+				let oldEditFrom=Infinity,oldEditTo=-1,delta=0,safe=true;
+				tr.changes.iterChangedRanges((fromA,toA,fromB,toB)=>{
+					if(!safe)return;
+					if(!isSingleLineBlockStructureStable(tr.startState.doc,tr.newDoc,fromA,toA,fromB,toB)){safe=false;return;}
+					if(fromA<oldEditFrom)oldEditFrom=fromA;
+					if(toA>oldEditTo)oldEditTo=toA;
+					delta+=(toB-fromB)-(toA-fromA);
+				});
+				if(safe)reuse={oldEditFrom,oldEditTo,delta};
+			}
 			const enabled=active?.active??value.active,containers=active?.containers??value.containers;
-			return {tables,active:enabled,containers,...build(tr.state,tables,enabled,containers,value.models)};
+			const built=build(tr.state,tables,enabled,containers,value.models,value.entries,reuse);
+			if(
+				active===undefined&&built.entries.length===value.entries.length&&
+				built.entries.every((e,i)=>e===value.entries[i])&&
+				!tables.some(t=>t.container?.kind==='list')&&!value.tables.some(t=>t.container?.kind==='list')
+			){
+				return {...value,tables};
+			}
+			return {tables,active:enabled,containers,...built};
 		},provide:field=>Prec.highest(EditorView.decorations.from(field,value=>value.decorations)),
 	});
 	return [tableSourceRevealState,tableFocusOwner.of(view=>options.isActive(view)&&options.isActiveView?.(view)!==false),EditorView.editorAttributes.of(view=>({class:hasTableActivationRequest(view)?'paraflow-table-focus-pending':''})),EditorView.baseTheme({'&.paraflow-table-focus-pending > .cm-scroller .cm-cursorLayer':{visibility:'hidden'},'&.paraflow-table-focus-pending > .cm-scroller .cm-content':{caretColor:'transparent'},':is(.paraflow-block-widget-shell, .paraflow-container-block) > .paraflow-list-table-container':{boxSizing:'border-box',
@@ -212,20 +314,45 @@ export function createTableEditingExtension(options:TableEditingOptions):Extensi
 			});
 		};
 		const cancelFocus=(event:Event)=>{
+			if(!hasTableFocusOrActivation(view))return;
 			const target=event.target as HTMLElement;
 			if(isTableMenuTarget(target))return;
 			if(event.type==='focusin'&&(target===view.dom.ownerDocument.body||target===view.contentDOM))return;
 			if(target.closest?.('.paraflow-table-toolbar,.paraflow-table-menu,.paraflow-table-size-popup,.modal,.modal-container'))return;
 			clearTableFocus(view);
 		};
-		const cancelActivation=()=>{clearTableActivationResume(view);if(hasTableActivationRequest(view))clearTableFocus(view);};
+		const cancelActivation=()=>{if(!hasTableFocusOrActivation(view))return;clearTableActivationResume(view);if(hasTableActivationRequest(view))clearTableFocus(view);};
 		view.dom.ownerDocument.addEventListener('pointerdown',cancelFocus,true);view.dom.ownerDocument.addEventListener('focusin',cancelFocus,true);view.dom.addEventListener('keydown',cancelActivation,true);
-		const observer=new view.dom.ownerDocument.defaultView!.MutationObserver(refresh);observer.observe(view.contentDOM,{childList:true,subtree:true});
+		const hasTableWidgetNode=(nodes:NodeList):boolean=>{
+			for(let i=0;i<nodes.length;i++){
+				const node=nodes[i]!;if(node.nodeType!==1)continue;
+				const el=node as HTMLElement;
+				if(el.classList.contains('cm-table-widget')||el.getElementsByClassName('cm-table-widget').length>0)return true;
+			}
+			return false;
+		};
+		const onMutation=(records:MutationRecord[])=>{
+			if(pending||destroyed)return;
+			if(hasTableFocusRequest(view)||nativeTextSelection.hasWork()||nativeControls.hasDisconnectedWidget){refresh();return;}
+			for(let i=0;i<records.length;i++){
+				const r=records[i]!;
+				if(r.type==='attributes'||hasTableWidgetNode(r.addedNodes)||hasTableWidgetNode(r.removedNodes)){refresh();return;}
+				const target=r.target.nodeType===1?r.target as Element:r.target.parentElement;
+				if(target?.closest?.('.cm-table-widget')){refresh();return;}
+			}
+		};
+		const observer=new view.dom.ownerDocument.defaultView!.MutationObserver(onMutation);observer.observe(view.contentDOM,{childList:true,subtree:true});
 		refresh();return {update(update){
 			if(update.docChanged||update.selectionSet)clearTableActivationResume(view);
 			const active=options.isActive(view);
 			if(!active)actionLifecycles.set(view,lifecycle=Symbol());
-			if(update.docChanged||!active){clearTableActions(view);nativeContexts.delete(view);toolbar.hide();for(const controller of controllers.get(view)??[])controller.clearPreview();}toolbar.schedule();refresh();
+			if(update.docChanged||!active){clearTableActions(view);nativeContexts.delete(view);toolbar.hide();const set=controllers.get(view);if(set)for(const controller of set)controller.clearPreview();}
+			if(toolbar.hasActiveContext()||hasTableFocusRequest(view))toolbar.schedule();
+			const currentField=view.state.field(field);
+			const containers=view.state.facet(containerPresentation).some(owner=>owner.isActive(view)&&owner.isActiveState?.(view.state)!==false);
+			nativeControls.repairClasses(active);
+			const languageSetState=Reflect.get(Language,'setState') as StateEffectType<unknown>;
+			if(surface!==view.dom.parentElement||active!==currentField.active||containers!==currentField.containers||hasTableFocusRequest(view)||nativeTextSelection.hasWork()||nativeControls.hasDisconnectedWidget||update.transactions.some(tr=>tr.reconfigured||tr.effects.some(e=>!e.is(compositionStarted)&&!e.is(compositionEnded)&&!e.is(setVirtualTail)&&!e.is(setEdgePointer)&&!isNumberingIntentEffect(e)&&!isLineAttributesEffect(e)&&!e.is(languageSetState))))refresh();
 			const redo=update.transactions.find(transaction=>transaction.isUserEvent('redo'));
 			const destination=redo?.effects.find(effect=>effect.is(insertedRowFocus));
 			if(redo&&destination){

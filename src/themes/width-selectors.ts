@@ -1,4 +1,4 @@
-import * as css from 'css-tree';
+import * as css from './css-ast.js';
 
 const widthTokens = ['--paraflow-content-width', '--paraflow-text-width', '--paraflow-page-padding-left', '--paraflow-page-padding-right'];
 const textProperties = new Set(['font-family', 'font-size', 'font-weight', 'line-height', 'color', 'caret-color']);

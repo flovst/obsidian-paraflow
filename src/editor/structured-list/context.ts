@@ -2,14 +2,16 @@ import { syntaxTreeAvailable } from '@codemirror/language';
 import type { EditorSelection, EditorState } from '@codemirror/state';
 import {
 	analyzeSource,
+	analyzeSourceForProjection,
 	containingLine,
 	ownedBodyStart,
 	itemAtPosition,
+	snapshotFor,
 	type AnalyzedItem,
 	type SourceAnalysis,
 } from './context-analysis.js';
 import { normalizeStructuralBoundary } from './context-boundaries.js';
-import { buildListScope, buildOrdinaryScope } from './context-scopes.js';
+import { buildListScope, buildOrdinaryScope, buildSelectionOnlyOrdinaryScope } from './context-scopes.js';
 import {
 	buildSelectionFromAnalysis,
 	selectionGate,
@@ -27,6 +29,7 @@ import type {
 	SourceRange,
 } from './model.js';
 import { buildProjectionOwnedLines } from './projection-owned-lines.js';
+import { isPositionDefinitelyOutsideProjectedLists } from './projection.js';
 import { discoverListItem, enumerateListItems } from './syntax.js';
 
 export { normalizeStructuralBoundary };
@@ -100,8 +103,14 @@ function buildAnalyzedListContext(
 	};
 }
 
+const fullAnalyses = new WeakMap<EditorState, SourceAnalysis>();
+
 function enumerateAnalysis(state: EditorState): SourceAnalysis {
-	return analyzeSource(state, enumerateListItems(state));
+	const cached = fullAnalyses.get(state);
+	if (cached) return cached;
+	const analysis = analyzeSource(state, enumerateListItems(state));
+	fullAnalyses.set(state, analysis);
+	return analysis;
 }
 
 export function buildListContext(
@@ -110,6 +119,7 @@ export function buildListContext(
 	runtime: ContextRuntime,
 ): ListContext | null {
 	if (!caretGate(state, runtime)) return null;
+	if (isPositionDefinitelyOutsideProjectedLists(state, position)) return null;
 	const analysis = enumerateAnalysis(state);
 	const line = containingLine(analysis.lines, position);
 	if (line.codeLeaf || line.mathLeaf) return null;
@@ -117,6 +127,24 @@ export function buildListContext(
 	return item && discoverListItem(state, position)
 		? buildAnalyzedListContext(analysis, item, position, state, runtime)
 		: null;
+}
+
+function fastOrdinaryNavigationContext(
+	position: number,
+	state: EditorState,
+	runtime: ContextRuntime,
+	assoc: NavigationContext['assoc'],
+): NavigationContext {
+	const line = state.doc.lineAt(position);
+	return {
+		assoc,
+		caret: position,
+		editScope: buildSelectionOnlyOrdinaryScope(runtime, state.doc.length),
+		kind: 'ordinary',
+		line: { from: line.from, to: line.to },
+		selection: selectionSnapshot(state.selection),
+		source: snapshotFor(state),
+	};
 }
 
 function ordinaryNavigationContext(
@@ -137,6 +165,15 @@ function ordinaryNavigationContext(
 	};
 }
 
+function canBuildFastOrdinaryNavigation(
+	state: EditorState,
+	position: number,
+	runtime: ContextRuntime,
+): boolean {
+	if (!isPositionDefinitelyOutsideProjectedLists(state, position)) return false;
+	return runtime.editIntent === 'none' || state.doc.lineAt(position).number < state.doc.lines;
+}
+
 export function buildNavigationContext(
 	state: EditorState,
 	position: number,
@@ -144,6 +181,9 @@ export function buildNavigationContext(
 	assoc: NavigationContext['assoc'] = state.selection.main.assoc,
 ): NavigationContext | null {
 	if (!navigationGate(state, runtime)) return null;
+	if (canBuildFastOrdinaryNavigation(state, position, runtime)) {
+		return fastOrdinaryNavigationContext(position, state, runtime, assoc);
+	}
 	const analysis = enumerateAnalysis(state);
 	const item = itemAtPosition(analysis, position);
 	if (!item || containingLine(analysis.lines, position).codeLeaf) return { ...ordinaryNavigationContext(analysis, position, state, runtime), assoc };
@@ -166,7 +206,8 @@ export function buildProjectionContexts(
 	state: EditorState,
 	items: readonly ListItemSyntax[],
 ): readonly ProjectionListContext[] {
-	const analysis = analyzeSource(state, items);
+	if (items.length === 0) return [];
+	const analysis = analyzeSourceForProjection(state, items);
 	const ownedLines = buildProjectionOwnedLines(
 		analysis,
 		syntaxTreeAvailable(state, state.doc.length),

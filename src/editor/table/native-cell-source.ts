@@ -34,7 +34,10 @@ export function createNativeCellSourceEditing(
 		private compartment:Compartment|null=null;
 		private enabled=false;
 		constructor(readonly view:EditorView){view.dom.addEventListener('focusin',this.schedule,true);view.dom.addEventListener('compositionend',this.schedule,true);this.schedule();}
-		update():void {this.schedule();}
+		update():void {
+			if(!this.current&&!resolve(this.view))return;
+			this.schedule();
+		}
 		private schedule=()=>{
 			if(this.pending||this.destroyed)return;this.pending=true;
 			queueMicrotask(()=>{this.pending=false;if(!this.destroyed)this.refresh();});

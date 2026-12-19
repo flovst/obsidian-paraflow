@@ -54,29 +54,43 @@ function markerClasses(marker: StructuredListMarker): string {
 	return [...new Set(classes)].join(' ');
 }
 
-function updateMarkerLabel(dom: HTMLElement, label: string | null): void {
-	if (label === null) {
-		dom.replaceChildren();
-		return;
-	}
+function existingLabelElement(dom: HTMLElement): HTMLElement | null {
 	const current = dom.firstElementChild;
-	const labelDom = dom.childNodes.length === 1 &&
+	return dom.childNodes.length === 1 &&
 		current?.tagName === 'BDI' &&
 		current.classList.contains(LABEL_CLASS)
 		? current as HTMLElement
-		: createDetachedEl(dom.ownerDocument, 'bdi');
+		: null;
+}
+
+function updateMarkerLabel(dom: HTMLElement, label: string | null): void {
+	if (label === null) {
+		if (dom.childNodes.length > 0) dom.replaceChildren();
+		return;
+	}
+	const existing = existingLabelElement(dom);
+	if (existing) {
+		if (existing.textContent !== label) existing.textContent = label;
+		return;
+	}
+	const labelDom = createDetachedEl(dom.ownerDocument, 'bdi');
 	labelDom.className = LABEL_CLASS;
 	labelDom.setAttribute('dir', 'ltr');
 	labelDom.textContent = label;
-	if (labelDom !== current || dom.childNodes.length !== 1) dom.replaceChildren(labelDom);
+	dom.replaceChildren(labelDom);
+}
+
+function setAttrIfChanged(dom: HTMLElement, name: string, value: string): void {
+	if (dom.getAttribute(name) !== value) dom.setAttribute(name, value);
 }
 
 function updateOwnedMarker(dom: HTMLElement, marker: StructuredListMarker): void {
-	dom.className = markerClasses(marker);
+	const nextClass = markerClasses(marker);
+	if (dom.className !== nextClass) dom.className = nextClass;
 	updateMarkerLabel(dom, marker.label);
-	dom.setAttribute('aria-hidden', 'true');
-	dom.setAttribute('contenteditable', 'false');
-	dom.setAttribute('draggable', 'false');
+	setAttrIfChanged(dom, 'aria-hidden', 'true');
+	setAttrIfChanged(dom, 'contenteditable', 'false');
+	setAttrIfChanged(dom, 'draggable', 'false');
 }
 
 function sameMarker(left: StructuredListMarker, right: StructuredListMarker): boolean {
@@ -243,16 +257,30 @@ export class TaskPrefixWidget extends WidgetType {
 		return prefix;
 	}
 
+	private syncTaskMarkerAndCheckbox(dom: HTMLElement, prev: TaskPrefixWidget): void {
+		if (!sameMarker(prev.marker, this.marker)) {
+			const nextClass = `paraflow-task-prefix paraflow-task-prefix--${this.marker.label === null ? 'unordered' : 'ordered'}`;
+			if (dom.className !== nextClass) dom.className = nextClass;
+			updateOwnedMarker(dom.querySelector<HTMLElement>('.paraflow-list-marker')!, this.marker);
+		}
+		if (prev.checked !== this.checked) {
+			const checkbox = dom.querySelector<HTMLInputElement>('.paraflow-task-checkbox')!;
+			checkbox.checked = this.checked;
+			checkbox.dataset.task = this.checked ? 'x' : '';
+		}
+	}
+
 	updateDOM(dom: HTMLElement): boolean {
-		if (!taskWidgets.has(dom)) return false;
-		dom.className = `paraflow-task-prefix paraflow-task-prefix--${this.marker.label === null ? 'unordered' : 'ordered'}`;
-		updateOwnedMarker(dom.querySelector<HTMLElement>('.paraflow-list-marker')!, this.marker);
-		dom.querySelector<HTMLElement>('.paraflow-task-marker-separator')!.textContent = this.markerSeparator;
-		dom.querySelector<HTMLElement>('.paraflow-task-content-separator')!.textContent = this.contentSeparator;
-		const checkbox = dom.querySelector<HTMLInputElement>('.paraflow-task-checkbox')!;
-		checkbox.checked = this.checked;
-		checkbox.dataset.task = this.checked ? 'x' : '';
+		const prev = taskWidgets.get(dom);
+		if (!prev) return false;
 		taskWidgets.set(dom, this);
+		this.syncTaskMarkerAndCheckbox(dom, prev);
+		if (prev.markerSeparator !== this.markerSeparator) {
+			dom.querySelector<HTMLElement>('.paraflow-task-marker-separator')!.textContent = this.markerSeparator;
+		}
+		if (prev.contentSeparator !== this.contentSeparator) {
+			dom.querySelector<HTMLElement>('.paraflow-task-content-separator')!.textContent = this.contentSeparator;
+		}
 		return true;
 	}
 }

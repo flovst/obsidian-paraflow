@@ -2,6 +2,7 @@ import { RangeSet, StateEffect, StateField, type Extension } from '@codemirror/s
 import { Decoration, EditorView, ViewPlugin, type DecorationSet } from '@codemirror/view';
 
 const setLineAttributes = StateEffect.define<DecorationSet>();
+export function isLineAttributesEffect(effect: StateEffect<unknown>): boolean { return effect.is(setLineAttributes); }
 const lineAttributes = StateField.define<DecorationSet>({
 	create: () => Decoration.none,
 	update(value, transaction) {
@@ -14,20 +15,31 @@ const lineAttributes = StateField.define<DecorationSet>({
 const attribute = 'data-paraflow-list-rhythm';
 const lineKeys = [attribute, 'data-paraflow-empty-line', 'data-paraflow-table-carrier', 'data-paraflow-children'];
 const item = (element: Element | null): boolean => !!element &&
-	element.matches(':is(.HyperMD-list-line,.paraflow-list-owned-line):not(.paraflow-list-owned-blank-line)');
+	(element.classList.contains('HyperMD-list-line') || element.classList.contains('paraflow-list-owned-line')) &&
+	!element.classList.contains('paraflow-list-owned-blank-line');
 const owned = (element: Element | null): boolean => !!element &&
-	element.matches(':is(.paraflow-list-marker-line,.paraflow-list-owned-line)');
+	(element.classList.contains('paraflow-list-marker-line') || element.classList.contains('paraflow-list-owned-line'));
 const blank = (element: Element | null): boolean => !!element?.classList.contains('paraflow-list-owned-blank-line');
 const continuation = (element: Element | null): boolean => !!element &&
 	element.classList.contains('paraflow-list-continuation-line');
+const isWrapperElement = (element: Element): boolean =>
+	element.tagName === 'LI' ||
+	element.classList.contains('cm-indent') ||
+	element.classList.contains('HyperMD-list-line') ||
+	element.classList.contains('cm-formatting-list');
 const structuralClasses = new Set([
 	'HyperMD-list-line', 'paraflow-list-owned-line', 'paraflow-list-owned-blank-line',
 	'paraflow-list-marker-line', 'paraflow-list-continuation-line', 'paraflow-list-empty-body-line',
 	'cm-table-widget',
 ]);
-const structure = (classes: string | null): string => (classes ?? '').split(/\s+/)
+const structure = (classes: string | null): string => !classes ? '' : classes.split(/\s+/)
 	.filter(name => structuralClasses.has(name)).sort().join(' ');
-const wrapperSelector = ':is(.cm-indent,.HyperMD-list-line,.cm-formatting-list,li)';
+function collectDescendantWrappers(root: Element, out: Set<Element>): void {
+	for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
+		if (isWrapperElement(child)) out.add(child);
+		if (child.firstElementChild) collectDescendantWrappers(child, out);
+	}
+}
 
 /** Rendered siblings include folds, viewport gaps and block widgets, unlike source lines. */
 class RenderedDOMOwnership {
@@ -46,7 +58,7 @@ class RenderedDOMOwnership {
 			attributeFilter: ['class', 'data-paraflow-before'],
 		});
 		for (const row of view.contentDOM.children) this.pending.add(row);
-		for (const wrapper of view.contentDOM.querySelectorAll(wrapperSelector)) this.wrappers.add(wrapper);
+		collectDescendantWrappers(view.contentDOM, this.wrappers);
 		this.flush(undefined, true);
 	}
 
@@ -63,15 +75,20 @@ class RenderedDOMOwnership {
 	}
 
 	private wrapperAncestors(element: Element): void {
-		if (element.closest('.cm-content') !== this.view.contentDOM) return;
+		let insideContent = false;
+		for (let current: Element | null = element; current; current = current.parentElement) {
+			if (current === this.view.contentDOM) { insideContent = true; break; }
+		}
+		if (!insideContent) return;
 		for (let current: Element | null = element; current && current !== this.view.contentDOM; current = current.parentElement) {
-			if (current.matches(wrapperSelector)) this.wrappers.add(current);
+			if (isWrapperElement(current)) this.wrappers.add(current);
 		}
 	}
 
 	flush(records = this.observer.takeRecords(), committed = false): void {
 		// A redraw may strip attributes applied directly to split fragments.
 		let reconcile = this.split && this.view.inView;
+		if (!records.length && !this.pending.size && !this.wrappers.size && !reconcile) return;
 		for (const record of records) {
 			this.wrapperAncestors(record.target as Element);
 			if (record.type === 'attributes') {
@@ -91,8 +108,8 @@ class RenderedDOMOwnership {
 				for (const child of record.addedNodes) if (child.nodeType === 1) {
 					const element = child as Element;
 					if (element.parentElement === this.view.contentDOM) this.nearby(element);
-					if (element.matches(wrapperSelector)) this.wrappers.add(element);
-					for (const wrapper of element.querySelectorAll(wrapperSelector)) this.wrappers.add(wrapper);
+					if (isWrapperElement(element)) this.wrappers.add(element);
+					if (element.firstElementChild) collectDescendantWrappers(element, this.wrappers);
 				}
 			}
 		}
@@ -123,7 +140,7 @@ class RenderedDOMOwnership {
 				owned(row) && blank(next) && owned(next?.nextElementSibling ?? null) ? 'base-blank-before' : '',
 			].filter(Boolean).join(' ');
 			if (relations) attributes[attribute] = relations;
-			const children = row.matches(wrapperSelector) ? this.rows.get(row)?.['data-paraflow-children'] : undefined;
+			const children = isWrapperElement(row) ? this.rows.get(row)?.['data-paraflow-children'] : undefined;
 			if (children) attributes['data-paraflow-children'] = children;
 			if (!reconcile && lineKeys.some(key => attributes[key] !== previousAttributes?.[key])) reconcile = true;
 			this.rows.set(row, attributes);

@@ -153,15 +153,15 @@ const pointerReleaseReconciliationField = StateField.define<PointerReleaseReconc
 	},
 });
 
-function isWholeDocumentSelection(state: EditorState): boolean {
-	const { main, ranges } = state.selection;
-	return ranges.length === 1 && !main.empty && main.from === 0 && main.to === state.doc.length;
+function isWholeDocumentSelection(selection: EditorSelection, docLength: number): boolean {
+	const { main, ranges } = selection;
+	return ranges.length === 1 && !main.empty && main.from === 0 && main.to === docLength;
 }
 
 function canOwnSelection(transaction: Transaction): boolean {
 	return transaction.newSelection.ranges.length === 1 &&
 		!transaction.newSelection.main.empty &&
-		!isWholeDocumentSelection(transaction.state) &&
+		!isWholeDocumentSelection(transaction.newSelection, transaction.newDoc.length) &&
 		excludedSelectionModeForTransaction(transaction) === null;
 }
 
@@ -269,6 +269,15 @@ export function selectionProjectionCoverage(state: EditorState): EditorSelection
 
 export function selectionPointerPressed(state: EditorState): boolean {
 	return state.field(pointerPressedStateField, false) ?? false;
+}
+
+export function isBenignSelectionSessionEffect(effect: StateEffect<unknown>, startState: EditorState): boolean {
+	if (effect.is(pointerPressed) || effect.is(beginClearing) || effect.is(beginRelease) ||
+		effect.is(settleSession) || effect.is(beginSourcePointer)) return true;
+	if (effect.is(viewPresentationActive)) {
+		return effect.value === startState.field(selectionPresentationViewActiveField, false);
+	}
+	return false;
 }
 
 const selectionPresentationSessionPlugin = ViewPlugin.define((view) => {

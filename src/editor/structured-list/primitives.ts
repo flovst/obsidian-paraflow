@@ -424,12 +424,15 @@ export function renumberOrderedItems(
 	return fragment(scope, regionIds, changes, null);
 }
 
-function characterRange(text: string, position: number, direction: 'backward' | 'forward'): SourceRange {
+function characterRange(source: SourceSnapshot, position: number, direction: 'backward' | 'forward'): SourceRange {
 	if (direction === 'forward') {
-		const point = text.codePointAt(position);
+		const slice = source.slice({ from: position, to: Math.min(source.length, position + 2) });
+		const point = slice.codePointAt(0);
 		return { from: position, to: position + (point !== undefined && point > 0xffff ? 2 : 1) };
 	}
-	const previous = text.charCodeAt(position - 1);
+	const start = Math.max(0, position - 2);
+	const slice = source.slice({ from: start, to: position });
+	const previous = slice.charCodeAt(slice.length - 1);
 	const startsPair = previous >= 0xdc00 && previous <= 0xdfff && position >= 2;
 	return { from: position - (startsPair ? 2 : 1), to: position };
 }
@@ -440,7 +443,7 @@ export function deleteVisibleCharacter(
 	direction: 'backward' | 'forward',
 ): EditPlanFragment {
 	const region = regionFor(context.editScope, contentRegionId, 'current-content');
-	const deletion = characterRange(context.source.text, context.caret, direction);
+	const deletion = characterRange(context.source, context.caret, direction);
 	if (deletion.from < region.range.from || deletion.to > region.range.to) {
 		throw new RangeError('Visible character is outside the current content region');
 	}

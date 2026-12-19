@@ -5,7 +5,7 @@ import type {CellPosition,CellRectangle,TableModel} from './model';
 import {closeSelection} from './grid';
 import {findEditableTableSources,TableEditSession,type TableSource} from './edit-session';
 import {formatMarkdownTable,replaceTableSource} from './toolbar-source';
-import {bookmarkRange,rangeFromBookmark,type TableActionTarget,type TextBookmark} from './action-target';
+import {bookmarkRange,rangeFromBookmark,resolveHtmlTableFrom,type TableActionTarget,type TextBookmark} from './action-target';
 import {showTextPreview} from './text-preview';
 import type {RowStructureChange} from './group-reconciliation';
 
@@ -92,7 +92,8 @@ export class NativeTableTarget implements TableActionTarget {
 			const content=native.querySelector<HTMLElement>('.cm-content'),nested=content?EditorView.findFromDOM(content):null;
 			if(nested&&nested!==this.view){const model=this.session.table.cells.find(cell=>cell.row===bookmark.cell.row&&cell.column===bookmark.cell.column)!;const rendered=new native.ownerDocument.defaultView!.DOMParser().parseFromString(model.html,'text/html').body.textContent??'';const offsets=mapRenderedTextSelection(nested.state.doc.toString(),bookmark.from,bookmark.to,rendered);if(!offsets)throw new Error('文字选区已变化，请重新选择。');nested.dispatch({selection:{anchor:offsets.from,head:offsets.to}});nested.focus();return;}
 		}
-		const cell=this.view.dom.querySelector<HTMLElement>(`.paraflow-html-table-editor[data-pf-table-from="${this.session.target.from}"] [data-pf-row="${bookmark.cell.row}"][data-pf-column="${bookmark.cell.column}"]`)??native;
+		const htmlRoot=Array.from(this.view.dom.querySelectorAll<HTMLElement>('.paraflow-html-table-editor')).find(element=>resolveHtmlTableFrom(this.view,element)===this.session.target.from);
+		const cell=htmlRoot?.querySelector<HTMLElement>(`[data-pf-row="${bookmark.cell.row}"][data-pf-column="${bookmark.cell.column}"]`)??native;
 		if(!cell)return;cell.focus();const range=rangeFromBookmark(cell,bookmark);const selection=cell.ownerDocument.getSelection();selection?.removeAllRanges();selection?.addRange(range);
 	}
 	clearPreview():void {this.restore?.();this.restore=undefined;}

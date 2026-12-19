@@ -22,7 +22,7 @@ export const INLINE_PROJECTION_CSS = `
 	.paraflow-html-break-hint,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor .cm-content[contenteditable] .cm-line
-	.paraflow-html-break-hint * {
+	.paraflow-html-break-hint :where(span) {
 	font-family: var(--font-text);
 	font-size: 1em;
 	font-style: normal;
@@ -39,7 +39,7 @@ export const INLINE_PROJECTION_CSS = `
 	.paraflow-html-break-hint,
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor
-	.paraflow-html-break-hint *,
+	.paraflow-html-break-hint :where(span),
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor.paraflow-inline-active .cm-content[contenteditable] .cm-line
 	.paraflow-inline-source-active,

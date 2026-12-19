@@ -6,10 +6,48 @@ import { selectionModeAnnotation } from './input-state.js';
 
 export interface BlockBodyLine { readonly from: number; readonly to: number }
 
+function isGapChar(code: number, ch: string): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13 || code === 62 || (code >= 128 && /\s/u.test(ch));
+}
+
+export function scanAdjacentGapLimit(doc: EditorState['doc'], head: number, forward: boolean): number {
+	let limit = head;
+	if (forward) {
+		outer: for (const part of doc.iterRange(head)) {
+			for (let i = 0; i < part.length; i++) {
+				if (!isGapChar(part.charCodeAt(i), part[i]!)) break outer;
+				limit++;
+			}
+		}
+	} else {
+		outer: for (const part of doc.iterRange(head, 0)) {
+			for (let i = part.length - 1; i >= 0; i--) {
+				if (!isGapChar(part.charCodeAt(i), part[i]!)) break outer;
+				limit--;
+			}
+		}
+	}
+	return limit;
+}
+
 /** Paragraph endpoints are discovered inside their containers, including list continuations. */
 export function adjacentBlock<Block extends BlockBodyLine>(state: EditorState, blocks: readonly Block[], forward: boolean):
 	{ block: Block; current: BlockBodyLine; next: BlockBodyLine | undefined } | null {
-	const head = state.selection.main.head, paragraphs: BlockBodyLine[] = [];
+	if (!blocks.length) return null;
+	const head = state.selection.main.head;
+	if (forward ? head >= state.doc.length : head <= 0) return null;
+	const gapLimit = scanAdjacentGapLimit(state.doc, head, forward);
+	if (gapLimit === head) return null;
+	let hasCandidateBlock = false;
+	for (let i = 0; i < blocks.length; i++) {
+		const b = blocks[i]!;
+		if (forward ? (head < b.from && b.from <= gapLimit) : (gapLimit <= b.to && b.to < head)) {
+			hasCandidateBlock = true;
+			break;
+		}
+	}
+	if (!hasCandidateBlock) return null;
+	const paragraphs: BlockBodyLine[] = [];
 	const tree = contentSyntaxTree(state);
 	const owner = (position: number): string => {
 		const ancestors: string[] = [];

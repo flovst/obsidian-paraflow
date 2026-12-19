@@ -1,4 +1,4 @@
-import { syntaxTreeAvailable } from '@codemirror/language';
+import { Language, syntaxTreeAvailable } from '@codemirror/language';
 import { mathSyntaxTree as syntaxTree } from '../math/semantic-tree.js';
 import {
 	EditorSelection,
@@ -8,6 +8,7 @@ import {
 	type EditorState,
 	type Extension,
 	type SelectionRange,
+	type StateEffectType,
 	type Text,
 } from '@codemirror/state';
 import {
@@ -20,7 +21,7 @@ import {
 import type { SyntaxNode, Tree } from '@lezer/common';
 import { inlineHtmlConstruct, InlineHtmlWidget, type InlineHtmlRenderer } from './inline-html.js';
 import { LiteralStrikeWidget, malformedNativeStrikeRanges } from './malformed-native-strike.js';
-import { unresolvedShortcutReferences } from './literal-reference.js';
+import { propagateReferenceIndex, unresolvedShortcutReferences } from './literal-reference.js';
 import { destinationText, linkDestination, type LinkStatus } from './link-target.js';
 import { ownsTildeRun, shorthandSettings } from '../shorthand/tilde-run.js';
 import { contentSyntaxTree } from '../callout/projection.js';
@@ -955,6 +956,17 @@ const semanticConstructs = new WeakMap<Text, {
 	tree: Tree; pending: readonly PendingMathRange[]; constructs: readonly InlineSemanticConstruct[];
 }>();
 
+interface ScopedSemanticSnapshot {
+	readonly tree: Tree;
+	readonly pending: readonly PendingMathRange[];
+	readonly queries: {
+		readonly spans: readonly SourceSpan[];
+		readonly pendingContent: Tree | null;
+		readonly constructs: readonly InlineSemanticConstruct[];
+	}[];
+}
+const scopedSemanticConstructs = new WeakMap<Text, ScopedSemanticSnapshot>();
+
 export function discoverInlineSemanticConstructs(
 	state: EditorState,
 	requiredRanges?: readonly SelectionRange[],
@@ -971,6 +983,20 @@ export function discoverInlineSemanticConstructs(
 	// complete discovery can serve other consumers; partial parse results stay local.
 	if (cached?.tree === tree && cached.pending === pending) return requiredRanges
 		? cached.constructs.filter(item => requiredRanges.some(range => relevantToRange(state, item, range))) : cached.constructs;
+	const pendingContent = pending.length > 0 && (!spans || spans.some(span =>
+		pending.some(item => span.from <= item.to && item.from <= span.to))) ? contentSyntaxTree(state) : null;
+	if (spans && requiredRanges) {
+		let scoped = scopedSemanticConstructs.get(state.doc);
+		if (!scoped || scoped.tree !== tree || scoped.pending !== pending) {
+			scoped = { tree, pending, queries: [] };
+			scopedSemanticConstructs.set(state.doc, scoped);
+		}
+		const hit = scoped.queries.find(q => q.pendingContent === pendingContent && q.spans.length === spans.length &&
+			q.spans.every((s, idx) => s.from === spans[idx]!.from && s.to === spans[idx]!.to));
+		if (hit) {
+			return hit.constructs.filter(item => requiredRanges.some(range => relevantToRange(state, item, range)));
+		}
+	}
 	const found = new Map<string, InlineSemanticConstruct>();
 	const context: DiscoveryContext = {
 		flatLinks: new Map(),
@@ -993,16 +1019,22 @@ export function discoverInlineSemanticConstructs(
 		tree.iterate({ enter: (ref) => addHostNode(ref.node) });
 	}
 	// HyperMD tokenizes the entire unfinished suffix as math; ordinary ownership is local to pending ranges.
-	for (const pending of pendingMathRanges(state)) {
-		if (spans && !spans.some(span => span.from <= pending.to && pending.from <= span.to)) continue;
-		contentSyntaxTree(state).iterate({ from: pending.from, to: pending.to, enter(ref) {
+	for (const pendingItem of pending) {
+		if (spans && !spans.some(span => span.from <= pendingItem.to && pendingItem.from <= span.to)) continue;
+		(pendingContent ?? contentSyntaxTree(state)).iterate({ from: pendingItem.from, to: pendingItem.to, enter(ref) {
 			if (pendingMathAt(state, ref.from, ref.to)) addNode(ref.node);
 		} });
 	}
 	const constructs = [...foldFlatStrongEmphasis([...found.values()])].sort((left, right) =>
 		left.editFrom - right.editFrom || right.editTo - left.editTo ||
 		left.kind.localeCompare(right.kind));
-	if (!requiredRanges) semanticConstructs.set(state.doc, { tree, pending, constructs });
+	if (!requiredRanges) {
+		semanticConstructs.set(state.doc, { tree, pending, constructs });
+	} else if (spans) {
+		const scoped = scopedSemanticConstructs.get(state.doc)!;
+		if (scoped.queries.length === 4) scoped.queries.shift();
+		scoped.queries.push({ spans, pendingContent, constructs });
+	}
 	return constructs.filter((item) => (!requiredRanges ||
 		requiredRanges.some((range) => relevantToRange(state, item, range))));
 }
@@ -1064,8 +1096,45 @@ function bodyRanges(item: InlineSemanticConstruct): readonly SourceSpan[] {
 	return bodies;
 }
 
+function mapSourceSpan(span: SourceSpan, changes: ChangeDesc): SourceSpan {
+	return { from: changes.mapPos(span.from, 1), to: changes.mapPos(span.to, -1) };
+}
+
+function mapLiteralRanges(ranges: readonly SourceSpan[], changes: ChangeDesc): readonly SourceSpan[] {
+	return ranges.length === 0 ? ranges : ranges.map(range => mapSourceSpan(range, changes));
+}
+
+function spliceLiteralRanges(
+	existing: readonly SourceSpan[],
+	dirtyFrom: number,
+	dirtyTo: number,
+	local: readonly SourceSpan[],
+): readonly SourceSpan[] {
+	const kept = existing.filter(range => range.to < dirtyFrom || range.from > dirtyTo);
+	const added = local.filter(range => range.from >= dirtyFrom && range.to <= dirtyTo);
+	if (kept.length === 0) return added;
+	if (added.length === 0) return kept;
+	return [...kept, ...added].sort((a, b) => a.from - b.from || a.to - b.to);
+}
+
 function mapConstruct(item: InlineSemanticConstruct, changes: ChangeDesc): InlineSemanticConstruct {
-	return { ...item, editFrom: changes.mapPos(item.editFrom, 1), editTo: changes.mapPos(item.editTo, -1) };
+	return {
+		...item,
+		editFrom: changes.mapPos(item.editFrom, 1),
+		editTo: changes.mapPos(item.editTo, -1),
+		sourceRanges: item.sourceRanges.map(range => ({
+			...range,
+			from: changes.mapPos(range.from, 1),
+			to: changes.mapPos(range.to, -1),
+		})),
+		...(item.htmlBodies ? {
+			htmlBodies: item.htmlBodies.map(body => ({
+				...body,
+				from: changes.mapPos(body.from, 1),
+				to: changes.mapPos(body.to, -1),
+			})),
+		} : {}),
+	};
 }
 
 function bodyDecorations(item: InlineSemanticConstruct): ReturnType<Decoration['range']>[] {
@@ -1092,7 +1161,12 @@ function projectionDecorations(
 	missingLink: (item: InlineSemanticConstruct) => boolean,
 	renderInlineHtml?: InlineHtmlRenderer,
 	editLinksOnPlainClick?: () => boolean,
-): { readonly decorations: DecorationSet; readonly nativeOwners: DecorationSet; readonly active: readonly InlineSemanticConstruct[] } {
+): {
+	readonly decorations: DecorationSet;
+	readonly literals: readonly SourceSpan[];
+	readonly nativeOwners: DecorationSet;
+	readonly active: readonly InlineSemanticConstruct[];
+} {
 	const visibleSelections = visibleRanges.map(({ from, to }) => EditorSelection.range(from, to));
 	const strikeCorrections = malformedNativeStrikeRanges(state, visibleRanges);
 	const discovered = discoverInlineSemanticConstructs(state, visibleSelections)
@@ -1150,13 +1224,14 @@ function projectionDecorations(
 	for (const range of strikeCorrections) {
 		nativeOwners.push(Decoration.mark({ class: 'paraflow-invalid-native-strike' }).range(range.from, range.to));
 	}
-	for (const range of literalFormattingMarkers(state, visibleRanges)) {
+	const literals = literalFormattingMarkers(state, visibleRanges);
+	for (const range of literals) {
 		nativeOwners.push(Decoration.mark({ class: 'paraflow-literal-inline-marker' }).range(range.from, range.to));
 	}
 	for (const range of unresolvedShortcutReferences(state, visibleRanges)) {
 		nativeOwners.push(Decoration.mark({ class: 'paraflow-literal-reference' }).range(range.from, range.to));
 	}
-	return { active, decorations: Decoration.set(ranges, true), nativeOwners: Decoration.set(nativeOwners, true) };
+	return { active, decorations: Decoration.set(ranges, true), literals, nativeOwners: Decoration.set(nativeOwners, true) };
 }
 
 function unpairedCodeBody(state: EditorState, marker: SyntaxNode, constructs: readonly InlineSemanticConstruct[]) {
@@ -1220,6 +1295,276 @@ export function literalFormattingMarkers(
 	return literals;
 }
 
+interface HtmlLineCache {
+	readonly tree: Tree;
+	readonly pending: readonly PendingMathRange[];
+	readonly byLine: Map<number, readonly InlineSemanticConstruct[]>;
+}
+const htmlLineCaches = new WeakMap<Text, HtmlLineCache>();
+const lineInlineSyntaxPattern = /[*_~=\x60\\[\]()<>$!&:]/u;
+const linkRefLineStartPattern = /^[ \t]{0,3}\[/u;
+
+function cachedInlineHtmlOnLine(
+	state: EditorState,
+	lineFrom: number,
+	lineTo: number,
+): readonly InlineSemanticConstruct[] {
+	if (!syntaxTreeAvailable(state, lineTo)) return [];
+	const tree = syntaxTree(state);
+	const pending = pendingMathRanges(state);
+	let cache = htmlLineCaches.get(state.doc);
+	if (!cache || cache.tree !== tree || cache.pending !== pending) {
+		cache = { tree, pending, byLine: new Map() };
+		htmlLineCaches.set(state.doc, cache);
+	}
+	let html = cache.byLine.get(lineFrom);
+	if (!html) {
+		html = discoverInlineSemanticConstructs(state, [EditorSelection.range(lineFrom, lineTo)])
+			.filter(item => item.kind === 'inline-html' && hasLineLocalSourceRanges(state, item));
+		cache.byLine.set(lineFrom, html);
+	}
+	return html;
+}
+
+function clipToVisibleRanges(
+	visibleRanges: readonly { readonly from: number; readonly to: number }[],
+	dirtyFrom: number,
+	dirtyTo: number,
+): readonly SourceSpan[] {
+	const clipped: SourceSpan[] = [];
+	for (const v of visibleRanges) {
+		const from = Math.max(v.from, dirtyFrom);
+		const to = Math.min(v.to, dirtyTo);
+		if (from < to || (from === to && dirtyFrom === dirtyTo && v.from === v.to)) {
+			clipped.push({ from, to });
+		}
+	}
+	return clipped;
+}
+
+function inspectLineDecorations(
+	decorations: DecorationSet,
+	nativeOwners: DecorationSet,
+	lineFrom: number,
+	lineTo: number,
+): { readonly hasAny: boolean; readonly crossesBoundary: boolean } {
+	let hasAny = false;
+	let crossesBoundary = false;
+	const check = (from: number, to: number): void => {
+		hasAny = true;
+		if (from < lineFrom || to > lineTo) crossesBoundary = true;
+	};
+	nativeOwners.between(lineFrom, lineTo, check);
+	if (!crossesBoundary) decorations.between(lineFrom, lineTo, check);
+	return { hasAny, crossesBoundary };
+}
+
+function expandLocalParagraphWindow(doc: Text, lineNumber: number): SourceSpan {
+	const editedLine = doc.line(lineNumber);
+	let startLine = lineNumber;
+	let endLine = lineNumber;
+	const maxRadius = 16;
+	while (startLine > 1 && lineNumber - startLine < maxRadius && doc.line(startLine - 1).text.trim().length > 0) {
+		startLine--;
+	}
+	while (endLine < doc.lines && endLine - lineNumber < maxRadius && doc.line(endLine + 1).text.trim().length > 0) {
+		endLine++;
+	}
+	const clamped = (startLine > 1 && doc.line(startLine - 1).text.trim().length > 0) ||
+		(endLine < doc.lines && doc.line(endLine + 1).text.trim().length > 0);
+	return clamped
+		? { from: editedLine.from, to: editedLine.to }
+		: { from: doc.line(startLine).from, to: doc.line(endLine).to };
+}
+
+function isViewportSyntaxReady(
+	state: EditorState,
+	visibleRanges: readonly { readonly from: number; readonly to: number }[],
+): boolean {
+	if (visibleRanges.length === 0) return true;
+	const last = visibleRanges[visibleRanges.length - 1]!;
+	return syntaxTreeAvailable(state, state.doc.lineAt(last.to).to);
+}
+
+const languageSetState = Reflect.get(Language, 'setState') as StateEffectType<unknown>;
+const plainWordTextPattern = /^[0-9A-Za-z\u00C0-\u024F\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]+$/u;
+const flankingSafeKinds = new Set<InlineSemanticConstructKind>([
+	'strong', 'emphasis', 'strikethrough', 'highlight', 'inline-code',
+]);
+
+interface ChangedLineSpan {
+	readonly fromA: number;
+	readonly toA: number;
+	readonly fromB: number;
+	readonly toB: number;
+	readonly oldSlice: string;
+	readonly newSlice: string;
+}
+
+function isPlainWordSlice(text: string): boolean {
+	return text.length === 0 || plainWordTextPattern.test(text);
+}
+
+function sliceBoundedChar(doc: Text, pos: number, min: number, max: number): string {
+	return pos >= min && pos < max ? doc.sliceString(pos, pos + 1) : '';
+}
+
+function hasLocalAutolinkCandidate(lineText: string, relFrom: number, relTo: number): boolean {
+	const win = lineText.slice(Math.max(0, relFrom - 12), Math.min(lineText.length, relTo + 12));
+	return /:|www\./iu.test(win);
+}
+
+function hasValidOpeningBody(oldDoc: Text, item: InlineSemanticConstruct): boolean {
+	const open = item.sourceRanges[0];
+	if (!open || open.from !== item.editFrom || open.to >= item.editTo) return false;
+	const firstBody = oldDoc.sliceString(open.to, open.to + 1);
+	return !oldDoc.sliceString(open.from, open.to).includes('_') && plainWordTextPattern.test(firstBody);
+}
+
+function isLeftFlankingSafeConstruct(oldDoc: Text, item: InlineSemanticConstruct): boolean {
+	if (!flankingSafeKinds.has(item.kind)) return false;
+	return item.kind === 'inline-code' || hasValidOpeningBody(oldDoc, item);
+}
+
+function isInteriorToSafeBody(item: InlineSemanticConstruct, fromA: number, toA: number): boolean {
+	if (!flankingSafeKinds.has(item.kind)) return false;
+	return bodyRanges(item).some(body => body.from < fromA && toA < body.to);
+}
+
+function everyOwnerInLine(
+	owners: DecorationSet,
+	lineFrom: number,
+	lineTo: number,
+	predicate: (from: number, to: number) => boolean,
+): boolean {
+	let ok = true;
+	owners.between(lineFrom, lineTo, (from, to) => {
+		if (ok && !predicate(from, to)) ok = false;
+	});
+	return ok;
+}
+
+function ownerRangeAllowsInteriorEdit(
+	oldActive: readonly InlineSemanticConstruct[],
+	rFrom: number,
+	rTo: number,
+	fromA: number,
+	toA: number,
+): boolean {
+	if (toA < rFrom || fromA > rTo) return true;
+	return oldActive.some(item =>
+		item.editFrom === rFrom && item.editTo === rTo && isInteriorToSafeBody(item, fromA, toA));
+}
+
+function ownerRangeAllowsPrefixEdit(
+	touchingFrom: number,
+	rFrom: number,
+	rTo: number,
+	fromA: number,
+	toA: number,
+): boolean {
+	if (toA < rFrom || fromA > rTo) return true;
+	return toA === rFrom && rFrom === touchingFrom;
+}
+
+function checkFormattedLineNeighbors(
+	oldDoc: Text,
+	oldLineFrom: number,
+	oldLineTo: number,
+	oldOwners: DecorationSet,
+	oldActive: readonly InlineSemanticConstruct[],
+	fromA: number,
+	toA: number,
+	after: string,
+): boolean {
+	if (oldActive.some(item => isInteriorToSafeBody(item, fromA, toA))) {
+		if (lineInlineSyntaxPattern.test(after)) return false;
+		return everyOwnerInLine(oldOwners, oldLineFrom, oldLineTo, (rFrom, rTo) =>
+			ownerRangeAllowsInteriorEdit(oldActive, rFrom, rTo, fromA, toA));
+	}
+	const touching = oldActive.find(item => item.editFrom === toA && isLeftFlankingSafeConstruct(oldDoc, item));
+	if (lineInlineSyntaxPattern.test(after) && !touching) return false;
+	const touchingFrom = touching ? touching.editFrom : -1;
+	return everyOwnerInLine(oldOwners, oldLineFrom, oldLineTo, (rFrom, rTo) =>
+		ownerRangeAllowsPrefixEdit(touchingFrom, rFrom, rTo, fromA, toA));
+}
+
+function isSpanSafeOnFormattedLine(
+	oldDoc: Text,
+	newLineText: string,
+	oldLineFrom: number,
+	oldLineTo: number,
+	newLineFrom: number,
+	oldOwners: DecorationSet,
+	oldActive: readonly InlineSemanticConstruct[],
+	span: ChangedLineSpan,
+): boolean {
+	if (!isPlainWordSlice(span.oldSlice) || !isPlainWordSlice(span.newSlice)) return false;
+	if (hasLocalAutolinkCandidate(newLineText, span.fromB - newLineFrom, span.toB - newLineFrom)) return false;
+	const before = sliceBoundedChar(oldDoc, span.fromA - 1, oldLineFrom, oldLineTo);
+	if (lineInlineSyntaxPattern.test(before)) return false;
+	const after = sliceBoundedChar(oldDoc, span.toA, oldLineFrom, oldLineTo);
+	return checkFormattedLineNeighbors(
+		oldDoc, oldLineFrom, oldLineTo, oldOwners, oldActive, span.fromA, span.toA, after);
+}
+
+function innermostOwnerAt(mappedOwners: DecorationSet, pos: number): SourceSpan | null {
+	const candidates: SourceSpan[] = [];
+	mappedOwners.between(pos, pos, (from, to, value) => {
+		const cls = (value.spec as { readonly class?: string }).class ?? '';
+		if (cls.startsWith('paraflow-inline-owner--')) candidates.push({ from, to });
+	});
+	if (candidates.length === 0) return null;
+	candidates.sort((a, b) => (a.to - a.from) - (b.to - b.from) || b.from - a.from);
+	return candidates[0]!;
+}
+
+function activeSetMatchesHead(
+	state: EditorState,
+	activeConstructs: readonly InlineSemanticConstruct[],
+	mappedOwners: DecorationSet,
+	newHead: number,
+): boolean {
+	const inner = innermostOwnerAt(mappedOwners, newHead);
+	if (!inner) return activeConstructs.length === 0;
+	const mode = classifyCurrentSelectionMode(state);
+	if (mode !== 'caret' && mode !== 'unknown') return false;
+	return activeConstructs.length === 1 &&
+		activeConstructs[0]!.editFrom === inner.from &&
+		activeConstructs[0]!.editTo === inner.to;
+}
+
+function sameVisibleRanges(
+	a: readonly SourceSpan[],
+	b: readonly { readonly from: number; readonly to: number }[],
+): boolean {
+	return a.length === b.length && a.every((span, i) => span.from === b[i]!.from && span.to === b[i]!.to);
+}
+
+function isViewportCoveredByMappedRanges(
+	prevVisible: readonly SourceSpan[],
+	nextVisible: readonly { readonly from: number; readonly to: number }[],
+	changes: ChangeDesc,
+): boolean {
+	if (nextVisible.length === 0) return true;
+	if (prevVisible.length === 0) return false;
+	const mapped = prevVisible.map(span => ({
+		from: changes.mapPos(span.from, -1),
+		to: changes.mapPos(span.to, 1),
+	}));
+	return nextVisible.every(v => mapped.some(m => m.from <= v.from && v.to <= m.to));
+}
+
+function isIntermediateBgParseUpdate(
+	update: ViewUpdate,
+	visibleRanges: readonly { readonly from: number; readonly to: number }[],
+): boolean {
+	if (!isViewportSyntaxReady(update.startState, visibleRanges) ||
+		syntaxTreeAvailable(update.state, update.state.doc.length)) return false;
+	return update.transactions.every(tr =>
+		tr.effects.length > 0 && tr.effects.every(e => e.is(languageSetState)));
+}
+
 export function createInlineSelectionProjection(
 	isStateActive: (state: EditorState) => boolean,
 	isViewActive: (view: EditorView) => boolean = () => true,
@@ -1228,22 +1573,22 @@ export function createInlineSelectionProjection(
 	linkStatus?: LinkStatus & { sourcePath: (view: EditorView) => string },
 ): Extension {
 	const refreshLinks = StateEffect.define<null>();
-	const literalMarkerOwner = (state: EditorState, view: EditorView) => {
-		if (!isStateActive(state) || !isViewActive(view)) return null;
-		const literals = literalFormattingMarkers(state, view.visibleRanges);
-		return (from: number, to: number, decoration: Decoration) => isNativeReplacement(decoration) &&
-			literals.some(item => item.from <= from && to <= item.to);
-	};
 	const htmlOwner = (state: EditorState, view: EditorView) => {
 		if (!renderInlineHtml || !isStateActive(state) || !isViewActive(view)) return null;
-		const html = discoverInlineSemanticConstructs(state).filter(item => item.kind === 'inline-html' && hasLineLocalSourceRanges(state, item));
-		return (from: number, to: number, decoration: Decoration) => isNativeReplacement(decoration) &&
-			html.some(item => item.editFrom <= from && to <= item.editTo);
+		return (from: number, to: number, decoration: Decoration) => {
+			if (!isNativeReplacement(decoration)) return false;
+			const line = state.doc.lineAt(from);
+			if (to > line.to || !line.text.includes('<') || !line.text.includes('>')) return false;
+			return cachedInlineHtmlOnLine(state, line.from, line.to)
+				.some(item => item.editFrom <= from && to <= item.editTo);
+		};
 	};
-	return [createInlineRevealPointerExtension(), createRenderedSourceClickExtension(), createNativeDecorationOwnership(),
-		nativeBlockOwnership.of(htmlOwner), nativeInlineOwnership.of(htmlOwner), nativeInlineOwnership.of(literalMarkerOwner), Prec.highest(ViewPlugin.fromClass(class {
+	const inlinePlugin = ViewPlugin.fromClass(class {
 		decorations: DecorationSet;
 		nativeOwners: DecorationSet = Decoration.none;
+		literalRanges: readonly SourceSpan[] = [];
+		private trackedState: EditorState;
+		private trackedVisibleRanges: readonly SourceSpan[] = [];
 		private active: boolean;
 		private activeConstructs: readonly InlineSemanticConstruct[] = [];
 		private frozenConstructs: readonly InlineSemanticConstruct[] = [];
@@ -1265,6 +1610,7 @@ export function createInlineSelectionProjection(
 		};
 
 		constructor(private readonly view: EditorView) {
+			this.trackedState = view.state;
 			this.active = this.isActive();
 			this.pointerPressed = inlineRevealPointerHeld(view.state);
 			this.decorations = this.build(this.active);
@@ -1284,6 +1630,16 @@ export function createInlineSelectionProjection(
 			});
 		}
 
+		matchesViewport(state: EditorState, view: EditorView): boolean {
+			return !this.destroyed && this.active && this.trackedState === state &&
+				sameVisibleRanges(this.trackedVisibleRanges, view.visibleRanges);
+		}
+
+		private syncTrackedViewport(state: EditorState): void {
+			this.trackedState = state;
+			this.trackedVisibleRanges = this.view.visibleRanges.map(({ from, to }) => ({ from, to }));
+		}
+
 		update(update: ViewUpdate): void {
 			const active = this.isActive();
 			const pointerPressed = inlineRevealPointerHeld(update.state);
@@ -1294,8 +1650,14 @@ export function createInlineSelectionProjection(
 				active === this.active &&
 				pointerPressed === this.pointerPressed &&
 				pendingMathRanges(update.startState) === pendingMathRanges(update.state) &&
-				syntaxTree(update.startState) === syntaxTree(update.state)) return;
+				(syntaxTree(update.startState) === syntaxTree(update.state) ||
+					isIntermediateBgParseUpdate(update, this.view.visibleRanges))) {
+				this.syncTrackedViewport(update.state);
+				return;
+			}
+			const prevActiveConstructs = this.activeConstructs;
 			if (update.docChanged) {
+				propagateReferenceIndex(update.startState.doc, update.state.doc, update.changes);
 				this.activeConstructs = this.activeConstructs.map(item => mapConstruct(item, update.changes));
 				this.frozenConstructs = this.frozenConstructs.map(item => mapConstruct(item, update.changes));
 			} else if (pointerPressed && !this.pointerPressed) {
@@ -1303,15 +1665,198 @@ export function createInlineSelectionProjection(
 				this.frozenConstructs = this.activeConstructs;
 			}
 			// Keep the preedit DOM stable. The composition-end transaction also runs on cancellation.
+			const wasDeferred = this.deferred;
 			this.deferred = !!composing && active && this.active && !reconfigured && !pointerPressed && !this.pointerPressed;
 			if (this.deferred) {
 				this.decorations = this.decorations.map(update.changes);
 				this.nativeOwners = this.nativeOwners.map(update.changes);
+				this.literalRanges = mapLiteralRanges(this.literalRanges, update.changes);
+				this.syncTrackedViewport(update.state);
 				return;
 			}
+			const prevActive = this.active;
+			const prevPointerPressed = this.pointerPressed;
 			this.pointerPressed = pointerPressed;
 			this.active = active;
+			const viewportCovered = !update.viewportChanged ||
+				(update.docChanged && isViewportCoveredByMappedRanges(
+					this.trackedVisibleRanges, this.view.visibleRanges, update.changes));
+			if (!wasDeferred && !reconfigured && viewportCovered &&
+				active && prevActive && !pointerPressed && !prevPointerPressed &&
+				!update.transactions.some(tr => tr.effects.some(effect => effect.is(refreshLinks)))) {
+				if (!update.docChanged && update.selectionSet && this.tryLocalSelectionUpdate(update)) {
+					this.syncTrackedViewport(update.state);
+					return;
+				}
+				if (update.docChanged && this.tryLocalBlockUpdate(update, prevActiveConstructs)) {
+					this.syncTrackedViewport(update.state);
+					return;
+				}
+			}
 			this.decorations = this.build(active);
+		}
+
+		private tryLocalSelectionUpdate(update: ViewUpdate): boolean {
+			const oldState = update.startState;
+			const newState = update.state;
+			if (oldState.selection.ranges.length !== 1 || newState.selection.ranges.length !== 1 ||
+				!oldState.selection.main.empty || !newState.selection.main.empty) return false;
+			if (pendingMathRanges(oldState) !== pendingMathRanges(newState)) return false;
+			const oldHead = oldState.selection.main.head;
+			const newHead = newState.selection.main.head;
+			const line = newState.doc.lineAt(newHead);
+			if (oldHead < line.from || oldHead > line.to) return false;
+			const boundaryChars = /[*_~=\x60\\[\]()<>$!&;]/u;
+			if (this.activeConstructs.length === 0 &&
+				update.transactions.every(tr => tr.effects.length === 0)) {
+				const minPos = Math.max(line.from, Math.min(oldHead, newHead) - 1);
+				const maxPos = Math.min(line.to, Math.max(oldHead, newHead) + 1);
+				if (!boundaryChars.test(newState.doc.sliceString(minPos, maxPos))) {
+					return true;
+				}
+			}
+			if (syntaxTree(oldState) !== syntaxTree(newState)) return false;
+			const dirtyFrom = line.from;
+			const dirtyTo = line.to;
+			if (!this.activeConstructs.every(item => dirtyFrom <= item.editFrom && item.editTo <= dirtyTo)) return false;
+			this.spliceLocalWindow(newState, dirtyFrom, dirtyTo);
+			return true;
+		}
+
+		private spliceLocalWindow(newState: EditorState, dirtyFrom: number, dirtyTo: number): void {
+			const visibleDirty = clipToVisibleRanges(this.view.visibleRanges, dirtyFrom, dirtyTo);
+			const local = visibleDirty.length === 0
+				? {
+					active: [] as readonly InlineSemanticConstruct[],
+					decorations: Decoration.none,
+					literals: [] as readonly SourceSpan[],
+					nativeOwners: Decoration.none,
+				}
+				: projectionDecorations(
+					newState,
+					visibleDirty,
+					this.activeConstructs,
+					undefined,
+					this.isOwnerActive,
+					this.missingLink,
+					renderInlineHtml,
+					editLinksOnPlainClick,
+				);
+			const addDecos: ReturnType<Decoration['range']>[] = [];
+			local.decorations.between(dirtyFrom, dirtyTo, (from, to, dec) => {
+				if (from >= dirtyFrom && to <= dirtyTo) addDecos.push(dec.range(from, to));
+			});
+			const addOwners: ReturnType<Decoration['range']>[] = [];
+			local.nativeOwners.between(dirtyFrom, dirtyTo, (from, to, dec) => {
+				if (from >= dirtyFrom && to <= dirtyTo) addOwners.push(dec.range(from, to));
+			});
+			const keepOutside = (from: number, to: number): boolean => to < dirtyFrom || from > dirtyTo;
+			this.decorations = this.decorations.update({
+				filterFrom: dirtyFrom,
+				filterTo: dirtyTo,
+				filter: keepOutside,
+				add: addDecos,
+				sort: true,
+			});
+			this.nativeOwners = this.nativeOwners.update({
+				filterFrom: dirtyFrom,
+				filterTo: dirtyTo,
+				filter: keepOutside,
+				add: addOwners,
+				sort: true,
+			});
+			this.literalRanges = spliceLiteralRanges(this.literalRanges, dirtyFrom, dirtyTo, local.literals);
+			this.activeConstructs = local.active.filter(item => dirtyFrom <= item.editFrom && item.editTo <= dirtyTo);
+		}
+
+		private tryFastMapFormattedLineEdit(
+			update: ViewUpdate,
+			spans: readonly ChangedLineSpan[],
+			oldActive: readonly InlineSemanticConstruct[],
+			oldLineFrom: number,
+			oldLineTo: number,
+			editedLine: { readonly from: number; readonly to: number; readonly text: string },
+			newHead: number,
+		): boolean {
+			const oldDoc = update.startState.doc;
+			if (!spans.every(span => isSpanSafeOnFormattedLine(
+				oldDoc, editedLine.text, oldLineFrom, oldLineTo, editedLine.from, this.nativeOwners, oldActive, span))) {
+				return false;
+			}
+			const mappedOwners = this.nativeOwners.map(update.changes);
+			if (!activeSetMatchesHead(update.state, this.activeConstructs, mappedOwners, newHead)) return false;
+			this.decorations = this.decorations.map(update.changes);
+			this.nativeOwners = mappedOwners;
+			this.literalRanges = mapLiteralRanges(this.literalRanges, update.changes);
+			return true;
+		}
+
+		private tryLocalBlockUpdate(
+			update: ViewUpdate,
+			prevActiveConstructs: readonly InlineSemanticConstruct[],
+		): boolean {
+			const oldState = update.startState;
+			const newState = update.state;
+			if (oldState.selection.ranges.length !== 1 || newState.selection.ranges.length !== 1 ||
+				!oldState.selection.main.empty || !newState.selection.main.empty) return false;
+			const oldPending = pendingMathRanges(oldState);
+			const newPending = pendingMathRanges(newState);
+			if (oldPending.length !== newPending.length) return false;
+			let oldLineFrom = -1, oldLineTo = -1, newLineFrom = -1, newLineTo = -1, newLineNumber = -1;
+			let safe = true;
+			const spans: ChangedLineSpan[] = [];
+			const inlineDelimiters = /[\n*_~=`\\[\]()<>$!]/u;
+			update.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+				if (!safe) return;
+				const oldSlice = fromA < toA ? oldState.doc.sliceString(fromA, toA) : '';
+				const newSlice = fromB < toB ? newState.doc.sliceString(fromB, toB) : '';
+				if (inlineDelimiters.test(oldSlice) || inlineDelimiters.test(newSlice)) { safe = false; return; }
+				const ol = oldState.doc.lineAt(fromA);
+				const nl = newState.doc.lineAt(fromB);
+				if (toA > ol.to || toB > nl.to) { safe = false; return; }
+				if (oldLineFrom === -1) {
+					oldLineFrom = ol.from; oldLineTo = ol.to;
+					newLineFrom = nl.from; newLineTo = nl.to; newLineNumber = nl.number;
+				} else if (ol.from !== oldLineFrom || nl.from !== newLineFrom) {
+					safe = false;
+					return;
+				}
+				spans.push({ fromA, toA, fromB, toB, oldSlice, newSlice });
+			});
+			if (!safe || newLineNumber < 1) return false;
+			const oldHead = oldState.selection.main.head;
+			const newHead = newState.selection.main.head;
+			if (oldHead < oldLineFrom || oldHead > oldLineTo || newHead < newLineFrom || newHead > newLineTo) return false;
+			const doc = newState.doc;
+			const oldLineText = oldState.doc.sliceString(oldLineFrom, oldLineTo);
+			const editedLine = doc.line(newLineNumber);
+			if (editedLine.text.trim().length === 0) return false;
+			const isLinkRefCandidate = linkRefLineStartPattern.test(oldLineText) || linkRefLineStartPattern.test(editedLine.text);
+			const lineDecos = inspectLineDecorations(this.decorations, this.nativeOwners, oldLineFrom, oldLineTo);
+			if (!isLinkRefCandidate && !lineDecos.hasAny && this.activeConstructs.length === 0 &&
+				!lineInlineSyntaxPattern.test(oldLineText) && !lineInlineSyntaxPattern.test(editedLine.text)) {
+				if (newPending.some(r => r.from <= editedLine.to && r.to >= editedLine.from)) return false;
+				this.decorations = this.decorations.map(update.changes);
+				this.nativeOwners = this.nativeOwners.map(update.changes);
+				this.literalRanges = mapLiteralRanges(this.literalRanges, update.changes);
+				return true;
+			}
+			if (!isLinkRefCandidate && !lineDecos.crossesBoundary &&
+				!newPending.some(r => r.from <= editedLine.to && r.to >= editedLine.from) &&
+				this.tryFastMapFormattedLineEdit(
+					update, spans, prevActiveConstructs, oldLineFrom, oldLineTo, editedLine, newHead)) {
+				return true;
+			}
+			const dirty = (isLinkRefCandidate || lineDecos.crossesBoundary)
+				? expandLocalParagraphWindow(doc, newLineNumber)
+				: { from: editedLine.from, to: editedLine.to };
+			if (newPending.some(r => r.from <= dirty.to && r.to >= dirty.from)) return false;
+			if (!this.activeConstructs.every(item => dirty.from <= item.editFrom && item.editTo <= dirty.to)) return false;
+			this.decorations = this.decorations.map(update.changes);
+			this.nativeOwners = this.nativeOwners.map(update.changes);
+			this.literalRanges = mapLiteralRanges(this.literalRanges, update.changes);
+			this.spliceLocalWindow(newState, dirty.from, dirty.to);
+			return true;
 		}
 
 		private isActive(): boolean {
@@ -1322,8 +1867,10 @@ export function createInlineSelectionProjection(
 
 		private build(active: boolean): DecorationSet {
 			this.linkTargets.clear();
+			this.syncTrackedViewport(this.view.state);
 			if (!active) {
 				this.nativeOwners = Decoration.none;
+				this.literalRanges = [];
 				this.activeConstructs = [];
 				this.frozenConstructs = [];
 				return Decoration.none;
@@ -1339,11 +1886,24 @@ export function createInlineSelectionProjection(
 				editLinksOnPlainClick,
 			);
 			this.activeConstructs = projection.active;
+			this.literalRanges = projection.literals;
 			this.nativeOwners = projection.nativeOwners;
 			return projection.decorations;
 		}
 	}, {
 		decorations: (value) => value.decorations,
 		provide: plugin => EditorView.outerDecorations.of(view => view.plugin(plugin)!.nativeOwners),
-	}))];
+	});
+	const literalMarkerOwner = (state: EditorState, view: EditorView) => {
+		if (!isStateActive(state) || !isViewActive(view)) return null;
+		const instance = view.plugin(inlinePlugin);
+		const literals = instance?.matchesViewport(state, view)
+			? instance.literalRanges
+			: literalFormattingMarkers(state, view.visibleRanges);
+		if (literals.length === 0) return null;
+		return (from: number, to: number, decoration: Decoration) => isNativeReplacement(decoration) &&
+			literals.some(item => item.from <= from && to <= item.to);
+	};
+	return [createInlineRevealPointerExtension(), createRenderedSourceClickExtension(), createNativeDecorationOwnership(),
+		nativeBlockOwnership.of(htmlOwner), nativeInlineOwnership.of(htmlOwner), nativeInlineOwnership.of(literalMarkerOwner), Prec.highest(inlinePlugin)];
 }

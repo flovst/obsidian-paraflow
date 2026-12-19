@@ -7,7 +7,13 @@ ${listOwner}{--paraflow-live-list-content-offset:.75em}
 ${listOwner} .cm-content[contenteditable] .cm-line.HyperMD-list-line-nobullet.paraflow-body-paragraph{padding-block:0}
 ${listOwner} .paraflow-list-continuation-line{padding-block:0}
 ${listOwner} .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line{padding-block-start:0}
-${listOwner} .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line.paraflow-list-pending-marker{padding-block-start:calc(2 * var(--paraflow-list-row-padding,.3em))}
+${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content > .cm-line.paraflow-list-compact-edge:is(.paraflow-paragraph-gap-head,.paraflow-list-blank-gap-head){
+ --paraflow-semantic-gap-height:calc(2 * var(--paraflow-list-row-padding,.3em));
+ --paraflow-block-gap:var(--paraflow-semantic-gap-height);
+}
+${listOwner} .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line.paraflow-list-pending-marker,
+${listOwner} .cm-line.paraflow-list-compact-edge + .cm-line.paraflow-list-owned-line.paraflow-list-continuation-line{padding-block-start:calc(2 * var(--paraflow-list-row-padding,.3em))}
+${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content > .cm-line.paraflow-list-compact-edge + .paraflow-block-boundary-gap{--paraflow-semantic-gap-height:calc(2 * var(--paraflow-list-row-padding,.3em))}
 ${listOwner} .paraflow-list-body-separator:not(.paraflow-list-paragraph-separator) + .cm-line.paraflow-list-empty-body-line.paraflow-list-continuation-line{padding-block-start:var(--paraflow-list-row-padding,.3em)}
 ${listOwner} ${item}[data-paraflow-list-rhythm~="continuation-before"][data-paraflow-list-rhythm]{padding-block-end:0}
 ${listOwner} .paraflow-list-continuation-line[data-paraflow-list-rhythm~="continuation-end"][data-paraflow-list-rhythm]{

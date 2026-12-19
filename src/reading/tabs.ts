@@ -18,10 +18,14 @@ export function createReadingTabDisplay(): (root: HTMLElement, options: BodyTabO
 		const acquired = new Set<TabRunOwner>();
 		const walker = root.ownerDocument.createTreeWalker(root, 4);
 		const nodes: Text[] = [];
-		while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+		while (walker.nextNode()) {
+			const current = walker.currentNode as Text;
+			if (current.data.includes('\t')) nodes.push(current);
+		}
+		if (!nodes.length) return () => {};
 		for (const node of nodes) {
 			if (!owns(node.parentElement!)) continue;
-			if (!node.data.includes('\t') || !node.parentElement?.closest('p, li, h1, h2, h3, h4, h5, h6') || node.parentElement.closest(excluded)) continue;
+			if (!node.parentElement?.closest('p, li, h1, h2, h3, h4, h5, h6') || node.parentElement.closest(excluded)) continue;
 			const existing = node.parentElement.closest('.paraflow-reading-tab');
 			let owner = existing ? owners.get(existing) : undefined;
 			if (!owner) {
@@ -48,9 +52,11 @@ export function createReadingTabDisplay(): (root: HTMLElement, options: BodyTabO
 				} };
 				for (const span of spans) owners.set(span, owner);
 			}
+			const nextDisplay = options.bodyTabMode === 'fixed' ? 'inline-block' : 'inline';
+			const nextTabSize = String(options.bodyTabSize);
 			for (const span of owner.spans) {
-				span.style.display = options.bodyTabMode === 'fixed' ? 'inline-block' : 'inline';
-				span.style.tabSize = String(options.bodyTabSize);
+				if (span.style.display !== nextDisplay) span.style.display = nextDisplay;
+				if (span.style.tabSize !== nextTabSize) span.style.tabSize = nextTabSize;
 			}
 			if (!acquired.has(owner)) { owner.users++; acquired.add(owner); }
 		}

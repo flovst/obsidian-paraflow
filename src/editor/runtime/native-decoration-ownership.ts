@@ -1,5 +1,14 @@
-import { Facet, type EditorState, type Extension, type Transaction } from '@codemirror/state';
+import { Language, syntaxTree } from '@codemirror/language';
+import { Facet, RangeSet, type ChangeDesc, type EditorState, type Extension, type StateEffectType, type Transaction } from '@codemirror/state';
 import { EditorView, ViewPlugin, type Decoration, type DecorationSet } from '@codemirror/view';
+import type { Tree, TreeBuffer } from '@lezer/common';
+import { isNumberingIntentEffect } from '../structured-list/numbering-intent.js';
+import { isInlineRevealPointerEffect } from './inline-reveal.js';
+import { compositionEnded, compositionStarted } from './input-state.js';
+import { isLineAttributesEffect } from './rendered-dom-ownership.js';
+import { isBenignSelectionSessionEffect } from './selection-session.js';
+import { setEdgePointer, setVirtualTail } from './virtual-tail.js';
+import { isSingleLineBlockStructureStable } from './source-markdown.js';
 
 // Obsidian-specific adapter: private controller/property interception is not a portable
 // editor contract. Rebinding repairs lifetime mismatches, not the private-API dependency.
@@ -132,6 +141,113 @@ function observedBlockControllers(view: EditorView): { owner: object; field: obj
 	}) ?? [];
 }
 
+const languageSetState = (Language as unknown as { readonly setState?: StateEffectType<unknown> }).setState;
+const BLOCK_WINDOW_SENSITIVE_RE = /[`~$%<>|\\]/u;
+const BLOCK_HTML_ATTR_RE = /['"=/]/u;
+
+function isLezerTree(node: Tree | TreeBuffer): node is Tree {
+	return 'children' in node;
+}
+
+function treeDiffBounds(a: Tree, b: Tree, offset = 0): { from: number; to: number } | null {
+	if (a === b) return null;
+	const aChildren = a.children, bChildren = b.children;
+	const aPos = a.positions, bPos = b.positions;
+	const aLen = aChildren.length, bLen = bChildren.length;
+	let p = 0;
+	while (p < aLen && p < bLen && aChildren[p] === bChildren[p] && aPos[p] === bPos[p]) p++;
+	let ai = aLen - 1, bi = bLen - 1;
+	while (ai >= p && bi >= p && aChildren[ai] === bChildren[bi] &&
+		(a.length - aPos[ai]!) === (b.length - bPos[bi]!)) {
+		ai--;
+		bi--;
+	}
+	if (ai === p && bi === p && aPos[p] === bPos[p]) {
+		const ac = aChildren[p]!, bc = bChildren[p]!;
+		if (isLezerTree(ac) && isLezerTree(bc)) return treeDiffBounds(ac, bc, offset + aPos[p]!);
+	}
+	const fromA = p < aLen ? aPos[p]! : a.length;
+	const fromB = p < bLen ? bPos[p]! : b.length;
+	const toA = ai >= p ? aPos[ai]! + aChildren[ai]!.length : fromA;
+	const toB = bi >= p ? bPos[bi]! + bChildren[bi]!.length : fromB;
+	return { from: offset + Math.min(fromA, fromB), to: offset + Math.max(toA, toB) };
+}
+
+function decorationDiffBounds(prevFiltered: DecorationSet, nextRaw: DecorationSet, changes: ChangeDesc): { from: number; to: number } | null {
+	if (prevFiltered === nextRaw) return null;
+	let minFrom = Infinity;
+	let maxTo = -1;
+	RangeSet.compare([prevFiltered], [nextRaw], changes, {
+		compareRange(from, to, activeA, activeB) {
+			for (let i = 0; i < activeB.length; i++) {
+				const b = activeB[i]!;
+				let existed = false;
+				for (let j = 0; j < activeA.length; j++) {
+					const a = activeA[j]!;
+					if (a === b || a.eq(b)) { existed = true; break; }
+				}
+				if (!existed) {
+					if (from < minFrom) minFrom = from;
+					if (to > maxTo) maxTo = to;
+					break;
+				}
+			}
+		},
+		comparePoint(from, to, pointA, pointB) {
+			if (pointB !== null && (pointA === null || (pointA !== pointB && !pointA.eq(pointB)))) {
+				if (from < minFrom) minFrom = from;
+				if (to > maxTo) maxTo = to;
+			}
+		},
+		boundChange(pos) {
+			if (pos < minFrom) minFrom = pos;
+			if (pos > maxTo) maxTo = pos;
+		},
+	}, -1);
+	return minFrom <= maxTo ? { from: minFrom, to: maxTo } : null;
+}
+
+function hasRangeBetween(set: DecorationSet, from: number, to: number): boolean {
+	let found = false;
+	set.between(from, to, () => { found = true; return false; });
+	return found;
+}
+
+function isBenignBlockTransaction(transaction: Transaction): boolean {
+	if (transaction.reconfigured) return false;
+	if (!transaction.docChanged && transaction.selection === undefined && transaction.effects.length === 0) return false;
+	for (let i = 0; i < transaction.effects.length; i++) {
+		const effect = transaction.effects[i]!;
+		if (effect.is(compositionStarted) || effect.is(compositionEnded)) continue;
+		if (languageSetState && effect.is(languageSetState)) continue;
+		if (isNumberingIntentEffect(effect)) continue;
+		if (isInlineRevealPointerEffect(effect)) continue;
+		if (isLineAttributesEffect(effect)) continue;
+		if (effect.is(setVirtualTail) || effect.is(setEdgePointer)) continue;
+		if (isBenignSelectionSessionEffect(effect, transaction.startState)) continue;
+		return false;
+	}
+	return true;
+}
+
+function singleLineSafeWindow(transaction: Transaction): { from: number; to: number } | null {
+	let count = 0, fromA = 0, toA = 0, fromB = 0, toB = 0;
+	transaction.changes.iterChangedRanges((fA, tA, fB, tB) => { count++; fromA = fA; toA = tA; fromB = fB; toB = tB; });
+	if (count !== 1) return null;
+	const before = transaction.startState.doc, after = transaction.state.doc;
+	const oldLine = before.lineAt(fromA);
+	if (toA > oldLine.to) return null;
+	const newLine = after.lineAt(fromB);
+	if (toB > newLine.to) return null;
+	const oldWin = before.sliceString(Math.max(oldLine.from, fromA - 3), Math.min(oldLine.to, toA + 3));
+	const newWin = after.sliceString(Math.max(newLine.from, fromB - 3), Math.min(newLine.to, toB + 3));
+	if (BLOCK_WINDOW_SENSITIVE_RE.test(oldWin) || BLOCK_WINDOW_SENSITIVE_RE.test(newWin)) return null;
+	if ((BLOCK_HTML_ATTR_RE.test(oldWin) || BLOCK_HTML_ATTR_RE.test(newWin)) &&
+		before.sliceString(Math.max(0, oldLine.from - 512), oldLine.to).includes('<')) return null;
+	if (!isSingleLineBlockStructureStable(before, after, fromA, toA, fromB, toB)) return null;
+	return { from: Math.max(0, newLine.from - 2), to: Math.min(after.length, newLine.to + 2) };
+}
+
 const ownership = ViewPlugin.fromClass(class {
 	private blockRestore: (() => void) | null = null;
 	private blockBinding: BlockBinding | null = null;
@@ -140,6 +256,9 @@ const ownership = ViewPlugin.fromClass(class {
 	private disposed = false;
 	private lineRefreshPending = false;
 	private cache = new Map<typeof nativeBlockOwnership, FilterCache>();
+	private filteredBlockSets = new WeakSet<DecorationSet>();
+	private lastEditorClass = '';
+	private lastParentClass = '';
 	constructor(readonly view: EditorView) {
 		this.install();
 		// Some native plugins are constructed later in the same CM initialization.
@@ -211,14 +330,55 @@ const ownership = ViewPlugin.fromClass(class {
 		this.cache.set(facet, { state, raw, filtered, viewport: { ...viewport }, visibleRanges: visibleRanges.map(range => ({ ...range })) });
 		return filtered;
 	}
+	private recordBlockFiltered(filtered: DecorationSet): DecorationSet {
+		this.filteredBlockSets.add(filtered);
+		this.lastEditorClass = this.view.dom.className;
+		this.lastParentClass = this.view.dom.parentElement?.className ?? '';
+		return filtered;
+	}
+	private filterBlockFull(raw: DecorationSet, state: EditorState): DecorationSet {
+		return this.recordBlockFiltered(this.filter(raw, state, nativeBlockOwnership));
+	}
+	private filterBlockWindow(raw: DecorationSet, state: EditorState, filterFrom: number, filterTo: number): DecorationSet {
+		if (!hasRangeBetween(raw, filterFrom, filterTo)) return this.recordBlockFiltered(raw);
+		const policies = state.facet(nativeBlockOwnership).map(provider => provider(state, this.view)).filter((policy): policy is NativeFilter => policy !== null);
+		const filtered = policies.length
+			? raw.update({ filterFrom, filterTo, filter: (from, to, decoration) => !policies.some(policy => policy(from, to, decoration)) })
+			: raw;
+		return this.recordBlockFiltered(filtered);
+	}
+	private filterBlockUpdate(prevFiltered: DecorationSet, nextRaw: DecorationSet, transaction: Transaction): DecorationSet {
+		if (this.disposed) return nextRaw;
+		if (nextRaw.size === 0) return this.recordBlockFiltered(nextRaw);
+		if (!this.filteredBlockSets.has(prevFiltered) ||
+			this.view.dom.className !== this.lastEditorClass ||
+			(this.view.dom.parentElement?.className ?? '') !== this.lastParentClass ||
+			!isBenignBlockTransaction(transaction)) {
+			return this.filterBlockFull(nextRaw, transaction.state);
+		}
+		if (!transaction.docChanged) {
+			const decoDiff = decorationDiffBounds(prevFiltered, nextRaw, transaction.changes);
+			const treeDiff = treeDiffBounds(syntaxTree(transaction.startState), syntaxTree(transaction.state));
+			if (!decoDiff && !treeDiff) return this.recordBlockFiltered(nextRaw);
+			const winFrom = Math.min(decoDiff?.from ?? Infinity, treeDiff ? Math.max(0, treeDiff.from - 64) : Infinity);
+			const winTo = Math.max(decoDiff?.to ?? -1, treeDiff ? Math.min(transaction.state.doc.length, treeDiff.to + 64) : -1);
+			return winFrom <= winTo ? this.filterBlockWindow(nextRaw, transaction.state, winFrom, winTo) : this.recordBlockFiltered(nextRaw);
+		}
+		const lineWin = singleLineSafeWindow(transaction);
+		if (!lineWin) return this.filterBlockFull(nextRaw, transaction.state);
+		const decoDiff = decorationDiffBounds(prevFiltered, nextRaw, transaction.changes);
+		const winFrom = decoDiff ? Math.min(lineWin.from, decoDiff.from) : lineWin.from;
+		const winTo = decoDiff ? Math.max(lineWin.to, decoDiff.to) : lineWin.to;
+		return this.filterBlockWindow(nextRaw, transaction.state, winFrom, winTo);
+	}
 	private install(): void {
 		if (!this.blockRestore) {
 			const owner = blockController(this.view);
 			if (owner) {
 				const field = owner.decorations;
 				const originalCreate = field.createF, originalUpdate = field.updateF;
-				const create: NativeField['createF'] = state => this.filter(originalCreate(state), state, nativeBlockOwnership);
-				const update: NativeField['updateF'] = (value, transaction) => this.filter(originalUpdate(value, transaction), transaction.state, nativeBlockOwnership);
+				const create: NativeField['createF'] = state => this.filterBlockFull(originalCreate(state), state);
+				const update: NativeField['updateF'] = (value, transaction) => this.filterBlockUpdate(value, originalUpdate(value, transaction), transaction);
 				field.createF = create; field.updateF = update;
 				this.blockBinding = { owner, field, create, update };
 				this.blockRestore = () => {

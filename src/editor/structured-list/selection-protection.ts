@@ -6,6 +6,7 @@ import {
 	Transaction,
 } from '@codemirror/state';
 import {
+	compositionStarted,
 	compositionStateField,
 	excludedSelectionModeForTransaction,
 	recognizedNormalSelectionTransaction,
@@ -18,14 +19,6 @@ import {
 	getStructuredListProjectionState,
 	getStructuredListSelectionTransparentRanges,
 } from './projection.js';
-
-function exactWholeDocument(state: EditorState): boolean {
-	const selection = state.selection;
-	return selection.ranges.length === 1 &&
-		!selection.main.empty &&
-		selection.main.from === 0 &&
-		selection.main.to === state.doc.length;
-}
 
 function sharedProtectedBoundary(
 	rangeIndex: StructuredListRangeIndex,
@@ -40,6 +33,49 @@ function sharedProtectedBoundary(
 		: null;
 }
 
+function findStrictlyContaining(ranges: readonly SourceRange[], position: number): SourceRange | undefined {
+	let low = 0, high = ranges.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (ranges[mid]!.from < position) low = mid + 1;
+		else high = mid;
+	}
+	const candidate = low > 0 ? ranges[low - 1] : undefined;
+	return candidate && candidate.from < position && position < candidate.to ? candidate : undefined;
+}
+
+function findHalfOpenContaining(ranges: readonly SourceRange[], position: number): SourceRange | undefined {
+	let low = 0, high = ranges.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (ranges[mid]!.from <= position) low = mid + 1;
+		else high = mid;
+	}
+	const candidate = low > 0 ? ranges[low - 1] : undefined;
+	return candidate && candidate.from <= position && position < candidate.to ? candidate : undefined;
+}
+
+function findStartingAt(ranges: readonly SourceRange[], position: number): SourceRange | null {
+	let low = 0, high = ranges.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (ranges[mid]!.from < position) low = mid + 1;
+		else high = mid;
+	}
+	const candidate = ranges[low];
+	return candidate && candidate.from === position ? candidate : null;
+}
+
+function hasEndingAt(ranges: readonly SourceRange[], position: number): boolean {
+	let low = 0, high = ranges.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (ranges[mid]!.to < position) low = mid + 1;
+		else high = mid;
+	}
+	return ranges[low]?.to === position;
+}
+
 function mappedEndpoint(
 	rangeIndex: StructuredListRangeIndex,
 	transparentRanges: readonly SourceRange[],
@@ -47,14 +83,13 @@ function mappedEndpoint(
 	bias: -1 | 1,
 	gapBias: -1 | 1 = bias,
 ): number {
-	const transparentRange = transparentRanges.find((range) =>
-		range.from < position && position < range.to);
+	const transparentRange = findStrictlyContaining(transparentRanges, position);
 	if (transparentRange) bias = gapBias;
 	const gapPosition = transparentRange
 		? bias < 0 ? transparentRange.from : transparentRange.to
 		: position;
 	const startBoundary = bias === 1
-		? rangeIndex.protectedRanges.find((range) => range.from === gapPosition)
+		? findStartingAt(rangeIndex.protectedRanges, gapPosition)
 		: null;
 	if (startBoundary) return startBoundary.to;
 	return rangeIndex.mapEndpoint(gapPosition, bias);
@@ -66,10 +101,9 @@ function mappedCaretEndpoint(
 	position: number,
 	bias: -1 | 1,
 ): number {
-	const gap = transparentRanges.find((range) => range.from < position && position < range.to);
+	const gap = findStrictlyContaining(transparentRanges, position);
 	const gapPosition = gap ? bias < 0 ? gap.from : gap.to : position;
-	const prefix = rangeIndex.protectedRanges.find((range) =>
-		range.from <= gapPosition && gapPosition < range.to);
+	const prefix = findHalfOpenContaining(rangeIndex.protectedRanges, gapPosition);
 	return prefix?.to ?? gapPosition;
 }
 
@@ -77,8 +111,7 @@ function pointerEndpoint(
 	position: number,
 	transparentRanges: readonly SourceRange[],
 ): { readonly assoc: -1 | 1; readonly position: number } | null {
-	const range = transparentRanges.find((candidate) =>
-		candidate.from < position && position < candidate.to);
+	const range = findStrictlyContaining(transparentRanges, position);
 	if (!range) return null;
 	const leftDistance = position - range.from;
 	const rightDistance = range.to - position;
@@ -156,7 +189,7 @@ function preservedRangeSelection(
 function pointerCaretEndpoint(transaction: Transaction, index: StructuredListRangeIndex, transparent: readonly SourceRange[]) {
 	if (!transaction.isUserEvent('select.pointer')) return null;
 	const head = transaction.newSelection.main.head;
-	const prefix = index.protectedRanges.find(range => range.from <= head && head < range.to);
+	const prefix = findHalfOpenContaining(index.protectedRanges, head);
 	return pointerEndpoint(prefix?.to ?? head,transparent) ?? (prefix ? {position:prefix.to,assoc:1 as const} : null);
 }
 
@@ -170,16 +203,15 @@ function mappedCursorSelection(
 	const bias = pointer?.assoc ?? caretBias(transaction, range);
 	const requested = pointer?.position ?? range.head;
 	const position = mappedCaretEndpoint(rangeIndex, transparentRanges, requested, bias);
-	const visibleStart = rangeIndex.protectedRanges.some((prefix) => prefix.to === position);
+	const visibleStart = hasEndingAt(rangeIndex.protectedRanges, position);
 	const assoc = visibleStart ? 1 : position === range.head ? range.assoc : bias;
 	return preservedCursorSelection(range, position, assoc);
 }
 
 function crossedPrefixHead(transaction: Transaction, index: StructuredListRangeIndex, head: number): number | null {
 	if (selectionHeadMovementBias(transaction) !== -1 || transaction.annotation(paragraphNavigationAnnotation) === 'home') return null;
-	const prefix = index.protectedRanges.find(prefix =>
-		transaction.startState.selection.main.head === prefix.to && prefix.from <= head && head < prefix.to);
-	if (!prefix) return null;
+	const prefix = findHalfOpenContaining(index.protectedRanges, head);
+	if (!prefix || transaction.startState.selection.main.head !== prefix.to) return null;
 	return prefix.from === 0 ? prefix.to : transaction.state.doc.lineAt(prefix.from).from - 1;
 }
 
@@ -214,26 +246,52 @@ function mappedRangeHead(transaction: Transaction, index: StructuredListRangeInd
 
 function compositionActive(transaction: Transaction): boolean {
 	return transaction.startState.field(compositionStateField) ||
-		(transaction.state.field(compositionStateField, false) ?? false);
+		transaction.effects.some(effect => effect.is(compositionStarted));
 }
 
 function geometryExcluded(transaction: Transaction): boolean {
-	return transaction.newSelection.ranges.length !== 1 ||
-		(exactWholeDocument(transaction.state) && !transaction.isUserEvent('select.pointer'));
+	const selection = transaction.newSelection;
+	return selection.ranges.length !== 1 ||
+		(!selection.main.empty &&
+			selection.main.from === 0 &&
+			selection.main.to === transaction.newDoc.length &&
+			!transaction.isUserEvent('select.pointer'));
 }
 
 function selectionModeExcluded(transaction: Transaction): boolean {
+	if (transaction.effects.length > 0) void transaction.state;
 	return excludedSelectionModeForTransaction(transaction) !== null;
+}
+
+const listOrContainerStartPattern = /^(?:[ \t>]|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))/u;
+
+function isPlainMidLineNonListSelection(transaction: Transaction): boolean {
+	if (transaction.docChanged || transaction.effects.length > 0) return false;
+	const ranges = transaction.newSelection.ranges;
+	if (ranges.length !== 1 || !ranges[0]!.empty) return false;
+	const head = ranges[0]!.head;
+	const line = transaction.newDoc.lineAt(head);
+	return head > line.from && head < line.to &&
+		line.text.trim().length > 0 &&
+		!listOrContainerStartPattern.test(line.text);
+}
+
+function passesPreStateListSelectionGuards(
+	transaction: Transaction,
+	isLivePreview: (state: EditorState) => boolean,
+): boolean {
+	if (!recognizedNormalSelectionTransaction(transaction)) return false;
+	if (!isLivePreview(transaction.startState)) return false;
+	if (compositionActive(transaction) || geometryExcluded(transaction)) return false;
+	return !isPlainMidLineNonListSelection(transaction);
 }
 
 function selectionFilter(
 	transaction: Transaction,
 	isLivePreview: (state: EditorState) => boolean,
 ) {
-	if (!isLivePreview(transaction.startState)) return transaction;
-	if (compositionActive(transaction) || geometryExcluded(transaction)) return transaction;
+	if (!passesPreStateListSelectionGuards(transaction, isLivePreview)) return transaction;
 	if (selectionModeExcluded(transaction)) return transaction;
-	if (!recognizedNormalSelectionTransaction(transaction)) return transaction;
 	const selection = mappedSelection(transaction);
 	return selection && !selection.eq(transaction.newSelection, true)
 		? [transaction, { selection, sequential: true }] : transaction;

@@ -4,7 +4,7 @@ export const mathLayoutStyles = `
 .markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line.paraflow-math-pending,
 .markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line.paraflow-math-pending .cm-math,
 .markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line .paraflow-math-draft,
-.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line .paraflow-math-draft * {
+.markdown-source-view.mod-cm6.is-live-preview .cm-editor.paraflow-math-active .cm-content[contenteditable] .cm-line .paraflow-math-draft span {
   color: var(--text-normal);
   background: transparent;
   text-decoration: none;
@@ -20,21 +20,21 @@ export const mathLayoutStyles = `
   display: none;
 }
 .cm-editor.paraflow-math-active .paraflow-math-source,
-.cm-editor.paraflow-math-active .paraflow-math-source * {
+.cm-editor.paraflow-math-active .paraflow-math-source span {
   font-family: var(--font-monospace);
   font-size: inherit;
   font-style: normal;
   font-weight: normal;
   color: var(--paraflow-math-body-color, var(--text-normal));
 }
-.cm-editor.paraflow-math-active .paraflow-math-command,
-.cm-editor.paraflow-math-active .paraflow-math-command * { color: var(--paraflow-math-command-color); }
-.cm-editor.paraflow-math-active .paraflow-math-punctuation,
-.cm-editor.paraflow-math-active .paraflow-math-punctuation * { color: var(--paraflow-math-punctuation-color); }
-.cm-editor.paraflow-math-active .paraflow-math-number,
-.cm-editor.paraflow-math-active .paraflow-math-number * { color: var(--paraflow-math-number-color); }
-.cm-editor.paraflow-math-active .paraflow-math-delimiter,
-.cm-editor.paraflow-math-active .paraflow-math-boundary { color: var(--paraflow-source-color, var(--text-faint)); }
+.cm-editor.paraflow-math-active span.paraflow-math-command,
+.cm-editor.paraflow-math-active .paraflow-math-command span { color: var(--paraflow-math-command-color); }
+.cm-editor.paraflow-math-active span.paraflow-math-punctuation,
+.cm-editor.paraflow-math-active .paraflow-math-punctuation span { color: var(--paraflow-math-punctuation-color); }
+.cm-editor.paraflow-math-active span.paraflow-math-number,
+.cm-editor.paraflow-math-active .paraflow-math-number span { color: var(--paraflow-math-number-color); }
+.cm-editor.paraflow-math-active span.paraflow-math-delimiter,
+.cm-editor.paraflow-math-active span.paraflow-math-boundary { color: var(--paraflow-source-color, var(--text-faint)); }
 .cm-editor.paraflow-math-active .cm-line.paraflow-math-source-block {
   position: relative;
   box-sizing: border-box;
@@ -155,7 +155,7 @@ export const mathLayoutStyles = `
   color: color-mix(in srgb, var(--paraflow-math-command-color) 60%, var(--paraflow-math-body-color));
   border-radius: .15em;
 }
-.cm-editor.paraflow-math-active .paraflow-math-source-inline * {
+.cm-editor.paraflow-math-active .paraflow-math-source-inline span {
   color: inherit;
 }
 .cm-editor.paraflow-math-active .paraflow-math-source-inline .paraflow-math-command { color: var(--paraflow-math-command-color); }

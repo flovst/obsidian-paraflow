@@ -80,8 +80,10 @@ export function renderThemePage(host: ThemePageHost): void {
 		button.onClick(() => host.save(() => reloadThemes(plugin), true));
 	}).addDropdown(dropdown => {
 		dropdown.addOption('', t('followObsidian'));
+		const nameCounts = new Map<string, number>();
+		for (const theme of plugin.contentThemes) nameCounts.set(theme.name, (nameCounts.get(theme.name) ?? 0) + 1);
 		for (const theme of plugin.contentThemes) {
-			const duplicate = plugin.contentThemes.filter(item => item.name === theme.name).length > 1;
+			const duplicate = (nameCounts.get(theme.name) ?? 0) > 1;
 			dropdown.addOption(theme.id, duplicate ? `${theme.name} (${theme.id.slice(-8)})` : theme.name);
 		}
 		dropdown.setValue(plugin.contentThemeId ?? '').onChange(id => host.save(() => plugin.setContentTheme(id || null), true));

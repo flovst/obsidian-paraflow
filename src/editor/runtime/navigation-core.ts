@@ -7,7 +7,7 @@ import { createVirtualTailExtension } from './virtual-tail.js';
 import { containerBodyLine } from './container-body-boundaries.js';
 import { renderedSourceClickPosition } from './rendered-source-click.js';
 import { getParagraphProjectionState } from '../paragraph/projection.js';
-import { getStructuredListProjectionState } from '../structured-list/projection.js';
+import { getStructuredListProjectionState, getStructuredListSelectionTransparentRanges } from '../structured-list/projection.js';
 
 export type VisualAssociation = -1 | 0 | 1;
 
@@ -212,6 +212,20 @@ export function createVisualNavigationAdapter(view: EditorView): VisualNavigatio
 		moveVertically(position, forward, goalX) {
 			const origin = visibleGeometry(position);
 			let candidate = point(view.moveVertically(cursor(origin.position, goalX), forward));
+			// Depending on zoom, CodeMirror can land on either edge of a folded list gap.
+			const start = view.state.doc.lineAt(position.position);
+			if (forward ? candidate.position === start.to : candidate.position < start.from &&
+				candidate.position === view.state.doc.lineAt(candidate.position).to) {
+				const gap = getStructuredListSelectionTransparentRanges(view.state).find(range =>
+					range.from === candidate.position);
+				if (gap && !forward && start.from <= gap.to && gap.to <= start.to) {
+					return this.alignGoalOnVisualLine!(candidate, goalX);
+				}
+				if (gap && forward && origin.coordinates &&
+					view.coordsAtPos(candidate.position, -1)?.top === origin.coordinates.top) {
+					candidate = { position: gap.to, assoc: 1 };
+				}
+			}
 			const listPrefix = getStructuredListProjectionState(view.state)?.rangeIndex.protectedRanges.find(range =>
 				range.from <= candidate.position && candidate.position < range.to);
 			if (listPrefix) {
@@ -225,7 +239,7 @@ export function createVisualNavigationAdapter(view: EditorView): VisualNavigatio
 			const direction = forward ? 1 : -1;
 			const lastLine = view.state.doc.lineAt(candidate.position).number;
 			// Native atomic skipping may cross an empty body's prefix and its preceding gap together.
-			for (let number = view.state.doc.lineAt(position.position).number + direction;
+			for (let number = start.number + direction;
 				forward ? number <= lastLine : number >= lastLine; number += direction) {
 				const anchor = mountedEmptyBody(view.state.doc.line(number).to);
 				if (anchor !== null && (forward ? anchor < candidate.position : anchor > candidate.position)) return { position: anchor, assoc: direction };

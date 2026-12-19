@@ -38,9 +38,10 @@ export function captureTableFocus(cell:HTMLElement,position:CellPosition,html:st
  if(!mapped)throw new Error('当前文字选区不能无损映射，请在单元格正文中重新选择文字。');
  return {cell:{row:position.row,column:position.column},text,...mapped};
 }
-export function requestTableFocus(view:EditorView,transaction:Transaction,from:number,bookmark:TableFocusBookmark,hideOuterCaret=false):void {pending.set(view,{doc:transaction.state.doc,from,bookmark,hideOuterCaret});if(hideOuterCaret)view.dom.classList.add('paraflow-table-focus-pending');}
-export function clearTableFocus(view:EditorView):void {pending.delete(view);completedHtmlActivation.delete(view);view.dom.classList.remove('paraflow-table-focus-pending');}
+export function requestTableFocus(view:EditorView,transaction:Transaction,from:number,bookmark:TableFocusBookmark,hideOuterCaret=false):void {pending.set(view,{doc:transaction.state.doc,from,bookmark,hideOuterCaret});if(hideOuterCaret&&!view.dom.classList.contains('paraflow-table-focus-pending'))view.dom.classList.add('paraflow-table-focus-pending');}
+export function clearTableFocus(view:EditorView):void {pending.delete(view);completedHtmlActivation.delete(view);if(view.dom.classList.contains('paraflow-table-focus-pending'))view.dom.classList.remove('paraflow-table-focus-pending');}
 export function clearTableActivationResume(view:EditorView):void {completedHtmlActivation.delete(view);}
+export function hasTableFocusOrActivation(view:EditorView):boolean {return pending.has(view)||completedHtmlActivation.has(view);}
 /** The host finalizes a mode change by focusing its outer CM after our cell has mounted. */
 export function resumeHtmlActivationFocus(view:EditorView,restoreHtml:(from:number,bookmark:TableFocusBookmark)=>boolean):boolean {
  const request=completedHtmlActivation.get(view);completedHtmlActivation.delete(view);if(!request)return false;

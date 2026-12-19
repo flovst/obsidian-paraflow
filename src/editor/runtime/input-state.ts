@@ -87,23 +87,30 @@ function isExcludedMode(mode: SelectionMode | null | undefined): mode is Exclude
 
 const excludedTransactionModes = new WeakMap<Transaction, ExcludedSelectionMode | null>();
 
-function transactionClassifierModes(transaction: Transaction): readonly ExcludedSelectionMode[] {
-	const classifiers = new Set([
-		...transaction.startState.facet(selectionModeClassifierFacet),
-		...transaction.state.facet(selectionModeClassifierFacet),
-	]);
-	return [...classifiers].map((classify) => classify(transaction)).filter(isExcludedMode);
-}
-
 function resolveExcludedTransactionMode(transaction: Transaction): ExcludedSelectionMode | null {
-	const modes = [
-		transaction.annotation(selectionModeAnnotation),
-		transaction.startState.facet(activeSelectionModeFacet),
-		transaction.state.facet(activeSelectionModeFacet),
-		...transactionClassifierModes(transaction),
-	].filter(isExcludedMode);
-	if (modes.length === 0) return null;
-	return highestPriorityMode(modes);
+	let best: ExcludedSelectionMode | null = null;
+	const consider = (candidate: SelectionMode | null | undefined): void => {
+		if (!isExcludedMode(candidate)) return;
+		if (best === null || modePriority[candidate] > modePriority[best]) best = candidate;
+	};
+	consider(transaction.annotation(selectionModeAnnotation));
+	consider(transaction.startState.facet(activeSelectionModeFacet));
+	// Avoid forcing premature `transaction.state` computation inside transactionFilters when facets did not reconfigure!
+	if (transaction.reconfigured) {
+		consider(transaction.state.facet(activeSelectionModeFacet));
+	}
+	const startClassifiers = transaction.startState.facet(selectionModeClassifierFacet);
+	for (let i = 0; i < startClassifiers.length; i++) {
+		consider(startClassifiers[i]!(transaction));
+	}
+	if (transaction.reconfigured) {
+		const endClassifiers = transaction.state.facet(selectionModeClassifierFacet);
+		for (let i = 0; i < endClassifiers.length; i++) {
+			const classify = endClassifiers[i]!;
+			if (!startClassifiers.includes(classify)) consider(classify(transaction));
+		}
+	}
+	return best;
 }
 
 export function excludedSelectionModeForTransaction(
@@ -190,8 +197,13 @@ export function classifyCurrentSelectionMode(state: EditorState): CurrentSelecti
 	const provenance = state.field(selectionProvenanceStateField);
 	if (state.selection.ranges.length !== 1) return 'unknown';
 	const active = state.facet(activeSelectionModeFacet);
-	const excluded = [active, provenance === 'unknown' ? null : provenance].filter(isExcludedMode);
-	if (excluded.length > 0) return highestPriorityMode(excluded);
+	const activeExcluded = isExcludedMode(active) ? active : null;
+	const provExcluded = provenance !== 'unknown' && isExcludedMode(provenance) ? provenance : null;
+	if (activeExcluded !== null && provExcluded !== null) {
+		return modePriority[provExcluded] > modePriority[activeExcluded] ? provExcluded : activeExcluded;
+	}
+	if (activeExcluded !== null) return activeExcluded;
+	if (provExcluded !== null) return provExcluded;
 	if (exactWholeDocument(state)) return 'whole-document';
 	if (provenance !== 'normal') return provenance;
 	return state.selection.main.empty ? 'caret' : 'continuous';

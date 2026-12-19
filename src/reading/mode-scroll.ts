@@ -1,7 +1,8 @@
 import { EditorView } from '@codemirror/view';
 import { discoverParagraphAuthority } from '../editor/paragraph/syntax.js';
 import { restoreSourceBlock } from './source-scroll.js';
-import { detailsContainers } from '../editor/rendered-blocks/details-source.js';
+import { detailsContainersInDoc } from '../editor/rendered-blocks/details-source.js';
+import { markdownText } from '../editor/runtime/source-markdown.js';
 import { readingDetailsTargets, resolveReadingDetailsTarget } from './details-ownership.js';
 
 interface ReadingSection { element: HTMLElement; path: string; from: number; to: number; source: string; }
@@ -47,23 +48,22 @@ export function createModeScrollAlignment() {
 	const bindings = new Map<ModeScrollView, { destroy(): void }>();
 	let disposed = false;
 	const editor = (view: ModeScrollView) => (view.editor as { cm: EditorView }).cm;
-	function readingSections(view: ModeScrollView): ReadingSection[] {
-		const source = editor(view).state.doc.toString();
+	function readingSections(view: ModeScrollView, source = markdownText(editor(view).state.doc)): ReadingSection[] {
 		return [...sections.values()].filter(section => section.source === source && section.path === view.file?.path &&
 			view.previewMode.containerEl.contains(section.element) && section.element.isConnected &&
 			section.element.parentElement?.matches('.markdown-preview-sizer') && section.element.closest('.markdown-reading-view'))
 			.sort((a, b) => a.from - b.from);
 	}
 	function capture(view: ModeScrollView): Anchor | null {
-		const cm = editor(view), doc = cm.state.doc;
+		const cm = editor(view), doc = cm.state.doc, docText = markdownText(doc);
 		if (view.getMode() === 'source') {
 			const scroll = cm.scrollDOM.scrollTop;
 			const origin = cm.documentTop + scroll - cm.scrollDOM.getBoundingClientRect().top;
 			const block = cm.lineBlockAtHeight(Math.max(0, scroll - origin));
 			// Capture while the editor is visible; hiding it may rebuild its height map.
 			const starts = new Set([block.from, ...discoverParagraphAuthority(cm.state).blocks.map(block => block.from),
-				...readingSections(view).map(section => doc.line(section.from + 1).from)]);
-			for (const details of detailsContainers(doc.toString())) {
+				...readingSections(view, docText).map(section => doc.line(section.from + 1).from)]);
+			for (const details of detailsContainersInDoc(doc)) {
 				for (let line = doc.lineAt(details.from).number; line <= doc.lineAt(details.to).number; line++) starts.add(doc.line(line).from);
 			}
 			const offsets = new Map([...starts].map(from => [doc.lineAt(from).number - 1, origin + cm.lineBlockAt(from).top - scroll]));
@@ -73,7 +73,7 @@ export function createModeScrollAlignment() {
 		}
 		const scroll = view.previewMode.containerEl.querySelector<HTMLElement>('.markdown-preview-view')!;
 		const viewport = scroll.getBoundingClientRect().top;
-		const candidates = readingSections(view).flatMap(section => {
+		const candidates = readingSections(view, docText).flatMap(section => {
 			if (section.element.classList.contains('paraflow-details-continuation')) return [];
 			const targets = readingDetailsTargets(section.element, section.source);
 			return targets.length ? targets.map(target => ({ from: target.line, element: target.element }))
@@ -236,7 +236,8 @@ export function createModeScrollAlignment() {
 				this.getState().source !== true && state.source !== true;
 			const anchor = eligible ? capture(this) : null;
 			if (anchor) current = { anchor, path: path!, target: target!, restored: false };
-			if (anchor && target === 'preview' && (reading.text !== editor(this).state.doc.toString() || reading.text !== reading.lastText || reading.asyncSections.length || reading.sections.some(section => !section.computed))) {
+			const sourceText = anchor && target === 'preview' ? markdownText(editor(this).state.doc) : '';
+			if (anchor && target === 'preview' && (reading.text !== sourceText || reading.text !== reading.lastText || reading.asyncSections.length || reading.sections.some(section => !section.computed))) {
 				const value = current;
 				const container = this.previewMode.containerEl, parent = container.parentElement!;
 				const positioned = container.ownerDocument.defaultView!.getComputedStyle(parent).position === 'static';
@@ -290,7 +291,7 @@ export function createModeScrollAlignment() {
 					// Existing source remains the current mode until the real target has layout.
 					// Initialize the native width owner before it measures prepared sections.
 					reading.onResize();
-					reading.set(editor(this).state.doc.toString());
+					reading.set(markdownText(editor(this).state.doc));
 					reading.onRendered(check);
 					if (!await ready || current !== value || value?.cancelled || !anchor.valid() || this.file?.path !== path) return;
 				} finally {

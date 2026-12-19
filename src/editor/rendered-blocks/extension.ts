@@ -1,15 +1,22 @@
 import { createDetachedEl } from '../../dom';
 import { blockWidgetShell, blockWidgetContent } from '../runtime/block-widget-shell.js';
 import { containerBlockFrame, wrapContainerBlock, type ContainerFrame } from '../callout/container-surface.js';
+import { recordCalloutLineage } from '../callout/projection.js';
 import { isolateHistory } from '@codemirror/commands';
-import { EditorState, Prec, StateEffect, StateField, type Extension, type Range } from '@codemirror/state';
+import { Language } from '@codemirror/language';
+import { EditorState, Prec, StateEffect, StateField, type Extension, type Range, type StateEffectType } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type DecorationSet } from '@codemirror/view';
+import { compositionEnded, compositionStarted } from '../runtime/input-state.js';
+import { isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
+import { isLineAttributesEffect } from '../runtime/rendered-dom-ownership.js';
+import { setEdgePointer, setVirtualTail } from '../runtime/virtual-tail.js';
+import { isNumberingIntentEffect } from '../structured-list/numbering-intent.js';
 import { createNativeDecorationOwnership, isNativeReplacement, nativeBlockOwnership, restoreNativeSourceLines } from '../runtime/native-decoration-ownership.js';
 import { selectionPointerPressed } from '../runtime/selection-session.js';
 import { codeEditableSelection } from '../code-blocks/editable-boundaries.js';
 import { openCodeLanguagePopup, type CodeLanguagePopup } from '../code-blocks/language-popup.js';
 import type { CodeBlock } from '../code-blocks/source-scan.js';
-import { discoverRenderedBlocks, htmlSourceTokens, type RenderedBlock } from './model.js';
+import { discoverRenderedBlocks, htmlSourceTokens, recordRenderedDocChange, type RenderedBlock } from './model.js';
 import { destroyMermaidPreviews, mermaidThemeStylesChanged, mountMermaidPreview, refreshMermaidPreviews } from './mermaid-preview.js';
 export { renderedBlockEditorStyles } from './styles.js';
 export interface RenderedBlockEditingOptions {
@@ -27,8 +34,14 @@ const cleanup = new WeakMap<HTMLElement, () => void>();
 const previewWidgets = new WeakMap<HTMLElement, PreviewWidget>();
 const mermaidCurrent = new WeakMap<HTMLElement, () => boolean>();
 const refreshPreview = StateEffect.define<null>();
-function enabledBlocks(state: EditorState, options: RenderedBlockEditingOptions): RenderedBlock[] {
-	return discoverRenderedBlocks(state).filter(block => options.isKindEnabled?.(block.kind) ?? true);
+const languageSetState = Reflect.get(Language, 'setState') as StateEffectType<unknown>;
+function isBenignTypingOrParseEffect(effect: StateEffect<unknown>): boolean {
+	return effect.is(compositionStarted) || effect.is(compositionEnded) || effect.is(setVirtualTail) || effect.is(setEdgePointer) || isNumberingIntentEffect(effect) || isLineAttributesEffect(effect) || effect.is(languageSetState);
+}
+function enabledBlocks(state: EditorState, options: RenderedBlockEditingOptions): readonly RenderedBlock[] {
+	const blocks = discoverRenderedBlocks(state);
+	if (!blocks.length || !options.isKindEnabled) return blocks;
+	return blocks.filter(block => options.isKindEnabled!(block.kind));
 }
 function label(kind: RenderedBlock['kind']): string { return kind === 'html' ? 'HTML' : 'Mermaid'; }
 function badge(view: EditorView, block: RenderedBlock): HTMLElement {
@@ -83,8 +96,11 @@ class PreviewWidget extends WidgetType {
 	eq(other: PreviewWidget): boolean {
 		return this.revision === other.revision && this.sameContent(other);
 	}
+	private sameRenderedContent(other: PreviewWidget): boolean {
+		return this.languagePosition === other.languagePosition && this.block.source === other.block.source && this.block.kind === other.block.kind && this.editing === other.editing && this.options === other.options && this.frame?.key === other.frame?.key;
+	}
 	private sameContent(other: PreviewWidget): boolean {
-		return this.languagePosition === other.languagePosition && this.block.from === other.block.from && this.block.source === other.block.source && this.block.kind === other.block.kind && this.editing === other.editing && this.options === other.options && this.frame?.key === other.frame?.key;
+		return this.block.from === other.block.from && this.sameRenderedContent(other);
 	}
 	toDOM(view: EditorView): HTMLElement {
 		const owner = view.dom.ownerDocument;
@@ -107,10 +123,20 @@ class PreviewWidget extends WidgetType {
 		root = blockWidgetContent(root);
 		if (root.dataset.paraflowContainerFrame !== this.frame?.key) return false;
 		const element = root.classList.contains('paraflow-container-block') ? root.lastElementChild as HTMLElement : root;
-		if (previewWidgets.get(element)?.languagePosition !== this.languagePosition) return false;
+		const previous = previewWidgets.get(element);
+		if (!previous || previous.languagePosition !== this.languagePosition) return false;
 		if (!element.classList.contains(`paraflow-rendered-block-${this.block.kind}`) ||
-			element.classList.contains('is-editing') !== this.editing || Number(element.dataset.paraflowRenderedFrom) !== this.block.from) return false;
-		if (this.sameContent(previewWidgets.get(element)!) && (this.block.kind !== 'mermaid' || mermaidCurrent.get(element)!())) {
+			element.classList.contains('is-editing') !== this.editing) return false;
+		const fromStr = String(this.block.from);
+		if (element.dataset.paraflowRenderedFrom !== fromStr) {
+			element.dataset.paraflowRenderedFrom = fromStr;
+			for (const child of element.children) {
+				if ((child as HTMLElement).dataset && (child.classList.contains('paraflow-rendered-block-badge') || child.classList.contains('paraflow-rendered-language-anchor'))) {
+					(child as HTMLElement).dataset.paraflowRenderedFrom = fromStr;
+				}
+			}
+		}
+		if (this.sameRenderedContent(previous) && (this.block.kind !== 'mermaid' || mermaidCurrent.get(element)!())) {
 			previewWidgets.set(element, this);
 			return true;
 		}
@@ -139,7 +165,8 @@ class PreviewWidget extends WidgetType {
 			queueMicrotask(() => { if (alive) view.dispatch({ effects: refreshPreview.of(null) }); });
 		};
 		const failed = (error: unknown): void => {
-			if (!alive) return;
+			if (!alive) { stage.replaceChildren(); return; }
+			stage.replaceChildren();
 			element.dataset.renderState = 'error'; element.removeAttribute('aria-busy');
 			content.textContent = `无法预览 ${label(this.block.kind)}${error instanceof Error ? `：${error.message}` : ''}`;
 			rendered();
@@ -147,26 +174,62 @@ class PreviewWidget extends WidgetType {
 		try {
 			render = this.options.renderMarkdown(this.block.source, stage, view, this.block.kind);
 			void render.ready.then(() => {
-				if (!alive) return;
+				if (!alive) { stage.replaceChildren(); return; }
 				content.replaceChildren(...stage.childNodes); element.dataset.renderState = 'ready'; element.removeAttribute('aria-busy');
 				rendered();
 			}, failed);
 		} catch (error) { failed(error); }
-		cleanup.set(element, () => { alive = false; render?.destroy(); });
+		cleanup.set(element, () => { alive = false; render?.destroy(); stage.replaceChildren(); });
 	}
 	destroy(root: HTMLElement): void {
 		root = blockWidgetContent(root);
 		const element = root.classList.contains('paraflow-container-block') ? root.lastElementChild as HTMLElement : root;
-		cleanup.get(element)!(); cleanup.delete(element); mermaidCurrent.delete(element);
+		cleanup.get(element)?.(); cleanup.delete(element); mermaidCurrent.delete(element); previewWidgets.delete(element);
 	}
 	ignoreEvent(event: Event): boolean { return Boolean((event.target as Element).closest(interactive)?.closest('.paraflow-rendered-block-preview')); }
+}
+const quoteLinePrefixPattern = /^(?:[ \t]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)*[ \t]*>/u;
+interface FrameReuseWindow {
+	readonly oldEditFrom: number;
+	readonly oldEditTo: number;
+	readonly delta: number;
+}
+function frameReuseWindow(transaction: import('@codemirror/state').Transaction, hasControlEffect = false): FrameReuseWindow | null {
+	if (transaction.reconfigured || hasControlEffect) return null;
+	if (!transaction.docChanged) return { oldEditFrom: Infinity, oldEditTo: -1, delta: 0 };
+	let oldEditFrom = Infinity, oldEditTo = -1, delta = 0, safe = true;
+	transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+		if (!safe) return;
+		if (!isSingleLineBlockStructureStable(transaction.startState.doc, transaction.newDoc, fromA, toA, fromB, toB)) { safe = false; return; }
+		if (fromA < oldEditFrom) oldEditFrom = fromA;
+		if (toA > oldEditTo) oldEditTo = toA;
+		delta += (toB - fromB) - (toA - fromA);
+	});
+	return safe ? { oldEditFrom, oldEditTo, delta } : null;
+}
+function canReuseContainerFrame(was: BlockOutput | undefined, block: RenderedBlock, lineText: string, reuse: FrameReuseWindow | null): boolean {
+	if (!was || !reuse || was.frame === null) return false;
+	const outer = was.frame.rails.cards[0];
+	if (!outer) return false;
+	if (reuse.oldEditTo < 0) return was.block.from === block.from && was.block.to === block.to;
+	if (was.block.from === block.from && was.block.to === block.to && reuse.oldEditFrom > outer.to + 2) return true;
+	if (
+		was.block.from + reuse.delta === block.from &&
+		was.block.to + reuse.delta === block.to &&
+		reuse.oldEditTo + 2 < outer.from &&
+		(outer.listDepth ?? 0) === 0 &&
+		lineText.startsWith('>')
+	) {
+		return true;
+	}
+	return false;
 }
 interface Projection {
 	previewRevision: number; enabled: boolean; focused: boolean; active: RenderedBlock | null; pressed: boolean; frozen: RenderedBlock | null; decorations: DecorationSet;
 	outputs: readonly BlockOutput[];
 }
 interface BlockOutput {
-	block: RenderedBlock; active: boolean; frameKey: string | undefined; revision: number; ranges: readonly Range<Decoration>[];
+	block: RenderedBlock; active: boolean; frame: ContainerFrame | null; frameKey: string | undefined; revision: number; ranges: readonly Range<Decoration>[];
 	languagePosition: 'off' | 'top-right' | 'bottom-right';
 }
 function same(blocks: readonly RenderedBlock[], block: RenderedBlock | null): RenderedBlock | null {
@@ -178,24 +241,32 @@ function boundaries(blocks: readonly RenderedBlock[]): CodeBlock[] {
 		lines: block.lines.map(line => ({ from: line.contentFrom, to: line.to, number: line.number })) }));
 }
 function project(state: EditorState, options: RenderedBlockEditingOptions, previous: Projection | null,
-	enabled: boolean, focused: boolean, previewRevision = 0): Projection {
+	enabled: boolean, focused: boolean, previewRevision = 0, reuse: FrameReuseWindow | null = null): Projection {
 	const pressed = selectionPointerPressed(state);
 	const frozen = pressed ? previous?.pressed ? previous.frozen : previous?.active ?? null : null;
 	if (!enabled || !options.isStateActive(state)) return { previewRevision, enabled, focused, active: null, pressed, frozen: null, decorations: Decoration.none, outputs: [] };
 	const blocks = enabledBlocks(state, options), selection = state.selection.main;
+	if (!blocks.length) return { previewRevision, enabled, focused, active: null, pressed, frozen: null, decorations: Decoration.none, outputs: [] };
 	const caret = selection.empty ? blocks.find(block => block.from <= selection.head && selection.head <= block.to) ?? null : null;
 	const old = same(blocks, previous?.active ?? null);
 	const selected = old && state.selection.ranges.some(range => !range.empty && range.from < old.to && range.to > old.from) ? old : null;
 	const active = !focused ? null : pressed ? same(blocks, frozen) : selected ?? caret;
 	const outputs: BlockOutput[] = [];
 	const languagePosition = options.getCodeLanguagePosition?.() ?? 'bottom-right';
+	const sameCount = previous !== null && previous.outputs.length === blocks.length;
 	for (const [index, block] of blocks.entries()) {
-		const frame = containerBlockFrame(state, block.from, block.to), was = previous?.outputs[index];
+		const was = sameCount ? previous.outputs[index] : previous?.outputs.find(item => item.block === block);
+		const lineText = state.doc.lineAt(block.from).text;
+		const frame = !quoteLinePrefixPattern.test(lineText)
+			? null
+			: canReuseContainerFrame(was, block, lineText, reuse)
+				? was!.frame
+				: containerBlockFrame(state, block.from, block.to);
 		if (was?.block === block && was.active === (block === active) && was.frameKey === frame?.key && was.revision === previewRevision && was.languagePosition === languagePosition) {
 			outputs.push(was); continue;
 		}
 		const ranges: Range<Decoration>[] = [];
-		outputs.push({ block, active: block === active, frameKey: frame?.key, revision: previewRevision, ranges, languagePosition });
+		outputs.push({ block, active: block === active, frame, frameKey: frame?.key, revision: previewRevision, ranges, languagePosition });
 		if (block !== active) {
 			ranges.push(Decoration.replace({ widget: new PreviewWidget(block, false, options, frame, previewRevision), block: true, inclusiveEnd: true }).range(block.from, block.to));
 			continue;
@@ -224,24 +295,51 @@ function project(state: EditorState, options: RenderedBlockEditingOptions, previ
 }
 
 /** Source-ordered, disjoint owners; the predecessor can also own a zero-width shared edge. */
-function ownershipCandidates(blocks: readonly RenderedBlock[], from: number): readonly RenderedBlock[] {
+function matchesRenderedBlockOwner(
+	blocks: readonly RenderedBlock[],
+	from: number,
+	to: number,
+	replacement: boolean,
+	blockSpec: boolean,
+	widget: (WidgetType & { html?: unknown; start?: unknown; end?: unknown }) | undefined,
+): boolean {
+	if (from < blocks[0]!.from) return false;
 	let low = 0, high = blocks.length;
 	while (low < high) {
 		const middle = (low + high) >>> 1;
 		if (blocks[middle]!.from <= from) low = middle + 1;
 		else high = middle;
 	}
-	return blocks.slice(Math.max(0, low - 2), low);
+	for (let i = Math.max(0, low - 2); i < low; i++) {
+		const block = blocks[i]!;
+		if (from >= block.from && to <= block.to && (replacement ||
+			from === block.to && to === block.to && blockSpec && Boolean(widget))) return true;
+		// The host balances HTML through blank lines. Its preview may extend
+		// beyond our grammar fragment, but still represents that same opener.
+		if (block.kind === 'html' && replacement && blockSpec &&
+			(from === block.from || from === block.bodyFrom) && to >= block.to && widget?.start === from && widget.end === to &&
+			typeof widget.html === 'string' && widget.html.startsWith(block.source)) return true;
+	}
+	return false;
 }
 
 export function createRenderedBlockEditing(options: RenderedBlockEditingOptions): Extension {
 	const activate = StateEffect.define<boolean>(), focus = StateEffect.define<boolean>();
 	const projection = StateField.define<Projection>({
 		create: state => project(state, options, null, false, false),
-		update: (value, transaction) => project(transaction.state, options, value,
-			transaction.effects.find(effect => effect.is(activate))?.value ?? value.enabled,
-			transaction.effects.find(effect => effect.is(focus))?.value ?? value.focused,
-			value.previewRevision + Number(transaction.effects.some(effect => effect.is(refreshPreview)))),
+		update: (value, transaction) => {
+			if (transaction.docChanged) {
+				recordRenderedDocChange(transaction.startState.doc, transaction.newDoc, transaction.changes);
+				recordCalloutLineage(transaction);
+			}
+			const hasRefresh = transaction.effects.some(effect => effect.is(refreshPreview));
+			const hasForeignOrControlEffect = transaction.effects.some(effect => !isBenignTypingOrParseEffect(effect));
+			return project(transaction.state, options, value,
+				transaction.effects.find(effect => effect.is(activate))?.value ?? value.enabled,
+				transaction.effects.find(effect => effect.is(focus))?.value ?? value.focused,
+				value.previewRevision + Number(hasRefresh),
+				frameReuseWindow(transaction, hasForeignOrControlEffect));
+		},
 		provide: field => Prec.highest(EditorView.decorations.from(field, value => value.decorations)),
 	});
 	const events = ViewPlugin.define(view => {
@@ -249,12 +347,18 @@ export function createRenderedBlockEditing(options: RenderedBlockEditingOptions)
 		let languagePopup: CodeLanguagePopup | null = null;
 		let languageAnchor: HTMLElement | null = null;
 		let gesture: { from: number; x: number; y: number; dragged: boolean } | null = null;
+		let trackingMove = false;
+		const stopMove = (): void => {
+			if (!trackingMove) return;
+			trackingMove = false;
+			owner.removeEventListener('mousemove', move, true);
+		};
 		const sync = (): void => {
 			if (queued) return; queued = true;
 			queueMicrotask(() => {
 				queued = false; if (!alive) return;
 				if (owner !== view.dom.ownerDocument) {
-					owner.defaultView!.removeEventListener('unload', unload); owner.removeEventListener('mousemove', move, true);
+					owner.defaultView!.removeEventListener('unload', unload); stopMove();
 					contextObserver.disconnect(); owner = view.dom.ownerDocument; observeContext();
 				}
 				const value = view.state.field(projection), enabled = options.isActive(view) && options.isViewSupported(view);
@@ -285,15 +389,16 @@ export function createRenderedBlockEditing(options: RenderedBlockEditingOptions)
 		};
 		const plain = (event: MouseEvent): boolean => event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.detail <= 1 && !view.composing;
 		const down = (event: MouseEvent): void => {
-			gesture = null;
+			gesture = null; stopMove();
 			if (!plain(event) || !options.isActive(view)) return;
 			const block = targetBlock(event); if (!block) return;
 			gesture = { from: block.from, x: event.clientX, y: event.clientY, dragged: false };
+			if (!trackingMove) { trackingMove = true; owner.addEventListener('mousemove', move, true); }
 			if (block.element.matches('button')) event.preventDefault();
 		};
 		const move = (event: MouseEvent): void => { if (gesture && Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) >= 4) gesture.dragged = true; };
 		const click = (event: MouseEvent): void => {
-			move(event); const start = gesture; gesture = null;
+			move(event); stopMove(); const start = gesture; gesture = null;
 			if (!start || start.dragged || !plain(event)) return;
 			const hit = targetBlock(event); if (!hit || hit.from !== start.from) return;
 			const block = enabledBlocks(view.state, options).find(item => item.from === start.from); if (!block) return;
@@ -314,32 +419,49 @@ export function createRenderedBlockEditing(options: RenderedBlockEditingOptions)
 		const observeContext = (): void => {
 			contextObserver.observe(owner.body, { attributes: true, attributeFilter: ['class', 'data-paraflow-theme', 'style'] });
 			contextObserver.observe(owner.head, { childList: true, subtree: true, characterData: true, attributes: true });
-			owner.defaultView!.addEventListener('unload', unload); owner.addEventListener('mousemove', move, true);
+			owner.defaultView!.addEventListener('unload', unload);
 		};
 		const unsubscribeMarkdownChanges = options.subscribeMarkdownChanges?.(() => { markdownChanged = true; sync(); });
 		observeContext(); sync();
 		return { update(update) {
 			if (update.startState.field(projection).outputs.length && !options.isStateActive(update.state)) restoreNativeSourceLines(view);
 			if (update.docChanged) languagePopup?.close();
-			sync();
+			const after = update.state.field(projection);
+			const enabled = options.isActive(view) && options.isViewSupported(view);
+			const focused = view.hasFocus || !!languagePopup?.containsFocus();
+			if (
+				owner !== view.dom.ownerDocument ||
+				after.enabled !== enabled ||
+				after.focused !== focused ||
+				themeChanged || stylesheetChanged || markdownChanged ||
+				after.active?.kind === 'mermaid' ||
+				languagePopup !== null ||
+				!update.docChanged ||
+				update.transactions.some(tr => tr.reconfigured || tr.effects.length > 0)
+			) {
+				sync();
+			}
 		}, destroy() {
 			alive = false; view.dom.removeEventListener('mousedown', down, true); view.dom.removeEventListener('click', click, true);
 			languagePopup?.close(); view.dom.removeEventListener('focusout', sync);
 			unsubscribeMarkdownChanges?.();
-			owner.removeEventListener('mousemove', move, true);
+			stopMove();
 			destroyMermaidPreviews(view);
 			contextObserver.disconnect(); owner.defaultView!.removeEventListener('unload', unload);
 		} };
 	});
 	const protectSelection = EditorState.transactionFilter.of(transaction => {
+		if (!transaction.selection || (transaction.docChanged && !transaction.isUserEvent('delete.backward'))) return transaction;
 		if (!transaction.startState.field(projection).enabled || !options.isStateActive(transaction.startState)) return transaction;
 		const selection = codeEditableSelection(transaction, boundaries(enabledBlocks(transaction.startState, options)), false);
 		return selection ? [transaction, { selection, sequential: true }] : transaction;
 	});
 	const protectDelete = (view: EditorView, back: boolean): boolean => {
 		if (!options.isActive(view) || view.state.readOnly || view.composing || view.state.selection.ranges.length !== 1 || !view.state.selection.main.empty) return false;
+		if (!view.state.field(projection).outputs.length) return false;
 		const head = view.state.selection.main.head;
 		for (const block of enabledBlocks(view.state, options)) {
+			if (head < block.from || head > block.to) continue;
 			if (block.kind !== 'mermaid' || !block.fence) continue;
 			const first = block.lines[0];
 			const atEmptyBody = first ? first.contentFrom <= head && head <= first.to &&
@@ -372,20 +494,13 @@ export function createRenderedBlockEditing(options: RenderedBlockEditingOptions)
 		nativeBlockOwnership.of((state, view) => {
 			if (!options.isViewSupported(view) || !options.isStateActive(state)) return null;
 			const blocks = enabledBlocks(state, options);
+			if (!blocks.length) return null;
 			return (from, to, decoration) => {
 				const spec = decoration.spec as { widget?: WidgetType & { html?: unknown; start?: unknown; end?: unknown }; block?: boolean };
 				const widget = spec.widget;
 				const replacement = isNativeReplacement(decoration);
 				if (!replacement && !(from === to && spec.block === true && widget)) return false;
-				return ownershipCandidates(blocks, from).some(block => {
-					if (from >= block.from && to <= block.to && (replacement ||
-						from === block.to && to === block.to && spec.block === true && Boolean(widget))) return true;
-					// The host balances HTML through blank lines. Its preview may extend
-					// beyond our grammar fragment, but still represents that same opener.
-					return block.kind === 'html' && replacement && spec.block === true &&
-						(from === block.from || from === block.bodyFrom) && to >= block.to && widget?.start === from && widget.end === to &&
-						typeof widget.html === 'string' && widget.html.startsWith(block.source);
-				});
+				return matchesRenderedBlockOwner(blocks, from, to, replacement, spec.block === true, widget);
 			};
 		}), createNativeDecorationOwnership()];
 }

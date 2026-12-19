@@ -90,11 +90,13 @@ export function createReadingEnhancements(getSettings: () => Readonly<Enhancemen
 		media.update({ ...settings, tableDisplay: settings.table && settings.tableDisplay, tableEditing: settings.table && settings.tableEditing });restore.push(()=>media.destroy());
 		if(settings.code)restore.push(createCodeBlockDisplay(root,settings,ownsElement));
 		if(settings.footnotes)restore.push(normalizeReadingFootnoteLabels(root,
-			root.matches('.footnotes') || root.querySelector('.footnotes') ? getSource() : null, ownsElement));
+			root.classList.contains('footnotes') || root.getElementsByClassName('footnotes').length > 0 ? getSource() : null, ownsElement));
 		function style(element: HTMLElement, property: string, value: string): void {
 			const previous = element.style.getPropertyValue(property);
 			const priority = element.style.getPropertyPriority(property);
-			element.style.setProperty(property, value, 'important');
+			if (previous !== value || priority !== 'important') {
+				element.style.setProperty(property, value, 'important');
+			}
 			restore.push(() => {
 				if (element.style.getPropertyValue(property) !== value) return;
 				if (previous) element.style.setProperty(property, previous, priority);
@@ -103,15 +105,18 @@ export function createReadingEnhancements(getSettings: () => Readonly<Enhancemen
 		}
 		if (settings.bodyLayout) {
 			restore.push(displayTabs(root, settings, ownsElement));
-			for (const paragraph of [...(root.matches('p') ? [root] : []), ...root.querySelectorAll<HTMLElement>('p')]) {
-				if (!ownsElement(paragraph) || !isTopLevelParagraph(paragraph, root) ||
-					paragraph.closest('li, blockquote, .callout, td, th, .footnotes, .footnote, .markdown-embed, details') ||
-					(!paragraph.textContent?.trim() && paragraph.querySelector('img, .image-embed'))) continue;
-				if (settings.paragraphIndent) style(paragraph, 'text-indent', '2em');
-				if (settings.paragraphSpacingEm !== null) {
-					const spacing = `${settings.paragraphSpacingEm}em`;
-					const section = paragraph.parentElement;
-					if (!section?.hasAttribute('data-paraflow-reading-before')) style(paragraph, 'margin-block', spacing);
+			const isRootP = root.tagName === 'P';
+			if (isRootP || root.getElementsByTagName('p').length > 0) {
+				for (const paragraph of [...(isRootP ? [root] : []), ...root.querySelectorAll<HTMLElement>('p')]) {
+					if (!ownsElement(paragraph) || !isTopLevelParagraph(paragraph, root) ||
+						paragraph.closest('li, blockquote, .callout, td, th, .footnotes, .footnote, .markdown-embed, details') ||
+						(!paragraph.textContent?.trim() && paragraph.querySelector('img, .image-embed'))) continue;
+					if (settings.paragraphIndent) style(paragraph, 'text-indent', '2em');
+					if (settings.paragraphSpacingEm !== null) {
+						const spacing = `${settings.paragraphSpacingEm}em`;
+						const section = paragraph.parentElement;
+						if (!section?.hasAttribute('data-paraflow-reading-before')) style(paragraph, 'margin-block', spacing);
+					}
 				}
 			}
 		}
@@ -127,6 +132,7 @@ export function createReadingEnhancements(getSettings: () => Readonly<Enhancemen
 			let pendingRefresh: object | null = null;
 			let destroyed = false;
 			const changed = (records: MutationRecord[]) => {
+				if (!records.length) return;
 				if (!records.some(record => record.type === 'attributes'
 					? ((record.target as Element).matches('li') || (record.target as Element).parentElement?.matches('li') ||
 						(record.target as Element).matches('.callout') &&

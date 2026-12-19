@@ -18,7 +18,8 @@ export const FOOTNOTE_CSS = `
 .paraflow-footnote-tooltip p { margin: 0; }
 .paraflow-footnote-tooltip .paraflow-footnote-tooltip-hint { margin-top: .5em; font-size: .85em; opacity: .7; }
 .cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source * { font-size: 0; }
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-source a { font-size: 0; }
 .paraflow-footnote-reference,
 .markdown-reading-view sup.paraflow-reading-footnote-reference {
   font-size: .72em;
@@ -43,7 +44,8 @@ export const FOOTNOTE_CSS = `
 }
 .cm-editor .cm-content .cm-line.paraflow-footnote-row .paraflow-footnote-definition-owner :is(.cm-footref, .cm-hmd-footnote),
 .cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source * {
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-definition-source a {
   font-weight: 600;
   color: var(--text-muted);
   font-size: inherit;
@@ -54,7 +56,8 @@ export const FOOTNOTE_CSS = `
 }
 .cm-editor .cm-content .cm-line .paraflow-footnote-reference-owner :is(.cm-footref, .cm-hmd-footnote),
 .cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source * {
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-reference-source a {
   font-size: inherit;
   line-height: inherit;
   vertical-align: baseline;
@@ -71,8 +74,9 @@ export const FOOTNOTE_CSS = `
   font-size: inherit;
   line-height: inherit;
 }
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker,
-.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker * { color: var(--paraflow-source-color, var(--text-faint)); }
+.cm-editor .cm-content[contenteditable] .cm-line span.paraflow-footnote-marker,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker span,
+.cm-editor .cm-content[contenteditable] .cm-line .paraflow-footnote-marker a { color: var(--paraflow-source-color, var(--text-faint)); }
 .paraflow-footnote-marker-hidden { visibility: hidden; }
 .paraflow-footnote-reference[data-footnote-status="missing"],
 .paraflow-footnote-reference[data-footnote-status="duplicate"],
