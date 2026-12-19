@@ -3,6 +3,7 @@ import type ParaFlowPlugin from './main.js';
 import { DEFAULT_ENHANCEMENTS, OTHER_ENHANCEMENTS, normalizeEnhancements, type EnhancementSettings, type EnhancementToggle } from './enhancement-settings.js';
 import { translate as t, type MessageKey } from './settings-ui/i18n.js';
 import { en } from './settings-ui/en.js';
+import { SettingsNavigation } from './settings-ui/navigation.js';
 import { renderThemeManagement, renderTextAndLayout, renderMetadata, renderMarker, type ThemePageHost } from './settings-ui/theme-page.js';
 
 type Choice = Record<string, string>;
@@ -10,6 +11,8 @@ type Toggle = { enabled: () => boolean; save: (value: boolean) => Promise<void> 
 
 export class ParaFlowSettingTab extends PluginSettingTab {
 	private pages: SettingDefinitionPage[] = [];
+	private pageGroups: SettingDefinitionGroup[] = [];
+	private readonly keyboard = new SettingsNavigation();
 	private group!: SettingDefinitionGroup;
 	private groupDisabled = () => false;
 	private helpSequence = 0;
@@ -19,7 +22,12 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 		this.refreshSettings();
 	}
 
+	hide(): void {
+		this.keyboard.reset();
+	}
+
 	getSettingDefinitions(): SettingDefinitionItem[] {
+		this.pageGroups = [];
 		const host = this.themeHost();
 		const theme = this.fields('theme', 'theme');
 		renderThemeManagement(host);
@@ -105,7 +113,9 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 	}
 
 	private page(key: MessageKey, master?: Toggle): void {
-		this.pages.push({ type: 'page', name: t(key), items: [this.fields(key)] });
+		const group = this.fields(key);
+		this.pageGroups.push(group);
+		this.pages.push({ type: 'page', name: t(key), items: [group] });
 		if (master) this.row(key, setting => setting.addToggle(toggle => toggle.setValue(master.enabled())
 			.onChange(value => this.save(() => master.save(value), true))), undefined, true);
 		this.groupDisabled = () => master ? !master.enabled() : false;
@@ -117,6 +127,8 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 
 	private row(key: MessageKey, build: (setting: Setting) => unknown, disabled = () => false, description = false): void {
 		const groupDisabled = this.groupDisabled;
+		const page = this.pageGroups.indexOf(this.group);
+		const anchor = key === 'contentTheme' || (page >= 0 && this.group.items!.length === 0);
 		const helpKey = `${key}Help` as MessageKey;
 		this.group.items!.push({
 			name: t(key), desc: helpKey in en ? t(helpKey) : undefined,
@@ -140,7 +152,9 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 				});
 				this.accessibleNames(setting.settingEl);
 				this.renderedRows.set(key, setting.settingEl);
+				const unmount = anchor ? this.keyboard.mount(setting.settingEl, page) : undefined;
 				return () => {
+					unmount?.();
 					if (typeof cleanup === 'function') (cleanup as () => void)();
 					if (this.renderedRows.get(key) === setting.settingEl) this.renderedRows.delete(key);
 				};
