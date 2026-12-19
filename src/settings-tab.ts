@@ -1,15 +1,15 @@
-import { Notice, PluginSettingTab, Setting, setIcon, type SettingDefinitionGroup, type SettingDefinitionItem } from 'obsidian';
+import { Notice, PluginSettingTab, Setting, setIcon, type SettingDefinitionGroup, type SettingDefinitionItem, type SettingDefinitionPage } from 'obsidian';
 import type ParaFlowPlugin from './main.js';
 import { DEFAULT_ENHANCEMENTS, OTHER_ENHANCEMENTS, normalizeEnhancements, type EnhancementSettings, type EnhancementToggle } from './enhancement-settings.js';
 import { translate as t, type MessageKey } from './settings-ui/i18n.js';
 import { en } from './settings-ui/en.js';
-import { renderThemePage, renderMarker, type ThemePageHost } from './settings-ui/theme-page.js';
+import { renderThemeManagement, renderTextAndLayout, renderMetadata, renderMarker, type ThemePageHost } from './settings-ui/theme-page.js';
 
 type Choice = Record<string, string>;
 type Toggle = { enabled: () => boolean; save: (value: boolean) => Promise<void> };
 
 export class ParaFlowSettingTab extends PluginSettingTab {
-	private items: SettingDefinitionItem[] = [];
+	private pages: SettingDefinitionPage[] = [];
 	private group!: SettingDefinitionGroup;
 	private groupDisabled = () => false;
 	private helpSequence = 0;
@@ -20,13 +20,18 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 	}
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
-		return (['theme', 'editing', 'other'] as const).map(category => {
-			this.items = [];
-			if (category === 'theme') renderThemePage(this.themeHost());
-			else if (category === 'editing') this.defineEditing();
-			else this.defineOther();
-			return { type: 'page', name: t(category), items: this.items };
-		});
+		const host = this.themeHost();
+		const theme = this.fields('theme', 'theme');
+		renderThemeManagement(host);
+		const themePages = this.navigation();
+		this.page('appearance');
+		renderTextAndLayout(host);
+		this.page('properties');
+		renderMetadata(host);
+
+		const editing = this.navigation('editing');
+		this.defineEditing();
+		return [theme, themePages, editing, ...this.defineOther()];
 	}
 
 	private refreshSettings(): void {
@@ -88,17 +93,26 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 		catch (error) { new Notice(String(error)); this.refreshSettings(); }
 	}
 
-	private section(key: MessageKey, master?: Toggle): void {
-		this.group = { type: 'group', heading: t(key), cls: `paraflow-settings paraflow-settings-fields paraflow-settings-${key}`, items: [] };
-		this.items.push(this.group);
+	private navigation(heading?: MessageKey): SettingDefinitionGroup {
+		this.pages = [];
+		return { type: 'group', heading: heading && t(heading), cls: 'paraflow-settings-navigation', items: this.pages };
+	}
+
+	private fields(key: MessageKey, heading?: MessageKey): SettingDefinitionGroup {
+		this.group = { type: 'group', heading: heading && t(heading), cls: `paraflow-settings paraflow-settings-fields paraflow-settings-${key}`, items: [] };
 		this.groupDisabled = () => false;
+		return this.group;
+	}
+
+	private page(key: MessageKey, master?: Toggle): void {
+		this.pages.push({ type: 'page', name: t(key), items: [this.fields(key)] });
 		if (master) this.row(key, setting => setting.addToggle(toggle => toggle.setValue(master.enabled())
 			.onChange(value => this.save(() => master.save(value), true))), undefined, true);
 		this.groupDisabled = () => master ? !master.enabled() : false;
 	}
 
 	private feature(key: EnhancementToggle & MessageKey): void {
-		this.section(key, { enabled: () => this.paraFlow.enhancements[key], save: value => this.paraFlow.setEnhancement(key, value) });
+		this.page(key, { enabled: () => this.paraFlow.enhancements[key], save: value => this.paraFlow.setEnhancement(key, value) });
 	}
 
 	private row(key: MessageKey, build: (setting: Setting) => unknown, disabled = () => false, description = false): void {
@@ -185,14 +199,14 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 
 	private defineEditing(): void {
 		const plugin = this.paraFlow;
-		this.section('paragraphEditingEnabled', { enabled: () => plugin.paragraphEditingEnabled, save: value => plugin.setParagraphEditingEnabled(value) });
+		this.page('paragraphEditingEnabled', { enabled: () => plugin.paragraphEditingEnabled, save: value => plugin.setParagraphEditingEnabled(value) });
 		this.row('htmlBreakMarkersEnabled', setting => setting.addToggle(toggle => toggle.setValue(plugin.htmlBreakMarkersEnabled)
 			.onChange(value => this.save(() => plugin.setLineBreakMarkersEnabled('html', value)))));
 		this.toggle('paragraphIndent');
 		this.number('paragraphSpacingEm', 0, 10, true);
 		this.select('bodyTabMode', this.choices([['fixed', 'fixed'], ['tab-stops', 'tabStops']]));
 		this.number('bodyTabSize', 1, 32);
-		this.section('structuredListEditingEnabled', { enabled: () => plugin.structuredListEditingEnabled, save: value => plugin.setStructuredListEditingEnabled(value) });
+		this.page('structuredListEditingEnabled', { enabled: () => plugin.structuredListEditingEnabled, save: value => plugin.setStructuredListEditingEnabled(value) });
 		renderMarker(this.themeHost());
 		this.feature('inline');
 		this.row('editLinksOnPlainClick', setting => setting.addDropdown(dropdown => dropdown.addOptions(this.choices([['edit', 'editLink'], ['open', 'openLink']]))
@@ -218,7 +232,7 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 		this.feature('clipboard');
 		for (const key of ['livePreviewPasteMode', 'sourcePasteMode'] as const) this.select(key, this.choices([['exact', 'exact'], ['smart', 'smart']]));
 		this.toggle('pasteCloseCodeFences');
-		this.section('interaction');
+		this.page('interaction');
 		this.row('preventImplicitLinkCreation', setting => setting.addToggle(toggle => toggle.setValue(plugin.preventImplicitLinkCreation)
 			.onChange(value => this.save(() => plugin.setPreventImplicitLinkCreation(value)))));
 		this.row('disableSelectedTextDrag', setting => setting.addToggle(toggle => toggle.setValue(plugin.disableSelectedTextDrag).onChange(value => this.save(() => plugin.setDisableSelectedTextDrag(value)))));
@@ -234,31 +248,30 @@ export class ParaFlowSettingTab extends PluginSettingTab {
 			for (let size = 1; size <= 8; size++) dropdown.addOption(String(size), String(size));
 			dropdown.setValue(String(plugin.enhancements.sourceTabSize)).onChange(value => this.save(() => plugin.setEnhancement('sourceTabSize', Number(value))));
 		}));
-		this.section('misc');
+		this.page('misc');
 		this.row('maintenance', setting => setting.addDropdown(dropdown => dropdown.addOptions(this.choices([['never', 'never'], ['save', 'onManualSave'], ['mode-change', 'onModeChange'], ['both', 'onSaveAndModeChange']]))
 			.setValue(plugin.enhancements.maintainListIndentOnSave ? plugin.enhancements.maintainListIndentOnModeChange ? 'both' : 'save' : plugin.enhancements.maintainListIndentOnModeChange ? 'mode-change' : 'never')
 			.onChange(value => this.save(() => plugin.setSourceMaintenanceMode(value as 'never' | 'save' | 'mode-change' | 'both')))));
 		this.row('resetEditing', setting => setting.addButton(button => button.setButtonText(t('resetEditing')).onClick(() => this.save(() => plugin.resetEditingSettings(), true))));
 	}
 
-	private defineOther(): void {
-		this.section('temporaryLines');
-		this.group.heading = undefined;
+	private defineOther(): SettingDefinitionGroup[] {
+		const temporaryLines = this.fields('temporaryLines', 'other');
 		this.row('temporaryLines', setting => setting.setHeading());
 		this.toggle('virtualLineKeyboard');
 		this.toggle('virtualLinePointer');
-		this.section('other');
+		const other = this.fields('other');
 		this.toggle('sourceScrollLimit');
 		this.toggle('readingBlankParagraphs');
 		this.row('resetOther', setting => setting.addButton(button => button.setButtonText(t('resetOther')).onClick(() => this.save(async () => {
 			for (const key of OTHER_ENHANCEMENTS) await this.paraFlow.setEnhancement(key, DEFAULT_ENHANCEMENTS[key]);
 		}, true))));
+		return [temporaryLines, other];
 	}
 
 	private themeHost(): ThemePageHost {
 		return {
 			plugin: this.paraFlow,
-			section: key => this.section(key),
 			row: (key, build, disabled) => this.row(key, build, disabled),
 			save: (action, refresh) => this.save(action, refresh),
 			refresh: () => this.refreshSettings(),

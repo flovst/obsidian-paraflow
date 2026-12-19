@@ -535,6 +535,27 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	.paraflow-theme-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+/* Keep the host's single-column rows in narrow settings panes. */
+.paraflow-settings-navigation {
+	container-type: inline-size;
+}
+
+@container (min-width: 34em) {
+	.paraflow-settings-navigation > .setting-items {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+
+	.paraflow-settings-navigation > .setting-items > .setting-item:nth-child(2)::before {
+		display: none;
+	}
+
+	.paraflow-settings-navigation > .setting-items > .setting-item:nth-child(even) {
+		border-inline-start: var(--setting-items-divider-width, 1px) solid var(--setting-items-divider-color, var(--background-modifier-border));
+		border-end-start-radius: 0;
+	}
+}
+
 .paraflow-settings {
 	--paraflow-setting-font-size: var(--font-ui-medium);
 }

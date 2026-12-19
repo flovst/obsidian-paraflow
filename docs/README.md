@@ -20,6 +20,6 @@ These guides explain ParaFlow's editing features, settings, and content themes. 
 
 ## Trying the features
 
-Settings are under **Settings → ParaFlow**, organized into **Theme**, **Editing**, and **Other** subpages. Use Obsidian's settings search to find individual options.
+In **Settings → ParaFlow**, manage themes and adjust **Other** options directly. Open **Text and layout**, **Metadata**, or an individual **Editing** module for its controls. Use Obsidian's settings search to find individual options.
 
 The [project README](../README.md) covers installation, building from source, supported platforms, and contributions.
