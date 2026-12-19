@@ -9,7 +9,6 @@ import { renderAccentPreview } from './accent-preview.js';
 
 export interface ThemePageHost {
 	plugin: ParaFlowPlugin;
-	section(key: MessageKey): void;
 	row(key: MessageKey, build: (setting: Setting) => unknown, disabled?: () => boolean): void;
 	save(action: () => Promise<void>, refresh?: boolean): Promise<void>;
 	refresh(): void;
@@ -69,9 +68,8 @@ export function renderMarker(host: ThemePageHost): void {
 		.setValue(host.plugin.contentThemeOverrides.marker ?? '').onChange(value => saveOverride(host, 'marker', value || undefined))));
 }
 
-export function renderThemePage(host: ThemePageHost): void {
+export function renderThemeManagement(host: ThemePageHost): void {
 	const plugin = host.plugin;
-	host.section('themeManagement');
 	host.row('contentTheme', setting => setting.addButton(button => {
 		setIcon(button.buttonEl, 'refresh-cw');
 		button.buttonEl.classList.add('clickable-icon');
@@ -131,7 +129,10 @@ export function renderThemePage(host: ThemePageHost): void {
 		});
 		return mode === '' ? plugin.mountAccentPreview(setting.controlEl) : undefined;
 	});
-	host.section('appearance');
+}
+
+export function renderTextAndLayout(host: ThemePageHost): void {
+	const plugin = host.plugin;
 	host.row('fontFamily', setting => {
 		const value = plugin.contentThemeOverrides.fontFamily; const mode = value === undefined ? '' : value === 'host' ? 'host' : 'custom';
 		setting.controlEl.classList.add('paraflow-setting-custom');
@@ -154,7 +155,10 @@ export function renderThemePage(host: ThemePageHost): void {
 	range(host, 'fontWeight', 300, 500, 100, 400);
 	range(host, 'lineHeight', 1, 2.5, 0.05, 1.6);
 	range(host, 'width', 320, 1600, 10, 800);
-	host.section('properties');
+}
+
+export function renderMetadata(host: ThemePageHost): void {
+	const plugin = host.plugin;
 	host.row('metadataGap', setting => {
 		setting.controlEl.classList.add('paraflow-setting-custom');
 		let slider: SliderComponent;

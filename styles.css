@@ -536,6 +536,27 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	.paraflow-theme-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+/* Keep the host's single-column rows in narrow settings panes. */
+.paraflow-settings-navigation {
+	container-type: inline-size;
+}
+
+@container (min-width: 34em) {
+	.paraflow-settings-navigation > .setting-items {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+
+	.paraflow-settings-navigation > .setting-items > .setting-item:nth-child(2)::before {
+		display: none;
+	}
+
+	.paraflow-settings-navigation > .setting-items > .setting-item:nth-child(even) {
+		border-inline-start: var(--setting-items-divider-width, 1px) solid var(--setting-items-divider-color, var(--background-modifier-border));
+		border-end-start-radius: 0;
+	}
+}
+
 .paraflow-settings {
 	--paraflow-setting-font-size: var(--font-ui-medium);
 }
@@ -547,6 +568,33 @@ body[data-paraflow-theme] .tooltip.mod-left .tooltip-arrow { top: calc(50% - 4px
 	overflow: visible;
 	font-size: var(--paraflow-setting-font-size);
 	line-height: 1.5;
+}
+
+.paraflow-settings-temporaryLines > .setting-items > .setting-item-heading {
+	padding: var(--size-4-4) var(--setting-items-padding-x) 0;
+	margin-bottom: 0;
+}
+
+.paraflow-settings-temporaryLines > .setting-items > .setting-item-heading .setting-item-name {
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-semibold);
+	color: var(--text-muted);
+}
+
+.paraflow-settings-temporaryLines > .setting-items > .setting-item:not(.setting-item-heading) {
+	padding-inline-start: calc(var(--setting-items-padding-x) + var(--size-4-4));
+}
+
+.paraflow-settings-temporaryLines .setting-item-heading + .setting-item {
+	padding-top: var(--size-4-3);
+}
+
+.paraflow-settings-temporaryLines .setting-item-heading + .setting-item::before {
+	display: none;
+}
+
+.paraflow-settings-temporaryLines .setting-item:not(.setting-item-heading) + .setting-item::before {
+	inset-inline-start: calc(var(--setting-items-padding-x) + var(--size-4-4));
 }
 
 .paraflow-settings .paraflow-setting-custom input[type='range'] { width: clamp(80px, 12vw, 150px); }
