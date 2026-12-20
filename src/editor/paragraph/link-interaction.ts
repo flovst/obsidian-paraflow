@@ -93,7 +93,7 @@ export function createLinkInteraction(options: LinkInteractionOptions): Extensio
 			const position = inlineHtmlClickPosition(event) ?? view.posAtCoords({ x: event.clientX, y: event.clientY });
 			const link = position === null ? null : editableLinkAt(view.state, position);
 			if (link?.from === gesture.link.from && link.to === gesture.link.to && link.destination === gesture.link.destination) {
-				options.openReferenceLink!(destinationText(link.destination, view), view, gesture.intent);
+				options.openReferenceLink!(destinationText(link, view), view, gesture.intent);
 			}
 		};
 		const click = (event: MouseEvent): void => {

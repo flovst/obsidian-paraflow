@@ -41,7 +41,7 @@ export function registerNativeLinkGuard(plugin: Plugin, navigation: ReturnType<t
 			if (destination == null && editor) {
 				const position = editor.posAtDOM(target);
 				const source = editableLinkAt(editor.state, position);
-				destination = source ? destinationText(source.destination, editor) : null;
+				destination = source ? destinationText(source, editor) : null;
 			}
 			if (destination == null || isExternalLink(destination)) return null;
 			const sourcePath = renderedLinkSourcePath(target, markdown.containerEl, markdown.file?.path ?? '', parseLinktext,

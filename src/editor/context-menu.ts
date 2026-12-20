@@ -61,7 +61,7 @@ export function registerContentMenus(plugin: Plugin, links?: ReturnType<typeof c
 			const position = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
 			const anchor = target.closest('a');
 			const source = editableLinkAt(view.state, position);
-			const destination = anchor?.getAttribute('data-href') ?? anchor?.getAttribute('href') ?? (source ? destinationText(source.destination, view) : undefined);
+			const destination = anchor?.getAttribute('data-href') ?? anchor?.getAttribute('href') ?? (source ? destinationText(source, view) : undefined);
 			if (destination === undefined) { linkTargets.delete(doc); return; }
 			linkTargets.set(doc, { destination, origin: links.fromEditor(view) });
 		}));
@@ -88,7 +88,7 @@ export function registerContentMenus(plugin: Plugin, links?: ReturnType<typeof c
 		const anchor = target?.closest('a');
 		const sourceLink = editableLinkAt(state, position);
 		const capturedLink = linkTargets.get(doc); linkTargets.delete(doc);
-		const linkDestination = capturedLink?.destination ?? anchor?.getAttribute('data-href') ?? anchor?.getAttribute('href') ?? (sourceLink ? destinationText(sourceLink.destination, cm) : undefined);
+		const linkDestination = capturedLink?.destination ?? anchor?.getAttribute('data-href') ?? anchor?.getAttribute('href') ?? (sourceLink ? destinationText(sourceLink, cm) : undefined);
 		const linkOrigin = capturedLink?.origin ?? (links && linkDestination !== undefined ? links.fromEditor(cm) : null);
 		const card = !objectTarget && state.field(editorLivePreviewField, false) ? calloutAtMenuPosition(state, position) : null;
 		const activeDocument = () => {

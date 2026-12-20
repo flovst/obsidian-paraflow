@@ -1202,7 +1202,7 @@ function projectionDecorations(
 	const nativeOwners: ReturnType<Decoration['range']>[] = [];
 	const ranges = constructs.flatMap((item) => {
 		const revealed = active.includes(item);
-		const status = (item.kind === 'link' || item.kind === 'wikilink') && missingLink(item) ? ' is-unresolved' : '';
+		const status = missingLink(item) ? ' is-unresolved' : '';
 		nativeOwners.push(Decoration.mark({ class: `paraflow-inline-owner--${item.kind}${status}` }).range(item.editFrom, item.editTo));
 		if (item.kind === 'literal-strike' && !revealed) {
 			return [Decoration.replace({ widget: new LiteralStrikeWidget(item.editFrom,
@@ -1601,8 +1601,8 @@ export function createInlineSelectionProjection(
 		private deferred = false;
 
 		private readonly missingLink = (item: InlineSemanticConstruct): boolean => {
-			if (!linkStatus) return false;
-			const target = destinationText(linkDestination(this.view.state, item), this.view);
+			if (!linkStatus || (item.kind !== 'link' && item.kind !== 'wikilink')) return false;
+			const target = destinationText({ kind: item.kind, destination: linkDestination(this.view.state, item) }, this.view);
 			if (!target) return false;
 			const missing = this.linkTargets.get(target) ?? linkStatus.isMissing(target, linkStatus.sourcePath(this.view));
 			this.linkTargets.set(target, missing);
