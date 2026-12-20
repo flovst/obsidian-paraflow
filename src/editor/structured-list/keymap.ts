@@ -1,4 +1,4 @@
-import { ensureSyntaxTree, syntaxTreeAvailable } from '@codemirror/language';
+import { forceParsing, language } from '@codemirror/language';
 import { EditorSelection, Prec, type EditorState, type Extension } from '@codemirror/state';
 import { keymap, type EditorView, type KeyBinding } from '@codemirror/view';
 import { classifyCurrentSelectionMode, requireCompositionState } from '../runtime/input-state.js';
@@ -117,12 +117,13 @@ function exitCollapsedCallout(view: EditorView, intent: NavigationIntent<Navigat
 const nonPlainHorizontalPrefix = /^(?:[ \t>]|#{1,6}[ \t]|`{3,}|~{3,})/u;
 const horizontalInlineHazard = /[*_~=\x60$<>[\]\\^%]/u;
 
-function ensureSyntaxNearCaret(state: EditorState, position: number): void {
-	const line = state.doc.lineAt(Math.max(0, Math.min(position, state.doc.length)));
+function syncSyntaxNearCaret(view: EditorView): boolean {
+	const { state } = view;
+	if (!state.facet(language)) return true;
+	const line = state.doc.lineAt(state.selection.main.head);
 	const targetEnd = line.number < state.doc.lines ? state.doc.line(line.number + 1).to : state.doc.length;
-	if (!syntaxTreeAvailable(state, targetEnd)) {
-		ensureSyntaxTree(state, targetEnd, 100);
-	}
+	// The parser can know about the next sibling before the view has published its tree.
+	return forceParsing(view, targetEnd, 100);
 }
 
 function canFastBailoutStructuralOutsideList(state: EditorState, intent: StructuralIntent<StructuralOperationId>): boolean {
@@ -180,7 +181,6 @@ function dispatchStructural<K extends StructuralOperationId>(
 		const selection = planSelectionIndent(view.state, intent.operation, runtime, services.structural.prefixPolicy);
 		if (selection) return applyOperationResult(view, intent.operation, selection.scope, selection.result, services.result);
 	}
-	ensureSyntaxNearCaret(view.state, view.state.selection.main.head);
 	const context = buildListContext(view.state, view.state.selection.main.head, runtime);
 	if (!context) return false;
 	const result = executeRegisteredOperation({ context, intent, services: services.structural });
@@ -200,6 +200,7 @@ export function dispatchOperation(
 ): boolean {
 	if (!options.isLivePreview(view.state) || options.isSurface?.(view) === false) return false;
 	if (shouldFastBailoutKeyIntent(view, intent)) return false;
+	if (intent.family === 'structural' && !syncSyntaxNearCaret(view)) return false;
 	const services = options.services.forView(view);
 	const runtime = contextRuntime(view, intent, services);
 	return intent.family === 'navigation'
