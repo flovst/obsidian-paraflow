@@ -115,12 +115,70 @@ function constrainedHeight(image: HTMLImageElement, block: HTMLElement, widthLen
 	return `${Math.round(renderedWidth / ratio * 1000) / 1000}px`;
 }
 
+const LOCKED_PIXEL_SIZE = /^\d+(?:\.\d+)?px$/u;
+
+export function isNativeTableEditor(table: HTMLTableElement): boolean {
+	return table.classList.contains('table-editor') && !!table.closest('.cm-table-widget') && !table.closest('td, th');
+}
+
+function cellWrappers(cell: HTMLTableCellElement): HTMLElement[] {
+	return Array.from(cell.querySelectorAll<HTMLElement>('.table-cell-wrapper'))
+		.filter(wrapper => wrapper.closest('td, th') === cell);
+}
+
+export function isVisibleCellWrapper(wrapper: HTMLElement): boolean {
+	return !wrapper.hidden && wrapper.getAttribute('aria-hidden') !== 'true' && wrapper.style.display !== 'none';
+}
+
+function visibleCellWrapper(cell: HTMLTableCellElement): HTMLElement | undefined {
+	return cellWrappers(cell).find(isVisibleCellWrapper);
+}
+
+function visibleCellEditor(cell: HTMLTableCellElement): HTMLElement | undefined {
+	return Array.from(cell.querySelectorAll<HTMLElement>('.cm-editor')).find(editor => {
+		if (editor.closest('td, th') !== cell) return false;
+		const wrapper = editor.closest<HTMLElement>('.table-cell-wrapper');
+		return !wrapper || wrapper.closest('td, th') !== cell || isVisibleCellWrapper(wrapper);
+	});
+}
+
+function shouldKeepCellWords(cell: HTMLTableCellElement, content: HTMLElement): boolean {
+	const text = content.textContent?.trim() ?? '';
+	return text.length <= 24 && !Array.from(cell.querySelectorAll('pre,table,img,.image-embed'))
+		.some(element => element.closest('td, th') === cell);
+}
+
+function hasLockedPixelSize(cell: HTMLTableCellElement): boolean {
+	return LOCKED_PIXEL_SIZE.test(cell.style.width) &&
+		LOCKED_PIXEL_SIZE.test(cell.style.height) &&
+		!cell.style.getPropertyPriority('width') &&
+		!cell.style.getPropertyPriority('height');
+}
+
+function styleStringMatchesLock(styleText: string | null, lock: { readonly width: string; readonly height: string }): boolean {
+	if (!styleText) return false;
+	let width = '';
+	let height = '';
+	for (const part of styleText.split(';')) {
+		const colon = part.indexOf(':');
+		if (colon < 0) continue;
+		const prop = part.slice(0, colon).trim().toLowerCase();
+		const value = part.slice(colon + 1).trim();
+		if (/!\s*important$/iu.test(value)) continue;
+		if (prop === 'width') width = value;
+		else if (prop === 'height') height = value;
+	}
+	return width === lock.width && height === lock.height;
+}
+
 export class MediaTableDisplayController {
 	private owned = new Map<HTMLElement, Set<string>>();
 	private requested: Map<HTMLElement, Set<string>> | null = null;
 	private addedClassAttributes = new Set<HTMLElement>();
 	private tableViewports = new Set<HTMLElement>();
 	private requestedViewports = new Set<HTMLElement>();
+	private activeEditCells = new WeakMap<HTMLTableCellElement, { editor: HTMLElement; wrapper: Element | null }>();
+	private pendingExitLocks = new WeakMap<HTMLTableCellElement, { width: string; height: string }>();
 	private cleanupImages: (() => void) | null = null;
 
 	constructor(readonly root: HTMLElement, private readonly reading = false, private readonly owns: (element: Element) => boolean = () => true) {}
@@ -133,6 +191,7 @@ export class MediaTableDisplayController {
 		if (options.images) this.images(options.imageCenter);
 		if (options.tableDisplay) this.tables();
 		if (options.tableDisplay || options.tableEditing) this.tableWrapping(options.tableAutoWrap !== false);
+		else this.clearEditingState();
 		for (const [element, names] of this.owned) for (const name of names) {
 			if (!this.requested.get(element)?.has(name)) this.remove(element, name);
 		}
@@ -150,6 +209,11 @@ export class MediaTableDisplayController {
 		for (const viewport of this.tableViewports) viewport.replaceWith(...viewport.childNodes);
 		this.tableViewports.clear();
 		this.requestedViewports.clear();
+		this.clearEditingState();
+	}
+
+	ownTableWidget(widget: HTMLElement): void {
+		this.add(widget, 'paraflow-display-table-widget');
 	}
 
 	private add(element: HTMLElement, name: string): void {
@@ -307,18 +371,107 @@ export class MediaTableDisplayController {
 		}
 	}
 
+	// Mutations arrive in order but the cell already contains the final style. A lock
+	// written before teardown must survive every subsequent style change to be ours.
+	observeCellStyle(cell: HTMLTableCellElement, previous: string | null, ended: ReadonlySet<Node>): void {
+		const active = this.activeEditCells.get(cell);
+		const pending = this.pendingExitLocks.get(cell);
+		if (!active && !pending) return;
+		if (!hasLockedPixelSize(cell) || cell.dataset.pfPreviewRole !== undefined) {
+			this.pendingExitLocks.delete(cell);
+			return;
+		}
+		const { width, height } = cell.style;
+		if (active && !ended.has(active.editor) && !(active.wrapper && ended.has(active.wrapper))) {
+			if (!styleStringMatchesLock(previous, { width, height })) this.pendingExitLocks.set(cell, { width, height });
+		} else if (pending && (pending.width !== width || pending.height !== height || !styleStringMatchesLock(previous, pending))) {
+			this.pendingExitLocks.delete(cell);
+		}
+	}
+
+	private forgetCell(cell: HTMLTableCellElement): void {
+		this.activeEditCells.delete(cell);
+		this.pendingExitLocks.delete(cell);
+	}
+
+	forgetDetachedNode(node: Node): void {
+		if (node.nodeType !== 1) return;
+		const element = node as Element;
+		if (element.matches('td, th')) this.forgetCell(element as HTMLTableCellElement);
+		for (const cell of element.getElementsByTagName('td')) this.forgetCell(cell);
+		for (const cell of element.getElementsByTagName('th')) this.forgetCell(cell);
+	}
+
+	clearEditingState(): void {
+		this.activeEditCells = new WeakMap();
+		this.pendingExitLocks = new WeakMap();
+	}
+
+	syncNativeTableCells(
+		table: HTMLTableElement,
+		options: MediaTableDisplayOptions,
+		cells: ReadonlySet<HTMLTableCellElement>,
+		focusTarget?: Element,
+	): boolean {
+		if (!options.tableDisplay && !options.tableEditing) return false;
+		if (!this.owns(table) || !isNativeTableEditor(table)) return false;
+		const wrap = options.tableAutoWrap !== false;
+		const mode = wrap ? 'paraflow-table-wrap' : 'paraflow-table-nowrap';
+		const initialize = !table.classList.contains(mode);
+		this.remove(table, wrap ? 'paraflow-table-nowrap' : 'paraflow-table-wrap');
+		this.add(table, mode);
+		// Initialize sibling labels once. Subsequent edits sync only the affected cells.
+		if (initialize && wrap) {
+			for (const row of table.rows) for (const cell of row.cells) {
+				if (!cells.has(cell) && shouldKeepCellWords(cell, visibleCellEditor(cell) ?? visibleCellWrapper(cell) ?? cell)) {
+					this.add(cell, 'paraflow-table-cell-keep-words');
+				}
+			}
+		}
+		for (const cell of cells) {
+			const editor = visibleCellEditor(cell);
+			const wrappers = cellWrappers(cell);
+			const wrapper = wrappers.find(isVisibleCellWrapper);
+			let unlock = false;
+			if (cell.dataset.pfPreviewRole !== undefined) {
+				this.forgetCell(cell);
+			} else if (editor) {
+				const active = this.activeEditCells.get(cell);
+				// Remounting or re-enabling an existing editor does not imply a focus lock.
+				unlock = !!focusTarget && editor.contains(focusTarget);
+				if (active?.editor !== editor) this.activeEditCells.set(cell, { editor, wrapper: editor.closest('.table-cell-wrapper') });
+				this.pendingExitLocks.delete(cell);
+			} else {
+				this.activeEditCells.delete(cell);
+				const content = wrapper ?? (wrappers.length === 0 ? cell : null);
+				unlock = this.pendingExitLocks.has(cell) && !!(content?.firstElementChild || content?.textContent);
+			}
+			if (unlock && hasLockedPixelSize(cell)) {
+				cell.style.removeProperty('width');
+				cell.style.removeProperty('height');
+				if (!cell.style.length) cell.removeAttribute('style');
+				this.pendingExitLocks.delete(cell);
+			}
+			if (wrap && shouldKeepCellWords(cell, editor ?? wrapper ?? cell)) this.add(cell, 'paraflow-table-cell-keep-words');
+			else this.remove(cell, 'paraflow-table-cell-keep-words');
+		}
+		return this.owned.size > 0;
+	}
+
 	private tableWrapping(wrap: boolean): void {
 		for (const table of within(this.root, 'table').filter(this.owns)) {
 			if (table.closest('.cm-editor') && table.closest('td, th')) continue;
 			this.add(table, wrap ? 'paraflow-table-wrap' : 'paraflow-table-nowrap');
-			if (!wrap) continue;
 			for (const cell of table.querySelectorAll<HTMLTableCellElement>('td,th')) {
 				if (cell.closest('table') !== table) continue;
 				// Short labels provide natural min-content constraints; long tokens may wrap.
-				const content = Array.from(cell.querySelectorAll<HTMLElement>('.table-cell-wrapper'))
-					.find(wrapper => !wrapper.hidden && wrapper.getAttribute('aria-hidden') !== 'true' && wrapper.style.display !== 'none') ?? cell;
-				const text = content.textContent?.trim() ?? '';
-				if (text.length <= 24 && !cell.querySelector('pre,table,img,.image-embed')) this.add(cell, 'paraflow-table-cell-keep-words');
+				const editor = visibleCellEditor(cell);
+				if (editor && cell.dataset.pfPreviewRole === undefined) {
+					this.activeEditCells.set(cell, { editor, wrapper: editor.closest('.table-cell-wrapper') });
+				}
+				if (wrap && shouldKeepCellWords(cell, editor ?? visibleCellWrapper(cell) ?? cell)) {
+					this.add(cell, 'paraflow-table-cell-keep-words');
+				}
 			}
 		}
 	}

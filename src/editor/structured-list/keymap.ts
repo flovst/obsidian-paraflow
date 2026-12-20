@@ -8,7 +8,7 @@ import { buildListContext, buildNavigationContext, buildSelectionContext } from 
 import { applyOperationResult } from './edit-plan.js';
 import { createNavigationDestinationResolver } from './navigation-adapter.js';
 import { planSelectionIndent } from './selection-indent.js';
-import { isPositionDefinitelyOutsideProjectedLists, projectedQuoteMarkerOffset } from './projection.js';
+import { getStructuredListProjectionState, isPositionDefinitelyOutsideProjectedLists, projectedQuoteMarkerOffset } from './projection.js';
 import { headingBodyLineAt } from '../paragraph/heading-projection.js';
 import { normalizeParagraphSelectionEndpoint } from '../paragraph/selection-protection.js';
 import { hasMathCreationDraft } from '../math/native-ownership.js';
@@ -249,13 +249,20 @@ function navigationBinding<K extends NavigationOperationId>(
 	};
 }
 
+function lineEditableStart(state: EditorState, lineFrom: number): number {
+	return getStructuredListProjectionState(state)?.rangeIndex.protectedRanges
+		.find(prefix => prefix.from === lineFrom)?.to ?? lineFrom;
+}
+
 function boundaryHead(view: EditorView, range: EditorSelection['main'], forward: boolean) {
 	const line = view.lineBlockAt(range.head);
 	let head = view.moveToLineBoundary(range, forward);
 	if (head.head === range.head && head.head !== (forward ? line.to : line.from)) head = view.moveToLineBoundary(range, forward, false);
-	if (forward || head.head !== line.from) return head;
-	const spaces = /^\s*/u.exec(view.state.sliceDoc(line.from, Math.min(line.from + 100, line.to)))![0].length;
-	return spaces && range.head !== line.from + spaces ? EditorSelection.cursor(line.from + spaces) : head;
+	if (forward) return head;
+	const minStart = lineEditableStart(view.state, line.from);
+	if (head.head > minStart) return head;
+	const spaces = /^[ \t]*/u.exec(view.state.sliceDoc(minStart, Math.min(minStart + 100, line.to)))![0].length;
+	return EditorSelection.cursor(spaces && range.head !== minStart + spaces ? minStart + spaces : minStart);
 }
 
 function dispatchBoundaryNavigation(view: EditorView, options: StructuredListExtensionOptions, operation: 'home' | 'end'): boolean {

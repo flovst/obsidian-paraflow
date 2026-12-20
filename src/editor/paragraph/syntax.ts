@@ -915,7 +915,13 @@ function hypermdListBoundaries(state: EditorState): readonly TopLevelBlockBounda
 		},
 	});
 	const allItems = enumerateListItems(state);
-	for (const item of allItems) listLines.add(state.doc.lineAt(item.markerLine.from).number);
+	for (const item of allItems) {
+		const start = state.doc.lineAt(item.markerLine.from).number;
+		const end = state.doc.lineAt(item.itemNode.to).number;
+		for (let number = start; number <= end; number += 1) {
+			if (number === start || state.doc.line(number).text.trim().length > 0) listLines.add(number);
+		}
+	}
 	const items = [...outerListItems(allItems)]
 		.sort((left, right) => left.markerLine.from - right.markerLine.from);
 	if (items.length === 0) return [];

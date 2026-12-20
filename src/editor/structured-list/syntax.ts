@@ -618,11 +618,12 @@ function trailingOwnedWhitespaceEnd(state: EditorState, item: ListItemSyntax, pa
 }
 
 function runtimeOwnedEnd(state: EditorState, item: ListItemSyntax, originalTo: number): number {
+	const itemLineFrom = state.doc.lineAt(item.markerLine.from).from;
 	let to = originalTo;
 	for (const body of createdBodyOwnership(state)) {
 		if (body.ownerFrom === null) continue;
-		if (body.ownerFrom === item.markerLine.from) to = Math.max(to, state.doc.lineAt(body.lineFrom).to);
-		else if (item.markerLine.from > body.ownerFrom && item.markerLine.from < body.lineFrom && to >= body.lineFrom) to = state.doc.lineAt(body.lineFrom - 1).to;
+		if (body.ownerFrom === itemLineFrom) to = Math.max(to, state.doc.lineAt(body.lineFrom).to);
+		else if (itemLineFrom > body.ownerFrom && itemLineFrom < body.lineFrom && to >= body.lineFrom) to = state.doc.lineAt(body.lineFrom - 1).to;
 	}
 	return to;
 }

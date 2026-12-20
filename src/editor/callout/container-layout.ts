@@ -4,6 +4,7 @@ import { quoteContainers } from './presentation-model.js';
 import { projectQuoteContent } from './projection.js';
 import { getParagraphProjectionState } from '../paragraph/projection.js';
 import { paragraphBoundaryTag } from '../paragraph/model.js';
+import { projectionEntries, type ProjectionEntry } from '../structured-list/projection.js';
 
 interface ContainerLayout {
 	readonly beforeRows: ReadonlySet<number>;
@@ -18,6 +19,29 @@ interface VirtualBoundary {
 const cache = new WeakMap<EditorState, ContainerLayout>();
 const virtualBoundaryCache = new WeakMap<EditorState, readonly VirtualBoundary[]>();
 
+function listVisualEnd(
+	virtualState: EditorState,
+	entries: readonly ProjectionEntry[],
+	from: number,
+	to: number,
+): number {
+	let end = to;
+	for (const entry of entries) {
+		if (entry.prefix.from < from || entry.prefix.from >= to) continue;
+		for (const line of entry.ownedLines) {
+			if (line.kind !== 'blank' && line.range.to > end) end = line.range.to;
+		}
+		for (const run of entry.blankRuns ?? []) {
+			let afterBody = 0;
+			for (let i = 0; i < run.rows.length; i++) if (run.rows[i]!.kind === 'editable') afterBody = i + 1;
+			if (run.rows.slice(afterBody).some(row => row.kind === 'gap-head')) continue;
+			const lastRow = run.rows.at(-1);
+			if (lastRow) end = Math.max(end, virtualState.doc.lineAt(lastRow.at).to);
+		}
+	}
+	return end;
+}
+
 function virtualBoundariesFor(virtualState: EditorState): readonly VirtualBoundary[] {
 	const cached = virtualBoundaryCache.get(virtualState);
 	if (cached) return cached;
@@ -25,12 +49,15 @@ function virtualBoundariesFor(virtualState: EditorState): readonly VirtualBounda
 	let precedingTo: number | null = null;
 	let precedingTag = '';
 	const blocks = getParagraphProjectionState(virtualState)!.authority.blocks;
+	let entries: readonly ProjectionEntry[] | undefined;
 	for (let child = syntaxTree(virtualState).topNode.firstChild; child; child = child.nextSibling) {
 		const tag = paragraphBoundaryTag(blocks.find(block => block.from <= child.from && child.from < block.to));
 		if (precedingTo !== null) {
 			list.push({ prevTo: precedingTo, nextFrom: child.from, before: precedingTag, after: tag });
 		}
-		precedingTo = child.to;
+		precedingTo = child.name === 'BulletList' || child.name === 'OrderedList'
+			? listVisualEnd(virtualState, entries ??= projectionEntries(virtualState), child.from, child.to)
+			: child.to;
 		precedingTag = tag;
 	}
 	virtualBoundaryCache.set(virtualState, list);

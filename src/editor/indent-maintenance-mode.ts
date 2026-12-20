@@ -1,6 +1,7 @@
 import { isolateHistory } from '@codemirror/commands';
 import { Transaction, type ChangeSpec, type EditorState } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
+import { mapMaintenanceSelection } from './indent-maintenance-save.js';
 
 export interface ModeMaintenanceTarget {
 	readonly owner: object;
@@ -28,7 +29,7 @@ export function createIndentModeMaintenance(options: {
 			const plan = options.plan(view.state);
 			if (!plan.length) return;
 			const changes = view.state.changes(plan);
-			view.dispatch({ changes, selection: view.state.selection.map(changes),
+			view.dispatch({ changes, selection: mapMaintenanceSelection(view.state.selection, changes),
 				annotations: [Transaction.userEvent.of('input.paraflow.indent-maintenance'), isolateHistory.of('full')],
 			});
 		},

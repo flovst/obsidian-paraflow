@@ -18,7 +18,7 @@ import { ordinaryParagraphAtCaret } from '../paragraph/syntax.js';
 import { projectCallout, quotePrefix, type CalloutProjection } from './projection.js';
 import { hasNativeOwnership } from './syntax.js';
 import {quoteContainers} from './presentation-model.js';
-import {createdBodyOwnership,emptyBodies,registerEmptyBody} from '../runtime/empty-body-state.js';
+import {createdBodyOwnership,emptyBodies,isNonBodySourceSpan,registerEmptyBody,stripMaintainedEmptyBodies,unregisterEmptyBody} from '../runtime/empty-body-state.js';
 
 export type CalloutKey = 'Enter' | 'Shift-Enter' | 'Tab' | 'Shift-Tab' | 'Backspace' | 'Delete';
 
@@ -127,13 +127,18 @@ export function mapCalloutPlan(source: EditorState, projection: CalloutProjectio
 		const continuation = quotePrefix(prefix, projection.depth) !== null ? prefix :
 			projection.lines.find(row => row.text.trim() && quotePrefix(row.prefix, projection.depth) !== null)?.prefix ?? '> '.repeat(projection.depth);
 		const parts = insert.toString().split('\n');
-		const suffix = projection.state.sliceDoc(to, projection.state.doc.lineAt(to).to);
-		let body = parts.map((part, index) => {
-			const next = part || (index === parts.length - 1 ? suffix : '');
+		const toLine = projection.state.doc.lineAt(to);
+		const toProjected = projection.lines[toLine.number - 1]!;
+		const preserveTargetPrefix = from < to && to === toLine.from && parts.length >= 2 &&
+			parts.at(-1) === '' && quotePrefix(toProjected.prefix, projection.depth) !== null;
+		const suffix = projection.state.sliceDoc(to, toLine.to);
+		const activeParts = preserveTargetPrefix ? parts.slice(0, -1) : parts;
+		let body = activeParts.map((part, index) => {
+			const next = part || (!preserveTargetPrefix && index === activeParts.length - 1 ? suffix : '');
 			const actualPrefix = index === 0 ? prefix : continuation;
 			const separator = actualPrefix.endsWith('>') && /^[ \t]/u.test(next) ? ' ' : '';
 			return index === 0 ? (from === line.from ? separator : '') + part : continuation + separator + part;
-		}).join('\n');
+		}).join('\n') + (preserveTargetPrefix ? '\n' : '');
 		let sourceFrom = projection.toSource(from);
 		if (quotePrefix(prefix, projection.depth) === null &&
 			virtual.doc.lineAt(virtualChanges.mapPos(line.from, -1)).text.trim() === '') {
@@ -141,7 +146,7 @@ export function mapCalloutPlan(source: EditorState, projection: CalloutProjectio
 			sourceFrom = projection.lines[line.number - 1]!.from;
 			body = continuation + projection.state.sliceDoc(line.from, from) + body;
 		}
-		changes.push({ from: sourceFrom, to: projection.toSource(to), insert: body });
+		changes.push({ from: sourceFrom, to: preserveTargetPrefix ? toProjected.from : projection.toSource(to), insert: body });
 	});
 	const next = ChangeSet.of(changes, source.doc.length).apply(source.doc);
 	const firstNumber = source.doc.lineAt(projection.lines[0]!.from).number;
@@ -159,11 +164,32 @@ export function mapCalloutPlan(source: EditorState, projection: CalloutProjectio
 		: EditorSelection.range(map(selected.anchor), map(selected.head), selected.goalColumn, selected.bidiLevel ?? undefined);
 	const result = transaction(changes, EditorSelection.create([mappedSelection]), plan.listExitGaps);
 	// Deleting the last body character leaves an editable paragraph, not a source gap.
-	const originalLine = projection.state.doc.lineAt(projection.state.selection.main.head);
-	const createdBody = emptyBodies(projection.state).some(anchor => originalLine.from <= anchor && anchor <= originalLine.to);
-	return selected.empty && (originalLine.text.trim() !== '' || createdBody) &&
-		/^[ \t]*$/u.test(virtual.doc.lineAt(selected.head).text)
-		? { ...result, effects: registerEmptyBody.of(mappedSelection.head) } : result;
+	const startSel = projection.state.selection.main;
+	const singleLine = projection.state.doc.lineAt(startSel.from).number === projection.state.doc.lineAt(startSel.to).number;
+	const originalLine = projection.state.doc.lineAt(startSel.head);
+	const sourceLineFrom = projection.lines[originalLine.number - 1]!.from;
+	const createdBody = emptyBodies(projection.state).some(anchor => originalLine.from <= anchor && anchor <= originalLine.to) ||
+		createdBodyOwnership(source).some(record => record.lineFrom === sourceLineFrom);
+	let spanFrom = originalLine.from, spanTo = originalLine.to;
+	if (!startSel.empty) {
+		spanFrom = startSel.from;
+		spanTo = startSel.to;
+	} else {
+		virtualChanges.iterChangedRanges((fromA, toA, fromB, toB) => {
+			if (fromB === toB && originalLine.from <= fromA && toA <= originalLine.to) {
+				spanFrom = fromA;
+				spanTo = toA;
+			}
+		});
+	}
+	if (!singleLine || !selected.empty || !/^[ \t]*$/u.test(virtual.doc.lineAt(selected.head).text)) return result;
+	const targetLine = next.lineAt(mappedSelection.head);
+	if (originalLine.text.trim() !== '') {
+		return isNonBodySourceSpan(projection.state, spanFrom, spanTo)
+			? { ...result, effects: unregisterEmptyBody.of(targetLine.from) }
+			: { ...result, effects: registerEmptyBody.of(targetLine.to) };
+	}
+	return createdBody ? { ...result, effects: registerEmptyBody.of(targetLine.to) } : result;
 }
 
 function emptyParagraph(source:EditorState,projection: CalloutProjection): TransactionSpec | null {
@@ -369,6 +395,24 @@ export function planCalloutKey(state: EditorState, key: CalloutKey, includeHeadi
 		syntaxTree(projection.state).iterate({ from: projection.state.selection.main.from, to: projection.state.selection.main.to,
 			enter(node) { if (node.name === 'Blockquote') nested = true; } });
 		return nested ? null : selectionKey(state, projection, key);
+	}
+	if (key === 'Backspace') {
+		const stripped = stripMaintainedEmptyBodies(state);
+		if (stripped) {
+			const inner = planCalloutKey(stripped.state, 'Backspace', includeHeadings);
+			if (inner) {
+				const second = stripped.state.update(inner);
+				const { mappedChanges, restore } = stripped.mapEdit(second.changes);
+				const mappedEffects = second.effects.flatMap(effect => {
+					const mapped = effect.map(restore);
+					return mapped ? [mapped] : [];
+				});
+				return {
+					...transaction(mappedChanges, second.newSelection.map(restore, 1)),
+					...(mappedEffects.length ? { effects: mappedEffects } : {}),
+				};
+			}
+		}
 	}
 	const plan = planListStructural(projection.state, key);
 	if (plan) {

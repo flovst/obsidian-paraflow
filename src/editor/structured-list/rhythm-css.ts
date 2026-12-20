@@ -30,7 +30,7 @@ ${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[conte
  padding-block:var(--paraflow-list-row-padding,.3em);
 }
 ${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body.paraflow-list-exit-gap-before{padding-block-start:0}
-${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body.paraflow-list-exit-gap-after{padding-block-end:0}
+${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body:is(.paraflow-list-exit-gap-after,[data-paraflow-list-rhythm~="base-gap-before"]){padding-block-end:0}
 ${listOwner} .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line:is([data-paraflow-list-rhythm~="exit-separator"],.paraflow-list-exit-body + .paraflow-list-owned-blank-line.paraflow-list-blank-folded){
  height:0;min-height:0;line-height:0;
 }

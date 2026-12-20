@@ -1,6 +1,25 @@
 import { isolateHistory } from '@codemirror/commands';
-import { Transaction, type ChangeSpec, type EditorState, type Extension } from '@codemirror/state';
+import { EditorSelection, Transaction, type ChangeDesc, type ChangeSpec, type EditorState, type Extension } from '@codemirror/state';
 import { ViewPlugin, type EditorView } from '@codemirror/view';
+
+export function mapMaintenanceSelection(selection: EditorSelection, changes: ChangeDesc): EditorSelection {
+	return EditorSelection.create(
+		selection.ranges.map(range => {
+			if (range.empty) {
+				const head = changes.mapPos(range.head, 1);
+				const assoc = head !== changes.mapPos(range.head, -1) ? 1 : range.assoc;
+				return EditorSelection.cursor(head, assoc, range.bidiLevel ?? undefined, range.goalColumn);
+			}
+			return EditorSelection.range(
+				changes.mapPos(range.anchor, 1),
+				changes.mapPos(range.head, 1),
+				range.goalColumn,
+				range.bidiLevel ?? undefined,
+			);
+		}),
+		selection.mainIndex,
+	);
+}
 
 export interface IndentMaintenanceSaveOptions {
 	readonly getEnabled: () => boolean;
@@ -30,7 +49,7 @@ export function createIndentMaintenanceSaveExtension(options: IndentMaintenanceS
 				const plan = options.plan(this.view.state);
 				if (plan.length) {
 					const changes = this.view.state.changes(plan);
-					this.view.dispatch({ changes,
+					this.view.dispatch({ changes, selection: mapMaintenanceSelection(this.view.state.selection, changes),
 						annotations: [Transaction.userEvent.of('input.paraflow.indent-maintenance'), isolateHistory.of('full')],
 					});
 				}

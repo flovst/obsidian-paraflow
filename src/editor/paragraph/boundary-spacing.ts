@@ -4,9 +4,20 @@ import { Decoration, EditorView, WidgetType, type DecorationSet } from '@codemir
 import { paragraphBoundaryTag, type TopLevelBlockBoundary } from './model.js';
 import { isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
 import { requireParagraphProjectionState, type ParagraphProjectionState } from './projection.js';
-import { getStructuredListProjectionState, getStructuredListSelectionTransparentRanges, structuredListProjectionField, type StructuredListProjectionState } from '../structured-list/projection.js';
+import { getStructuredListBlankRuns, getStructuredListProjectionState, getStructuredListSelectionTransparentRanges, structuredListProjectionField, type StructuredListProjectionState } from '../structured-list/projection.js';
 
 export const blockBoundarySpacingActive = Facet.define<boolean, boolean>({ combine: values => values.some(Boolean) });
+
+function listTrailingGapEnds(state: EditorState): Set<number> {
+	const ends = new Set<number>();
+	if (getStructuredListSelectionTransparentRanges(state).length === 0) return ends;
+	for (const run of getStructuredListBlankRuns(state)) {
+		let afterBody = 0;
+		for (let i = 0; i < run.rows.length; i++) if (run.rows[i]!.kind === 'editable') afterBody = i + 1;
+		if (run.rows.slice(afterBody).some(row => row.kind === 'gap-head')) ends.add(run.range.to);
+	}
+	return ends;
+}
 
 class BlockBoundaryGap extends WidgetType {
 	constructor(readonly before: string, readonly after: string) { super(); }
@@ -25,7 +36,7 @@ class BlockBoundaryGap extends WidgetType {
 function build(state: EditorState, projection: ParagraphProjectionState): DecorationSet {
 	const ranges: Range<Decoration>[] = [];
 	const blocks = projection.authority.blocks;
-	const listGapEnds = new Set(getStructuredListSelectionTransparentRanges(state).map(range => range.to));
+	const listGapEnds = listTrailingGapEnds(state);
 	for (let index = 1; index < blocks.length; index += 1) {
 		const before = blocks[index - 1]!;
 		const after = blocks[index]!;
@@ -96,7 +107,7 @@ function tryExtendBoundaryDecorationsOnParseGrowth(
 	const startIdx = Math.max(1, oldBlocks.length);
 	const filterFrom = oldBlocks.length > 0 ? oldBlocks[oldBlocks.length - 1]!.to : 0;
 	const add: Range<Decoration>[] = [];
-	const listGapEnds = new Set(getStructuredListSelectionTransparentRanges(state).map(r => r.to));
+	const listGapEnds = listTrailingGapEnds(state);
 	for (let index = startIdx; index < newBlocks.length; index++) {
 		const before = newBlocks[index - 1]!, after = newBlocks[index]!;
 		if (before.kind === 'list-item' && after.kind === 'list-item') continue;
@@ -145,9 +156,9 @@ function canMapBoundaryDecorations(
 	const newBlocks = newProjection.authority.blocks;
 	if (oldBlocks.length !== newBlocks.length) return false;
 	if (!isNonBlankSingleLineEdit(tr)) {
-		const oldTransparent = getStructuredListSelectionTransparentRanges(tr.startState);
-		const newTransparent = getStructuredListSelectionTransparentRanges(tr.state);
-		if (oldTransparent.length !== newTransparent.length) return false;
+		const oldEnds = listTrailingGapEnds(tr.startState);
+		const newEnds = listTrailingGapEnds(tr.state);
+		if (oldEnds.size !== newEnds.size || [...oldEnds].some(end => !newEnds.has(end))) return false;
 	}
 	// Verify every changed span stayed inside an existing block whose boundary tag and adjacency did not change.
 	let safe = true;

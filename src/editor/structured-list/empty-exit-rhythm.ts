@@ -35,23 +35,52 @@ export function exitsFirstTopLevelItem(context: ListContext): boolean {
 		context.topology.ownedBlocks.length === 0 && context.current.lineFrom === context.current.markerLine.from;
 }
 
+function pureGapCount(context: ListContext, fromAnchor: string, toAnchor: string): number | null {
+	const boundary = context.topology.whitespaceBoundaries.find(candidate =>
+		candidate.fromAnchor === fromAnchor && candidate.toAnchor === toAnchor);
+	return boundary && /^[\n \t>]+$/u.test(context.source.slice(boundary.range))
+		? boundary.newlineCount - 1
+		: null;
+}
+
+function fallbackNestedFirstChildGapCount(context: ListContext): number | null {
+	if (context.topology.depth === 0 || context.topology.previousSibling !== null || !context.topology.parent) {
+		return null;
+	}
+	const parentStart = context.topology.parent.lineFrom;
+	let cursor = context.current.lineFrom;
+	let blanks = 0;
+	while (cursor > parentStart) {
+		const lineEnd = cursor - 1;
+		const lineStart = context.source.text.lastIndexOf('\n', lineEnd - 1) + 1;
+		if (lineStart <= parentStart) break;
+		if (!/^[ \t]*(?:>[ \t]*)*$/u.test(context.source.text.slice(lineStart, lineEnd))) break;
+		blanks += 1;
+		cursor = lineStart;
+	}
+	return blanks;
+}
+
+function keepsListExitOwner(context: ListContext): boolean {
+	return context.topology.ownedBlocks.length === 0 &&
+		(context.topology.depth > 0 || context.topology.previousSibling !== null);
+}
+
 /** Keep authored separators distinct from the rows required by the new empty body. */
 function exitGaps(context: ListContext): ListExitCounts | null {
-	if (!context.topology.nextSibling || context.topology.ownedBlocks.length !== 0) return null;
-	const boundaries = context.topology.whitespaceBoundaries;
-	const before = boundaries.find(boundary =>
-		boundary.fromAnchor === 'previous-block' && boundary.toAnchor === 'current-marker-line');
-	const after = boundaries.find(boundary =>
-		boundary.fromAnchor === 'current-marker-line' && boundary.toAnchor === 'following-block');
-	if (!before || !after || [before, after].some(boundary =>
-		!/^[\n \t>]+$/u.test(context.source.slice(boundary.range)))) return null;
-	return { before: before.newlineCount - 1, after: after.newlineCount - 1 };
+	if (!keepsListExitOwner(context)) return null;
+	const before = pureGapCount(context, 'previous-block', 'current-marker-line') ??
+		fallbackNestedFirstChildGapCount(context);
+	if (before === null) return null;
+	if (context.topology.atDocumentEnd) return { before, after: 0 };
+	const after = pureGapCount(context, 'current-marker-line', 'following-block');
+	return after === null ? null : { before, after };
 }
 
 export function withEmptyExitRhythm(plan: EditPlan, context: ListContext): EditPlan {
+	if (plan.emptyParagraph) return plan;
 	const gaps = exitGaps(context);
-	if (!gaps || (context.topology.depth === 0 && (gaps.before || gaps.after))) return plan;
-	return { ...plan, listExitGaps: gaps };
+	return gaps ? { ...plan, listExitGaps: gaps } : plan;
 }
 
 export function sameExitGaps(left: ListExitGaps | undefined, right: ListExitGaps | undefined): boolean {

@@ -1284,14 +1284,38 @@ function ownedLineDecorationClass(
 		blankRowClasses(line, blankRows);
 }
 
+type BlankRunRow = ListBlankRun['rows'][number];
+
+function blankRowKindClass(kind: BlankRunRow['kind'], compact: boolean): string {
+	return kind === 'gap-head' && compact ? 'gap-head paraflow-list-compact-edge' : kind;
+}
+
+function collectRunBlankRows(
+	rows: readonly BlankRunRow[],
+	exits: ReadonlySet<number>,
+	out: Map<number, string>,
+): void {
+	for (let start = 0; start < rows.length;) {
+		if (exits.has(rows[start]!.at)) {
+			out.set(rows[start]!.at, rows[start]!.kind);
+			start++;
+			continue;
+		}
+		let end = start + 1;
+		while (end < rows.length && !exits.has(rows[end]!.at)) end++;
+		const compact = !rows.slice(start, end).some(row => row.kind === 'editable');
+		for (let index = start; index < end; index++) {
+			out.set(rows[index]!.at, blankRowKindClass(rows[index]!.kind, compact));
+		}
+		start = end;
+	}
+}
+
 export function decorationsFor(entries: readonly ProjectionEntry[]): DecorationSet {
 	const ownedLines = entries.flatMap(entry => entry.ownedLines);
 	const exits = new Set(ownedLines.filter(line => line.listExitGaps).map(line => line.range.from));
-	const blankRows = new Map(listBlankRuns(entries).flatMap(run => {
-		const compact = !run.editableBodies.length || run.rows.some(row => exits.has(row.at));
-		return run.rows.map(row => [row.at, row.kind === 'gap-head' && compact
-			? 'gap-head paraflow-list-compact-edge' : row.kind] as const);
-	}));
+	const blankRows = new Map<number, string>();
+	for (const run of listBlankRuns(entries)) collectRunBlankRows(run.rows, exits, blankRows);
 	const bodySeparators = new Set(ownedLines.filter(line => line.createdBody && !line.listExitGaps?.before).flatMap(body =>
 		ownedLines.filter(line => line.range.to + 1 === body.range.from && line.prefix.to === line.range.to && !line.createdBody)
 			.map(line => line.range.from)));
@@ -2036,6 +2060,7 @@ interface ProjectionLookupCache {
 	readonly contentStarts: ReadonlySet<number>;
 	readonly emptyVisualLines: ReadonlySet<number>;
 	transparentRanges?: readonly SourceRange[];
+	deadEndFrom?: number | null;
 }
 const projectionLookups = new WeakMap<ProjectionFieldState, ProjectionLookupCache>();
 
@@ -2061,6 +2086,21 @@ function computeTransparentRanges(entries: readonly ProjectionEntry[]): readonly
 		.sort((a, b) => a.from - b.from || a.to - b.to));
 }
 
+function isTerminalDeadEndRun(run: ListBlankRun, lastLineFrom: number, docLength: number): boolean {
+	const lastRow = run.rows.at(-1);
+	const lastGap = run.transparentRanges.at(-1);
+	return lastRow !== undefined && lastRow.kind !== 'editable' && lastRow.at === lastLineFrom &&
+		lastGap !== undefined && lastGap.from < lastGap.to && lastGap.to === docLength;
+}
+
+function computeDeadEndFrom(state: EditorState, entries: readonly ProjectionEntry[]): number | null {
+	const docLength = state.doc.length;
+	if (docLength === 0) return null;
+	const lastLineFrom = state.doc.lineAt(docLength).from;
+	const match = listBlankRuns(entries).find(run => isTerminalDeadEndRun(run, lastLineFrom, docLength));
+	return match ? match.transparentRanges.at(-1)!.from : null;
+}
+
 function lookupCacheFor(projection: ProjectionFieldState): ProjectionLookupCache {
 	const cached = projectionLookups.get(projection);
 	if (cached) return cached;
@@ -2081,6 +2121,15 @@ export function getStructuredListSelectionTransparentRanges(
 	if (!projection?.active) return [];
 	const cache = lookupCacheFor(projection);
 	return cache.transparentRanges ??= computeTransparentRanges(projection.entries);
+}
+
+export function getStructuredListDeadEndFrom(state: EditorState): number | null {
+	const projection = combinedProjection(state);
+	if (!projection?.active) return null;
+	const cache = lookupCacheFor(projection);
+	return cache.deadEndFrom === undefined
+		? (cache.deadEndFrom = computeDeadEndFrom(state, projection.entries))
+		: cache.deadEndFrom;
 }
 
 export function hasProjectedTopLevelMarkerLine(state: EditorState, lineFrom: number): boolean {

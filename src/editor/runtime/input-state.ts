@@ -176,7 +176,7 @@ function transactionProvenance(transaction: Transaction): SelectionMode | 'unkno
 export const selectionProvenanceStateField = StateField.define<SelectionMode | 'unknown'>({
 	create: () => 'unknown',
 	update(value, transaction) {
-		if (!transaction.selection) return value;
+		if (!transaction.selection || transaction.isUserEvent('input.paraflow.indent-maintenance')) return value;
 		const provenance = transactionProvenance(transaction);
 		return provenance === 'unknown' && value === 'normal' &&
 			transaction.newSelection.eq(transaction.startState.selection)

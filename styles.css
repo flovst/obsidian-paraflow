@@ -1095,8 +1095,8 @@ body .workspace-leaf-content[data-type="markdown"] .markdown-reading-view .markd
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
 	> .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] .paraflow-list-blank-gap-head {
-	min-height: var(--paraflow-block-gap);
-	line-height: var(--paraflow-block-gap);
+	min-height: var(--paraflow-semantic-gap-height, var(--paraflow-block-gap));
+	line-height: var(--paraflow-semantic-gap-height, var(--paraflow-block-gap));
 	padding-block: 0;
 }
 
@@ -2681,7 +2681,7 @@ pre.paraflow-code-display.paraflow-code-wrap > code {
  padding-block:var(--paraflow-list-row-padding,.3em);
 }
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body.paraflow-list-exit-gap-before{padding-block-start:0}
-.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body.paraflow-list-exit-gap-after{padding-block-end:0}
+.markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line.paraflow-list-owned-line.paraflow-list-exit-body:is(.paraflow-list-exit-gap-after,[data-paraflow-list-rhythm~="base-gap-before"]){padding-block-end:0}
 .markdown-source-view.mod-cm6.is-live-preview > .cm-editor:is(.paraflow-structured-list-active,.paraflow-callout-active) .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] > .cm-line:is([data-paraflow-list-rhythm~="exit-separator"],.paraflow-list-exit-body + .paraflow-list-owned-blank-line.paraflow-list-blank-folded){
  height:0;min-height:0;line-height:0;
 }

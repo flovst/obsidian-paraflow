@@ -160,7 +160,9 @@ const enterOperations = new Set<HandledOperationId>([
 	'enter-empty-top-level',
 	'enter-non-empty',
 	'enter-task-non-empty',
-	'shift-enter',
+]);
+const isolatedInputOperations = new Set<HandledOperationId>([
+	'shift-enter', 'tab', 'shift-tab', 'backspace-empty-top-level', 'backspace-empty-nested',
 ]);
 
 export const exceptionSinkStateField = StateField.define<EditPlan['exceptionId']>({
@@ -320,13 +322,12 @@ export function validateEditPlan(
 	}
 }
 
-function editHistoryAnnotations(expectedOperation: HandledOperationId) {
-	return enterOperations.has(expectedOperation)
-		? [Transaction.userEvent.of('input'), isolateHistory.of(expectedOperation === 'shift-enter' ? 'full' : 'before')]
-		: expectedOperation === 'tab' || expectedOperation === 'shift-tab' ||
-			expectedOperation === 'backspace-empty-top-level' || expectedOperation === 'backspace-empty-nested'
-			? [Transaction.userEvent.of('input'), isolateHistory.of('full')]
-		: [];
+function editHistoryAnnotations(expectedOperation: HandledOperationId, plan: EditPlan) {
+	if (expectedOperation === 'backspace-delete-inside-content' &&
+		plan.ownership.regionIds.some(id => id.kind === 'structural-boundary')) return [isolateHistory.of('full')];
+	if (isolatedInputOperations.has(expectedOperation)) return [Transaction.userEvent.of('input'), isolateHistory.of('full')];
+	if (enterOperations.has(expectedOperation)) return [Transaction.userEvent.of('input'), isolateHistory.of('before')];
+	return [];
 }
 
 function dispatchValidatedEditPlan(
@@ -346,7 +347,7 @@ function dispatchValidatedEditPlan(
 			structuralEditAnnotation.of(expectedOperation),
 			structuralExceptionAnnotation.of(plan.exceptionId),
 			...(plan.listExitGaps ? [listExitGaps.of(plan.listExitGaps)] : []),
-			...editHistoryAnnotations(expectedOperation),
+			...editHistoryAnnotations(expectedOperation, plan),
 		],
 		changes: plan.changes,
 		scrollIntoView: true,

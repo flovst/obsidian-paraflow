@@ -1,6 +1,6 @@
 import type { Extension } from '@codemirror/state';
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
-import { MediaTableDisplayController, type MediaTableDisplayOptions } from '../display/media-table.js';
+import { isNativeTableEditor, isVisibleCellWrapper, MediaTableDisplayController, type MediaTableDisplayOptions } from '../display/media-table.js';
 import { isPrimaryLivePreviewEditor } from './surface.js';
 import { createImageSourceActivation } from './image-source.js';
 import { TableBreakHints } from './table/break-hints.js';
@@ -47,6 +47,8 @@ export function createMediaTableDisplayExtension(
 		let appliedOptionsKey = '';
 		let controllerHasWork = false;
 		let mediaDomDirty = true;
+		let wasWrapOwned = false;
+		let observer: MutationObserver | null = null;
 		let lastMeasuredHeight = view.contentHeight;
 		const optionsKey = (o: MediaTableDisplayOptions): string =>
 			`${o.images ? 1 : 0}${o.imageCenter ? 1 : 0}${o.tableDisplay ? 1 : 0}${o.tableEditing ? 1 : 0}${o.tableAutoWrap !== false ? 1 : 0}${o.tableBreakHints ? 1 : 0}`;
@@ -150,6 +152,11 @@ export function createMediaTableDisplayExtension(
 			const options = getOptions();
 			const displayActive = active && Boolean(options.tableDisplay);
 			const wrapOwned = active && Boolean(options.tableDisplay || options.tableEditing);
+			if (wasWrapOwned !== wrapOwned) {
+				if (observer?.takeRecords().length) mediaDomDirty = true;
+				controller.clearEditingState();
+				wasWrapOwned = wrapOwned;
+			}
 			const nowrapActive = wrapOwned && options.tableAutoWrap === false;
 			const wrapActive = wrapOwned && options.tableAutoWrap !== false;
 			if (view.dom.classList.contains('paraflow-table-display-active') !== displayActive) view.dom.classList.toggle('paraflow-table-display-active', displayActive);
@@ -194,6 +201,7 @@ export function createMediaTableDisplayExtension(
 						mediaDomDirty = false;
 					}
 				} else {
+					controller.clearEditingState();
 					if (controllerHasWork) {
 						controller.destroy();
 						controllerHasWork = false;
@@ -208,24 +216,83 @@ export function createMediaTableDisplayExtension(
 			hints.invalidateStructure();
 			schedule();
 		};
-		const onMutation = (records: MutationRecord[]): void => {
-			if (controllerHasWork && !hasDomMediaOrTables()) { markDirtyAndSchedule(); return; }
-			for (let i = 0; i < records.length; i++) {
-				const r = records[i]!;
-				if (isSelfBreakSpacerMutation(r)) continue;
-				if (nodeListTouchesMediaOrTable(r.addedNodes) || nodeListTouchesMediaOrTable(r.removedNodes)) { markDirtyAndSchedule(); return; }
-				const target = r.target.nodeType === 1 ? (r.target as Element) : r.target.parentElement;
-				if (!target) continue;
-				if (target !== view.contentDOM && elementTouchesMediaOrTable(target)) { markDirtyAndSchedule(); return; }
-				if (target.closest?.('table,.image-embed,.cm-table-widget,.paraflow-html-table-editor,.cm-html-embed')) { markDirtyAndSchedule(); return; }
-			}
+		const syncNativeTable = (table: HTMLTableElement, cells: ReadonlySet<HTMLTableCellElement>, focusTarget?: Element): void => {
+			if (!wasWrapOwned || !view.contentDOM.contains(table)) return;
+			if (controller.syncNativeTableCells(table, getOptions(), cells, focusTarget)) controllerHasWork = true;
 		};
+		const onFocusIn = (event: FocusEvent): void => {
+			const target = event.target as Node | null;
+			if (target?.nodeType !== 1) return;
+			const element = target as Element;
+			const cell = element.closest<HTMLTableCellElement>('td, th');
+			const table = cell?.closest('table');
+			if (!cell || !table?.classList.contains('table-editor')) return;
+			ownership();
+			syncNativeTable(table, new Set([cell]), element);
+		};
+		const onMutation = (records: MutationRecord[]): void => {
+			if (records.every(r => r.type === 'characterData') && !view.contentDOM.getElementsByTagName('table').length) return;
+			if (controllerHasWork && !hasDomMediaOrTables()) {
+				controller.clearEditingState();
+				markDirtyAndSchedule();
+				return;
+			}
+			let dirty = false;
+			const touched = new Map<HTMLTableElement, Set<HTMLTableCellElement>>();
+			const ended = new Set<Node>();
+			for (const r of records) {
+				const target = r.target.nodeType === 1 ? r.target as HTMLElement : r.target.parentElement;
+				if (r.type === 'attributes') {
+					if (!target) continue;
+					if (r.attributeName === 'style' && target.matches('td, th')) {
+						controller.observeCellStyle(target as HTMLTableCellElement, r.oldValue, ended);
+					} else if (target.classList.contains('table-cell-wrapper')) {
+						if (!isVisibleCellWrapper(target)) ended.add(target);
+						dirty = true;
+					} else continue;
+				}
+				const cell = target?.closest<HTMLTableCellElement>('td, th');
+				const table = cell?.closest('table');
+				const native = table && isNativeTableEditor(table);
+				if (r.type === 'childList') {
+					if (isSelfBreakSpacerMutation(r)) continue;
+					for (const node of r.removedNodes) {
+						if (node.nodeType !== 1) continue;
+						ended.add(node);
+						if (controllerHasWork) controller.forgetDetachedNode(node);
+					}
+					// Native text replacements are handled by the cell pass below.
+					const textOnly = native && Array.from(r.addedNodes).every(n => n.nodeType === 3) &&
+						Array.from(r.removedNodes).every(n => n.nodeType === 3);
+					if (!dirty && !textOnly) {
+						if (nodeListTouchesMediaOrTable(r.addedNodes) || nodeListTouchesMediaOrTable(r.removedNodes)) dirty = true;
+						else if (target && target !== view.contentDOM && elementTouchesMediaOrTable(target)) dirty = true;
+						else if (target?.closest('table,.image-embed,.cm-table-widget,.paraflow-html-table-editor,.cm-html-embed')) dirty = true;
+					}
+				}
+				if (!cell || !table || !native) continue;
+				let cells = touched.get(table);
+				if (!cells) touched.set(table, cells = new Set());
+				cells.add(cell);
+			}
+			if (touched.size) ownership();
+			for (const [table, cells] of touched) syncNativeTable(table, cells);
+			if (dirty) markDirtyAndSchedule();
+		};
+		view.dom.addEventListener('focusin', onFocusIn, true);
 		view.dom.ownerDocument.addEventListener('scroll', schedulePosition, true);
 		ownerWindow.addEventListener('resize', schedulePosition);
 		const resizeObserver = ownerWindow.ResizeObserver ? new ownerWindow.ResizeObserver(schedulePosition) : null;
 		resizeObserver?.observe(view.scrollDOM);
-		const observer = new ownerWindow.MutationObserver(onMutation);
-		observer.observe(view.contentDOM, { childList: true, subtree: true });
+		observer = new ownerWindow.MutationObserver(onMutation);
+		observer.observe(view.contentDOM, {
+			childList: true,
+			subtree: true,
+			characterData: true,
+			attributes: true,
+			attributeFilter: ['style', 'hidden', 'aria-hidden'],
+			attributeOldValue: true,
+		});
 		schedule();
 		return {
 			update(update) {
@@ -243,7 +310,8 @@ export function createMediaTableDisplayExtension(
 					for (let i = 0; i < widgets.length; i++) {
 						const w = widgets[i]!;
 						if (!w.classList.contains('paraflow-display-table-widget') && !w.closest('td, th')) {
-							w.classList.add('paraflow-display-table-widget');
+							controller.ownTableWidget(w as HTMLElement);
+							controllerHasWork = true;
 						}
 					}
 				}
@@ -271,8 +339,9 @@ export function createMediaTableDisplayExtension(
 				}
 			},
 			destroy() {
-				observer.disconnect();
+				observer?.disconnect();
 				resizeObserver?.disconnect();
+				view.dom.removeEventListener('focusin', onFocusIn, true);
 				view.dom.ownerDocument.removeEventListener('scroll', schedulePosition, true);
 				ownerWindow.removeEventListener('resize', schedulePosition);
 				hints.destroy();

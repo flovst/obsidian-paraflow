@@ -49,8 +49,9 @@ function runFor(
 	lines: readonly ProjectionOwnedLine[],
 	created: ReadonlySet<number> = new Set(),
 	separators: ReadonlySet<number> = new Set(),
+	end = lines.at(-1)!.range.to + 1,
 ): ListBlankRun {
-	const first = lines[0]!, last = lines.at(-1)!;
+	const first = lines[0]!;
 	const staticCount = lines.filter(({range}) => !created.has(range.from) && !separators.has(range.from)).length;
 	let staticIndex = 0;
 	const rows = lines.map(({range: {from: at}}): ParagraphPhysicalRow => {
@@ -67,9 +68,9 @@ function runFor(
 		transparentRanges.push({ from, to: body.from });
 		from = body.to;
 	}
-	transparentRanges.push({ from, to: last.range.to + 1 });
+	transparentRanges.push({ from, to: end });
 	return {
-		range: { from: first.range.from - 1, to: last.range.to + 1 },
+		range: { from: first.range.from - 1, to: end },
 		rows,
 		editableBodies, transparentRanges,
 	};
@@ -134,13 +135,16 @@ function blankOwnerIndex(items: readonly AnalyzedItem[]) {
 		while (active.length && active[0]!.to <= from) remove();
 		return active[0];
 	};
-	const ownerFor = (lines: readonly SourceLine[]): Candidate | undefined => {
+	const ownerFor = (lines: readonly SourceLine[]): { selected: Candidate; enclosingTo: number } | undefined => {
 		let selected: Candidate | undefined;
+		let enclosingTo = -1;
 		for (const line of lines) {
 			const candidate = ownerAt(line.from);
-			if (candidate && (!selected || preferred(candidate, selected))) selected = candidate;
+			if (!candidate) continue;
+			if (candidate.to > enclosingTo) enclosingTo = candidate.to;
+			if (!selected || preferred(candidate, selected)) selected = candidate;
 		}
-		return selected;
+		return selected ? { selected, enclosingTo } : undefined;
 	};
 	return { markerStarts, ownerFor };
 }
@@ -149,34 +153,178 @@ function isBlankRow(line: SourceLine): boolean {
 	return line.whitespaceKind !== null && !line.codeLeaf && !line.mathLeaf && !line.text.includes('\u200b');
 }
 
+type BlankOwner = NonNullable<ReturnType<ReturnType<typeof blankOwnerIndex>['ownerFor']>>;
+
+function recordExitSeparators(
+	lines: readonly SourceLine[],
+	items: readonly AnalyzedItem[],
+	separators: Set<number>,
+	separatorOwners: Map<number, BlankOwner>,
+): void {
+	let exitOwnerFor: ReturnType<typeof blankOwnerIndex>['ownerFor'] | undefined;
+	for (const line of lines) {
+		// Typing can take the owning body out of the blank run while its separators remain.
+		if (!line.listExitGaps) continue;
+		exitOwnerFor ??= blankOwnerIndex(items).ownerFor;
+		const owner = exitOwnerFor([line]);
+		for (const at of line.listExitGaps.separators) {
+			separators.add(at);
+			if (owner) separatorOwners.set(at, owner);
+		}
+	}
+}
+
+function resolveGroupOwner(
+	lines: readonly SourceLine[],
+	ownerFor: ReturnType<typeof blankOwnerIndex>['ownerFor'],
+	separatorOwners: ReadonlyMap<number, BlankOwner>,
+): BlankOwner | undefined {
+	const direct = ownerFor(lines);
+	if (direct || separatorOwners.size === 0) return direct;
+	for (const line of lines) {
+		const fallback = separatorOwners.get(line.from);
+		if (fallback) return fallback;
+	}
+	return undefined;
+}
+
+function isRetainedSeparator(line: SourceLine, separators: ReadonlySet<number>): boolean {
+	return separators.has(line.from) && line.indentText.length > 0;
+}
+
+function trimOwnedGroup(
+	lines: readonly SourceLine[],
+	enclosingTo: number,
+	markerStarts: ReadonlySet<number>,
+	separators: ReadonlySet<number>,
+): readonly SourceLine[] {
+	const last = lines.at(-1)!;
+	if (last.to <= enclosingTo || markerStarts.has(last.to + 1)) return lines;
+	let end = lines.length;
+	while (end > 0 && lines[end - 1]!.to > enclosingTo && !isRetainedSeparator(lines[end - 1]!, separators)) end--;
+	return end === lines.length ? lines : lines.slice(0, end);
+}
+
+function hasExitCompanion(lines: readonly SourceLine[], separators: ReadonlySet<number>): boolean {
+	return lines.some(line => line.listExitGaps !== undefined || separators.has(line.from));
+}
+
+function admitsTerminalGroup(
+	lines: readonly SourceLine[],
+	boundaryTo: number,
+	sourceLength: number,
+	markerStarts: ReadonlySet<number>,
+	separators: ReadonlySet<number>,
+	hasExit: boolean,
+): boolean {
+	const last = lines.at(-1)!;
+	if (boundaryTo > last.to || markerStarts.has(last.to + 1)) return true;
+	if (hasExit && isRetainedSeparator(last, separators)) return true;
+	return boundaryTo === last.to && (last.newlineTo < sourceLength || hasExit);
+}
+
+function trimTrailingEofSuffix(
+	lines: readonly SourceLine[],
+	sourceLength: number,
+	separators: ReadonlySet<number>,
+): readonly SourceLine[] {
+	if (!lines.length || lines.at(-1)!.newlineTo < sourceLength) return lines;
+	let end = lines.length;
+	while (end > 0 && !lines[end - 1]!.createdEmptyBody && !separators.has(lines[end - 1]!.from)) end--;
+	return end === lines.length ? lines : lines.slice(0, end);
+}
+
+function leadingExitBudget(
+	lines: readonly SourceLine[],
+	separators: ReadonlySet<number>,
+): { readonly limit: number; readonly budget: number } {
+	const exitIndex = lines.findIndex(line => line.listExitGaps !== undefined);
+	if (exitIndex >= 0) return { limit: exitIndex, budget: lines[exitIndex]!.listExitGaps!.before };
+	return { limit: lines.findIndex(line => separators.has(line.from)), budget: 0 };
+}
+
+function trimLeadingNonExitRows(
+	lines: readonly SourceLine[],
+	separators: ReadonlySet<number>,
+): readonly SourceLine[] {
+	let { limit: start, budget } = leadingExitBudget(lines, separators);
+	if (start <= 0) return lines;
+	for (let index = start - 1; index >= 0; index--) {
+		const line = lines[index]!;
+		if (line.createdEmptyBody) return lines;
+		if (!separators.has(line.from) && budget-- <= 0) break;
+		start = index;
+	}
+	return start === 0 ? lines : lines.slice(start);
+}
+
+function trimExitGroupLines(
+	rawLines: readonly SourceLine[],
+	boundaryTo: number,
+	sourceLength: number,
+	markerStarts: ReadonlySet<number>,
+	separators: ReadonlySet<number>,
+): readonly SourceLine[] {
+	const owned = trimOwnedGroup(rawLines, boundaryTo, markerStarts, separators);
+	const withoutEof = trimTrailingEofSuffix(owned, sourceLength, separators);
+	return trimLeadingNonExitRows(withoutEof, separators);
+}
+
+function selectGroupLines(
+	rawLines: readonly SourceLine[],
+	sourceLength: number,
+	markerStarts: ReadonlySet<number>,
+	resolved: BlankOwner,
+	separators: ReadonlySet<number>,
+): readonly SourceLine[] | null {
+	const trimmed = hasExitCompanion(rawLines, separators)
+		? trimExitGroupLines(rawLines, resolved.enclosingTo, sourceLength, markerStarts, separators)
+		: null;
+	const hasExit = trimmed !== null && hasExitCompanion(trimmed, separators);
+	const lines = hasExit ? trimmed : rawLines;
+	const boundaryTo = hasExit ? resolved.enclosingTo : resolved.selected.to;
+	if (!lines.length || lines.every(line => line.createdEmptyBody)) return null;
+	return admitsTerminalGroup(lines, boundaryTo, sourceLength, markerStarts, separators, hasExit) ? lines : null;
+}
+
+function projectBlankGroup(
+	rawLines: readonly SourceLine[],
+	sourceLength: number,
+	markerStarts: ReadonlySet<number>,
+	ownerFor: ReturnType<typeof blankOwnerIndex>['ownerFor'],
+	separators: ReadonlySet<number>,
+	separatorOwners: ReadonlyMap<number, BlankOwner>,
+): readonly { ownerFrom: number; run: ListBlankRun }[] {
+	const resolved = resolveGroupOwner(rawLines, ownerFor, separatorOwners);
+	if (!resolved || rawLines[0]!.from === 0) return [];
+	const lines = selectGroupLines(rawLines, sourceLength, markerStarts, resolved, separators);
+	if (!lines) return [];
+	const owner = resolved.selected.item;
+	const created = new Set(lines.filter(line => line.createdEmptyBody).map(line => line.from));
+	return [{ ownerFrom: owner.line.from, run: runFor(lines.map(line => ({
+		listExitGaps: line.listExitGaps,
+		depth: owner.depth, kind: 'blank', ownerKind: owner.block.prefix.kind,
+		prefix: { from: line.from, to: line.from + line.indentText.length },
+		range: { from: line.from, to: line.to }, rendering: owner.depth < 6 ? 'projected' : 'native-depth',
+	})), created, separators, lines.at(-1)!.newlineTo) }];
+}
+
 /** Complete physical runs may end one bare row beyond the syntax item's last token. */
 export function sourceListBlankRuns(analysis: Pick<SourceAnalysis, 'items' | 'lines' | 'source'>): readonly { ownerFrom: number; run: ListBlankRun }[] {
 	const { markerStarts, ownerFor } = blankOwnerIndex(analysis.items);
-	const groups: (typeof analysis.lines[number])[][] = [];
+	const groups: SourceLine[][] = [];
 	const separators = new Set<number>();
+	const separatorOwners = new Map<number, BlankOwner>();
+	recordExitSeparators(analysis.lines, analysis.items, separators, separatorOwners);
 	for (const line of analysis.lines) {
-		// Typing can take the owning body out of the blank run while its separators remain.
-		if (line.listExitGaps) for (const at of line.listExitGaps.separators) separators.add(at);
 		if (!isBlankRow(line)) continue;
 		const group = groups.at(-1);
 		if (group?.at(-1)!.to === line.from - 1) group.push(line);
 		else groups.push([line]);
 	}
-	return groups.flatMap(lines => {
-		const selected = ownerFor(lines);
-		if (lines.every(line=>line.createdEmptyBody)) return [];
-		const first = lines[0]!, last = lines.at(-1)!;
-		if (!selected || first.from === 0) return [];
-		const externalSeparator = selected.to === last.to && last.newlineTo < analysis.source.length;
-		if (!(selected.to > last.to || markerStarts.has(last.to + 1) || externalSeparator)) return [];
-		const owner = selected.item;
-		return [{ownerFrom:owner.line.from,run:runFor(lines.map(line => ({
-			listExitGaps:line.listExitGaps,
-			depth:owner.depth,kind:'blank',ownerKind:owner.block.prefix.kind,
-			prefix:{from:line.from,to:line.from+line.indentText.length},
-			range:{from:line.from,to:line.to},rendering:owner.depth<6?'projected':'native-depth',
-		})), new Set(lines.filter(line => line.createdEmptyBody).map(line => line.from)), separators)}];
-	});
+	return groups.flatMap(lines => projectBlankGroup(
+		lines, analysis.source.length, markerStarts, ownerFor, separators, separatorOwners,
+	));
 }
 
 export function mapListBlankRuns(runs: readonly ListBlankRun[], position: (at:number)=>number, rowPosition=position): readonly ListBlankRun[] {

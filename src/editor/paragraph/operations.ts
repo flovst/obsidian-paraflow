@@ -17,7 +17,7 @@ import { getStructuredListBlankRuns, getStructuredListProjectionState } from '..
 import { capabilitiesForTopLevelBlock } from './model.js';
 import type { ParagraphAuthority, TopLevelBlockBoundary } from './model.js';
 import { discoverSetextHeadings } from './setext.js';
-import { emptyBodies } from '../runtime/empty-body-state.js';
+import { createdBodyOwnership, emptyBodies, stripMaintainedEmptyBodies } from '../runtime/empty-body-state.js';
 import { prefixPolicy } from '../structured-list/prefix.js';
 import { discoverLineBreakEntries, getLineBreakProjectionState } from './line-break-projection.js';
 import { containerBodyLine, normalizeContainerBodyEndpoint } from '../runtime/container-body-boundaries.js';
@@ -214,6 +214,25 @@ export function planGapDeletion(
 	if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return null;
 	const whitespace = planOwnedWhitespaceDeletion(state, operation);
 	if (whitespace) return whitespace;
+	if (operation === 'backspace') {
+		const stripped = stripMaintainedEmptyBodies(state);
+		if (stripped) {
+			const inner = planGapDeletion(stripped.state, 'backspace');
+			if (inner) {
+				const { mappedChanges, restore } = stripped.mapEdit(stripped.state.changes(inner.change));
+				const ownedRange = Object.freeze({
+					from: stripped.toSource(inner.ownedRange.from),
+					to: stripped.toSource(inner.ownedRange.to),
+				});
+				return Object.freeze({
+					...inner,
+					change: Object.freeze(mappedChanges[0]!),
+					ownedRange,
+					selection: inner.selection.map(restore, 1),
+				});
+			}
+		}
+	}
 	const projection = requireParagraphProjectionState(state);
 	const position = state.selection.main.head;
 	if (operation === 'backspace' && /^[ \t]*$/u.test(state.doc.lineAt(position).text)) {
@@ -228,8 +247,21 @@ export function planGapDeletion(
 			const preceding = body && run.transparentRanges.find(gap => gap.to === body.from);
 			if (!body || !preceding) continue;
 			const lastBody = run.editableBodies.length === 1;
-			const ownedRange = lastBody ? run.range : { from: preceding.from, to: body.to };
-			return Object.freeze({ change: Object.freeze({ ...ownedRange, insert: lastBody ? '\n' : '' }), isolateHistory: true,
+			let end = run.range.to;
+			let hasFollowingLine = state.doc.lineAt(run.rows.at(-1)!.at).number < state.doc.lines;
+			if (lastBody && end <= state.doc.length && state.doc.lineAt(end).from === end) {
+				const bodyLineFrom = state.doc.lineAt(body.from).from;
+				const owner = createdBodyOwnership(state).find(record => record.lineFrom === bodyLineFrom);
+				if (owner?.listExitGaps?.separators.includes(end)) {
+					const trailingSeparator = state.doc.lineAt(end);
+					if (/^[ \t]*$/u.test(trailingSeparator.text)) {
+						hasFollowingLine = trailingSeparator.number < state.doc.lines;
+						end = hasFollowingLine ? trailingSeparator.to + 1 : trailingSeparator.to;
+					}
+				}
+			}
+			const ownedRange = lastBody ? { from: run.range.from, to: end } : { from: preceding.from, to: body.to };
+			return Object.freeze({ change: Object.freeze({ ...ownedRange, insert: lastBody && hasFollowingLine ? '\n' : '' }), isolateHistory: true,
 				operation: 'backspace-gap', ownedRange,
 				selection: EditorSelection.create([EditorSelection.cursor(preceding.from, 1)]) });
 		}
@@ -251,6 +283,10 @@ export function planGapDeletion(
 	const gap = projection.rangeIndex.gaps.find((candidate) =>
 		operation === 'backspace' ? candidate.to === position : candidate.from === position);
 	if (!gap) return null;
+	// Let the list keymap merge the following item's prefix together with its gap.
+	if (operation === 'delete' && getStructuredListProjectionState(state) &&
+		blockAcrossGap(projection.authority, gap, false)?.kind === 'list-item' &&
+		blockAcrossGap(projection.authority, gap, true)?.kind === 'list-item') return null;
 	return Object.freeze({
 		change: Object.freeze({ from: gap.from, insert: '', to: gap.to }),
 		operation: operation === 'backspace' ? 'backspace-gap' : 'delete-gap',

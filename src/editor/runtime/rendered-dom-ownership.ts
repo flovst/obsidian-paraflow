@@ -22,13 +22,17 @@ const owned = (element: Element | null): boolean => !!element &&
 const blank = (element: Element | null): boolean => !!element?.classList.contains('paraflow-list-owned-blank-line');
 const continuation = (element: Element | null): boolean => !!element &&
 	element.classList.contains('paraflow-list-continuation-line');
+const gapTarget = (element: Element | null): Element | null => {
+	const afterFold = element?.classList.contains('paraflow-list-blank-folded') ? element.nextElementSibling : element;
+	return afterFold?.classList.contains('paraflow-block-widget-shell') ? afterFold.firstElementChild : afterFold;
+};
 const isWrapperElement = (element: Element): boolean =>
 	element.tagName === 'LI' ||
 	element.classList.contains('cm-indent') ||
 	element.classList.contains('HyperMD-list-line') ||
 	element.classList.contains('cm-formatting-list');
 const structuralClasses = new Set([
-	'HyperMD-list-line', 'paraflow-list-owned-line', 'paraflow-list-owned-blank-line',
+	'HyperMD-list-line', 'paraflow-list-owned-line', 'paraflow-list-owned-blank-line', 'paraflow-list-blank-folded',
 	'paraflow-list-marker-line', 'paraflow-list-continuation-line', 'paraflow-list-empty-body-line',
 	'cm-table-widget',
 ]);
@@ -136,7 +140,7 @@ class RenderedDOMOwnership {
 				blank(row) && item(previous) && item(next) ? 'blank-between' : '',
 				item(row) && blank(next) && item(next?.nextElementSibling ?? null) ? 'blank-before' : '',
 				owned(row) && next?.classList.contains('paraflow-list-continuation-line') ? 'base-continuation-before' : '',
-				owned(row) && next?.getAttribute('data-paraflow-before') === 'list-item' ? 'base-gap-before' : '',
+				owned(row) && gapTarget(next)?.getAttribute('data-paraflow-before') === 'list-item' ? 'base-gap-before' : '',
 				owned(row) && blank(next) && owned(next?.nextElementSibling ?? null) ? 'base-blank-before' : '',
 			].filter(Boolean).join(' ');
 			if (relations) attributes[attribute] = relations;

@@ -272,8 +272,8 @@ export const LIST_LAYOUT_CSS = `
 .markdown-source-view.mod-cm6.is-live-preview
 	> .cm-editor:is(.paraflow-structured-list-active, .paraflow-callout-active)
 	> .cm-scroller > .cm-sizer > .cm-contentContainer > .cm-content[contenteditable] .paraflow-list-blank-gap-head {
-	min-height: var(--paraflow-block-gap);
-	line-height: var(--paraflow-block-gap);
+	min-height: var(--paraflow-semantic-gap-height, var(--paraflow-block-gap));
+	line-height: var(--paraflow-semantic-gap-height, var(--paraflow-block-gap));
 	padding-block: 0;
 }
 

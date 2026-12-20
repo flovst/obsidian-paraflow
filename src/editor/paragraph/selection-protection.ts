@@ -33,6 +33,7 @@ import {discoverMath} from '../math/syntax.js';
 import { mathEditingActivation } from '../math/activation.js';
 import {clampMathBody, projectMathSource} from '../math/source.js';
 import { normalizeContainerBodyEndpoint } from '../runtime/container-body-boundaries.js';
+import { paragraphNavigationAnnotation } from './edit-plan.js';
 
 export interface ParagraphSelectionProtectionOptions {
 	readonly isLivePreview: (state: EditorState) => boolean;
@@ -129,6 +130,7 @@ function normalizeBlockEndpoint(
 	endpoint: 'cursor' | 'range',
 	leaveHeadingPrefix = false,
 	moveContainerBody = true,
+	preserveEofAnchor = false,
 ): { readonly assoc: -1 | 1; readonly position: number } {
 	if (moveContainerBody) position = normalizeContainerBodyEndpoint(state, position, bias);
 	const codePosition=endpoint==='cursor'&&state.facet(codeMarkersActive)
@@ -140,14 +142,9 @@ function normalizeBlockEndpoint(
 	const math = endpoint === 'cursor' && state.facet(mathEditingActivation).some(active => active(state)) ? discoverMath(state).find(item =>
 		item.display && item.from <= bodyPosition && bodyPosition <= item.to) : null;
 	const mathPosition = math ? clampMathBody(projectMathSource(state, math), bodyPosition) : bodyPosition;
-	const normalizeListEndpoint = endpoint === 'cursor'
-		? normalizeStructuredListCaretEndpoint
-		: normalizeStructuredListSelectionEndpoint;
-	const listPosition = normalizeListEndpoint(
-		state,
-		mathPosition,
-		bias,
-	);
+	const listPosition = endpoint === 'cursor'
+		? normalizeStructuredListCaretEndpoint(state, mathPosition, bias)
+		: normalizeStructuredListSelectionEndpoint(state, mathPosition, bias, preserveEofAnchor);
 	return {
 		assoc: headingPosition !== position || listPosition > headingPosition ? 1 : bias,
 		position: listPosition,
@@ -230,7 +227,9 @@ function normalizedSelection(transaction: Transaction): EditorSelection | null {
 	}
 	const direction = range.anchor < range.head ? 1 : -1;
 	const headBias = direction === 1 ? -1 : 1;
-	const gapBias = selectionHeadMovementBias(transaction) ?? headBias;
+	const gapBias = transaction.annotation(paragraphNavigationAnnotation) === 'home'
+		? 1
+		: selectionHeadMovementBias(transaction) ?? headBias;
 	const headPosition = normalizedGapEndpoint(range.head, gapBias, index, listGaps);
 	const anchor = normalizeBlockEndpoint(
 		transaction.state,
@@ -239,6 +238,7 @@ function normalizedSelection(transaction: Transaction): EditorSelection | null {
 		'range',
 		false,
 		false,
+		range.anchor === transaction.newDoc.length,
 	);
 	const head = normalizeBlockEndpoint(
 		transaction.state,

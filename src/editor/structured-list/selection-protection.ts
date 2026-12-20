@@ -15,7 +15,9 @@ import {
 } from '../runtime/input-state.js';
 import type { SourceRange, StructuredListRangeIndex } from './model.js';
 import { paragraphNavigationAnnotation } from '../paragraph/edit-plan.js';
+import { isVirtualEdgeActive, willVirtualTailBeActive } from '../runtime/virtual-tail.js';
 import {
+	getStructuredListDeadEndFrom,
 	getStructuredListProjectionState,
 	getStructuredListSelectionTransparentRanges,
 } from './projection.js';
@@ -76,23 +78,29 @@ function hasEndingAt(ranges: readonly SourceRange[], position: number): boolean 
 	return ranges[low]?.to === position;
 }
 
+function clampDeadEnd(position: number, deadEndFrom: number | null): number {
+	return deadEndFrom !== null && position > deadEndFrom ? deadEndFrom : position;
+}
+
 function mappedEndpoint(
 	rangeIndex: StructuredListRangeIndex,
 	transparentRanges: readonly SourceRange[],
 	position: number,
 	bias: -1 | 1,
 	gapBias: -1 | 1 = bias,
+	deadEndFrom: number | null = null,
 ): number {
 	const transparentRange = findStrictlyContaining(transparentRanges, position);
 	if (transparentRange) bias = gapBias;
-	const gapPosition = transparentRange
-		? bias < 0 ? transparentRange.from : transparentRange.to
-		: position;
+	const gapPosition = clampDeadEnd(
+		transparentRange ? bias < 0 ? transparentRange.from : transparentRange.to : position,
+		deadEndFrom,
+	);
 	const startBoundary = bias === 1
 		? findStartingAt(rangeIndex.protectedRanges, gapPosition)
 		: null;
-	if (startBoundary) return startBoundary.to;
-	return rangeIndex.mapEndpoint(gapPosition, bias);
+	if (startBoundary) return clampDeadEnd(startBoundary.to, deadEndFrom);
+	return clampDeadEnd(rangeIndex.mapEndpoint(gapPosition, bias), deadEndFrom);
 }
 
 function mappedCaretEndpoint(
@@ -100,17 +108,20 @@ function mappedCaretEndpoint(
 	transparentRanges: readonly SourceRange[],
 	position: number,
 	bias: -1 | 1,
+	deadEndFrom: number | null = null,
 ): number {
 	const gap = findStrictlyContaining(transparentRanges, position);
-	const gapPosition = gap ? bias < 0 ? gap.from : gap.to : position;
+	const gapPosition = clampDeadEnd(gap ? bias < 0 ? gap.from : gap.to : position, deadEndFrom);
 	const prefix = findHalfOpenContaining(rangeIndex.protectedRanges, gapPosition);
-	return prefix?.to ?? gapPosition;
+	return clampDeadEnd(prefix?.to ?? gapPosition, deadEndFrom);
 }
 
 function pointerEndpoint(
 	position: number,
 	transparentRanges: readonly SourceRange[],
+	deadEndFrom: number | null = null,
 ): { readonly assoc: -1 | 1; readonly position: number } | null {
+	if (deadEndFrom !== null && position > deadEndFrom) return { assoc: -1, position: deadEndFrom };
 	const range = findStrictlyContaining(transparentRanges, position);
 	if (!range) return null;
 	const leftDistance = position - range.from;
@@ -124,14 +135,18 @@ export function normalizeStructuredListSelectionEndpoint(
 	state: EditorState,
 	position: number,
 	bias: -1 | 1,
+	preserveEofAnchor = false,
 ): number {
 	const rangeIndex = getStructuredListProjectionState(state)?.rangeIndex;
+	const deadEndFrom = preserveEofAnchor && position === state.doc.length ? null : getStructuredListDeadEndFrom(state);
 	return rangeIndex
 		? mappedEndpoint(
 			rangeIndex,
 			getStructuredListSelectionTransparentRanges(state),
 			position,
 			bias,
+			bias,
+			deadEndFrom,
 		)
 		: position;
 }
@@ -148,6 +163,7 @@ export function normalizeStructuredListCaretEndpoint(
 			getStructuredListSelectionTransparentRanges(state),
 			position,
 			bias,
+			getStructuredListDeadEndFrom(state),
 		)
 		: position;
 }
@@ -186,11 +202,17 @@ function preservedRangeSelection(
 	)]);
 }
 
-function pointerCaretEndpoint(transaction: Transaction, index: StructuredListRangeIndex, transparent: readonly SourceRange[]) {
+function pointerCaretEndpoint(
+	transaction: Transaction,
+	index: StructuredListRangeIndex,
+	transparent: readonly SourceRange[],
+	deadEndFrom: number | null,
+) {
 	if (!transaction.isUserEvent('select.pointer')) return null;
 	const head = transaction.newSelection.main.head;
 	const prefix = findHalfOpenContaining(index.protectedRanges, head);
-	return pointerEndpoint(prefix?.to ?? head,transparent) ?? (prefix ? {position:prefix.to,assoc:1 as const} : null);
+	return pointerEndpoint(prefix?.to ?? head, transparent, deadEndFrom) ??
+		(prefix ? { position: prefix.to, assoc: 1 as const } : null);
 }
 
 function mappedCursorSelection(
@@ -198,11 +220,12 @@ function mappedCursorSelection(
 	range: SelectionRange,
 	rangeIndex: StructuredListRangeIndex,
 	transparentRanges: readonly SourceRange[],
+	deadEndFrom: number | null,
 ): EditorSelection {
-	const pointer = pointerCaretEndpoint(transaction,rangeIndex,transparentRanges);
+	const pointer = pointerCaretEndpoint(transaction, rangeIndex, transparentRanges, deadEndFrom);
 	const bias = pointer?.assoc ?? caretBias(transaction, range);
 	const requested = pointer?.position ?? range.head;
-	const position = mappedCaretEndpoint(rangeIndex, transparentRanges, requested, bias);
+	const position = mappedCaretEndpoint(rangeIndex, transparentRanges, requested, bias, deadEndFrom);
 	const visibleStart = hasEndingAt(rangeIndex.protectedRanges, position);
 	const assoc = visibleStart ? 1 : position === range.head ? range.assoc : bias;
 	return preservedCursorSelection(range, position, assoc);
@@ -220,28 +243,40 @@ function mappedSelection(transaction: Transaction): EditorSelection | null {
 	if (!projection) return null;
 	const rangeIndex = projection.rangeIndex;
 	const transparentRanges = getStructuredListSelectionTransparentRanges(transaction.state);
+	const deadEndFrom = getStructuredListDeadEndFrom(transaction.state);
 	const range = transaction.newSelection.main;
 	const { anchor, head } = range;
 	if (anchor === head) {
-		return mappedCursorSelection(transaction, range, rangeIndex, transparentRanges);
+		return mappedCursorSelection(transaction, range, rangeIndex, transparentRanges, deadEndFrom);
 	}
 	const sharedBoundary = sharedProtectedBoundary(rangeIndex, anchor, head);
 	if (sharedBoundary !== null) {
-		return preservedCursorSelection(range, sharedBoundary);
+		return preservedCursorSelection(range, clampDeadEnd(sharedBoundary, deadEndFrom));
 	}
 	const direction = anchor < head ? 1 : -1;
-	const mappedHead = mappedRangeHead(transaction, rangeIndex, transparentRanges, head, direction);
+	const anchorDeadEnd = anchor === transaction.newDoc.length ? null : deadEndFrom;
+	const mappedHead = mappedRangeHead(transaction, rangeIndex, transparentRanges, head, direction, deadEndFrom);
 	return preservedRangeSelection(
 		range,
-		mappedEndpoint(rangeIndex, transparentRanges, anchor, direction),
+		mappedEndpoint(rangeIndex, transparentRanges, anchor, direction, direction, anchorDeadEnd),
 		mappedHead,
 	);
 }
 
-function mappedRangeHead(transaction: Transaction, index: StructuredListRangeIndex, transparent: readonly SourceRange[], head: number, direction: -1 | 1): number {
+function mappedRangeHead(
+	transaction: Transaction,
+	index: StructuredListRangeIndex,
+	transparent: readonly SourceRange[],
+	head: number,
+	direction: -1 | 1,
+	deadEndFrom: number | null,
+): number {
 	const bias = direction === 1 ? -1 : 1;
-	return crossedPrefixHead(transaction, index, head) ?? mappedEndpoint(index, transparent, head, bias,
-		selectionHeadMovementBias(transaction) ?? bias);
+	const gapBias = transaction.annotation(paragraphNavigationAnnotation) === 'home'
+		? 1
+		: selectionHeadMovementBias(transaction) ?? bias;
+	return crossedPrefixHead(transaction, index, head) ??
+		mappedEndpoint(index, transparent, head, bias, gapBias, deadEndFrom);
 }
 
 function compositionActive(transaction: Transaction): boolean {
@@ -282,6 +317,7 @@ function passesPreStateListSelectionGuards(
 ): boolean {
 	if (!recognizedNormalSelectionTransaction(transaction)) return false;
 	if (!isLivePreview(transaction.startState)) return false;
+	if (willVirtualTailBeActive(transaction)) return false;
 	if (compositionActive(transaction) || geometryExcluded(transaction)) return false;
 	return !isPlainMidLineNonListSelection(transaction);
 }
@@ -291,7 +327,7 @@ function selectionFilter(
 	isLivePreview: (state: EditorState) => boolean,
 ) {
 	if (!passesPreStateListSelectionGuards(transaction, isLivePreview)) return transaction;
-	if (selectionModeExcluded(transaction)) return transaction;
+	if (selectionModeExcluded(transaction) || isVirtualEdgeActive(transaction.state)) return transaction;
 	const selection = mappedSelection(transaction);
 	return selection && !selection.eq(transaction.newSelection, true)
 		? [transaction, { selection, sequential: true }] : transaction;

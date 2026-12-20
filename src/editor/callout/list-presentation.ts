@@ -6,7 +6,7 @@ import { quoteContainerDelta, quoteContainers, type CalloutCard } from './presen
 import { getCalloutLineage, projectQuoteContent, quotePrefix } from './projection.js';
 import { containerBodyContext, sameContainerBody } from './source-context.js';
 import { discoverMath } from '../math/syntax.js';
-import { mapListBlankRuns } from '../structured-list/blank-runs.js';
+import { mapListBlankRuns, type ListBlankRun } from '../structured-list/blank-runs.js';
 
 interface ListContext {
 	readonly byCard: Map<CalloutCard, readonly ProjectionEntry[]>;
@@ -40,6 +40,17 @@ function shiftProjectionEntry(entry: ProjectionEntry, delta: number): Projection
 	};
 }
 
+function extendTerminalBlankRun(run: ListBlankRun, cardTo: number, docLength: number): ListBlankRun {
+	if (cardTo >= docLength || run.range.to !== cardTo || run.rows.at(-1)?.kind === 'editable') return run;
+	const nextTo = cardTo + 1;
+	return {
+		...run,
+		range: { from: run.range.from, to: nextTo },
+		transparentRanges: run.transparentRanges.map(gap =>
+			gap.from < gap.to && gap.to === cardTo ? { from: gap.from, to: nextTo } : gap),
+	};
+}
+
 function entriesForCard(state: EditorState, card: CalloutCard, context: ListContext): readonly ProjectionEntry[] {
 	const first = card.kind === 'callout' ? card.headerTo + 1 : card.from;
 	const content = projectQuoteContent(state, first, card.to, card.depth);
@@ -67,13 +78,26 @@ function entriesForCard(state: EditorState, card: CalloutCard, context: ListCont
 	if (!entries.length) return [];
 	const mapRange = (range: SourceRange): SourceRange => ({ from: content.toSource(range.from), to: content.toSource(range.to) });
 	const physicalRange = (range: SourceRange): SourceRange => ({ ...mapRange(range), from: state.doc.lineAt(content.toSource(range.from)).from });
+	const ownedLineStarts = new Set([
+		...entries.map(entry => state.doc.lineAt(content.toSource(entry.prefix.from)).from),
+		...entries.flatMap(entry => entry.ownedLines.map(line => state.doc.lineAt(content.toSource(line.range.from)).from)),
+	]);
+	const mapBlankEndpoint = (at: number): number => {
+		const sourceAt = content.toSource(at);
+		if (at < content.state.doc.length && content.state.doc.lineAt(at).from === at) {
+			const lineFrom = state.doc.lineAt(sourceAt).from;
+			if (ownedLineStarts.has(lineFrom)) return lineFrom;
+		}
+		return sourceAt;
+	};
 	// All cards in this state share one outer discovery and one line-boundary conversion.
 	const math = context.displayMath ??= discoverMath(state).filter(expression => expression.display)
 		.map(expression => ({ from: state.doc.lineAt(expression.from).from, to: expression.to }));
 	const mathLine = (from: number) => math.some(expression => expression.from <= from && from < expression.to);
 	return entries.map(entry => ({
 		...entry,
-		blankRuns: entry.blankRuns && mapListBlankRuns(entry.blankRuns,at=>content.toSource(at),at=>state.doc.lineAt(content.toSource(at)).from)
+		blankRuns: entry.blankRuns && mapListBlankRuns(entry.blankRuns,mapBlankEndpoint,at=>state.doc.lineAt(content.toSource(at)).from)
+			.map(run => extendTerminalBlankRun(run, card.to, state.doc.length))
 			.filter(run => !run.rows.some(row => mathLine(row.at))),
 		item: physicalRange(entry.item),
 		prefix: physicalRange(entry.prefix),

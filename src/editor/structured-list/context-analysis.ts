@@ -1,3 +1,4 @@
+import { bodyTabDelimiterOffset } from '../literal-tab.js';
 import { createdBodyOwnership, emptyBodies, type CreatedBodyOwnership } from '../runtime/empty-body-state.js';
 import { markdownText } from '../runtime/source-markdown.js';
 import type { EditorState, Text } from '@codemirror/state';
@@ -29,6 +30,7 @@ export interface SourceLine {
 	readonly mathLeaf: boolean;
 	readonly blockExitAnchor: boolean;
 	readonly createdEmptyBody: boolean;
+	readonly hasMaintainedDelimiter?: boolean;
 	readonly listExitGaps?: ListExitGaps;
 	readonly whitespaceKind: WhitespaceLineFact['kind'] | null;
 }
@@ -82,7 +84,9 @@ export const sourceRange = (from: number, to: number): SourceRange => ({ from, t
 /** The maintained delimiter belongs to formatting, but adds no indentation column. */
 export function ownedBodyStart(line: SourceLine): number {
 	const offset = line.indentText.length;
-	return line.from + offset + (line.text[offset] === '\u200b' ? 1 : 0);
+	const skipDelimiter = line.text[offset] === '\u200b' &&
+		(line.hasMaintainedDelimiter ?? offset + 1 < line.text.length);
+	return line.from + offset + (skipDelimiter ? 1 : 0);
 }
 
 export function snapshotFor(state: EditorState): SourceSnapshot {
@@ -222,6 +226,10 @@ function buildSourceLine(
 	const text = documentLine.text;
 	const body = bodies.get(documentLine.from);
 	const indentText = body ? body.prefix : /^[ \t]*/u.exec(text)![0];
+	const offset = indentText.length;
+	const hasMaintainedDelimiter = body !== undefined
+		? body.maintenanceFrom === documentLine.from + offset || bodyTabDelimiterOffset(text.slice(offset)) === 0
+		: text[offset] === '\u200b' && offset + 1 < text.length;
 	const nextFrom = number < state.doc.lines ? documentLine.to + 1 : documentLine.to;
 	return {
 		blockExitAnchor: exits.has(documentLine.to),
@@ -229,6 +237,7 @@ function buildSourceLine(
 		codeLeaf,
 		mathLeaf,
 		from: documentLine.from,
+		hasMaintainedDelimiter,
 		indentText,
 		newlineTo: nextFrom,
 		text,
