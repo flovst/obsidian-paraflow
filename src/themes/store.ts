@@ -88,7 +88,8 @@ export class ThemeStore {
 
 	async list(): Promise<{ themes: ThemeManifest[]; warnings: string[] }> {
 		await this.mkdir(this.root);
-		this.locations.clear();
+		// Readers of a package must see the previous complete index until this scan finishes.
+		const locations = new Map<string, { directory: string; packageRoot?: string }>();
 		const themes: ThemeManifest[] = []; const warnings: string[] = [];
 		for (const dir of (await this.storage.list(this.root)).folders) {
 			const id = dir.slice(dir.lastIndexOf('/') + 1);
@@ -105,18 +106,18 @@ export class ThemeStore {
 					}))
 					: [{ manifest: parseManifest(text, id), directory: dir, packageRoot: undefined }];
 				const ids = entries.map(entry => entry.manifest.id);
-				if (new Set(ids).size !== ids.length || ids.some(key => this.locations.has(key))) throw new Error('Duplicate theme id');
-				for (const entry of entries) this.locations.set(entry.manifest.id, entry);
-				try {
-					const loaded = await Promise.all(ids.map(key => this.read(key)));
-					themes.push(...loaded.map(theme => theme.manifest));
-				} catch (error) {
-					for (const key of ids) this.locations.delete(key);
-					throw error;
+				if (new Set(ids).size !== ids.length || ids.some(key => locations.has(key))) throw new Error('Duplicate theme id');
+				for (const entry of entries) {
+					if (!await this.storage.exists(`${entry.directory}/theme.css`)) throw new Error(`Missing stylesheet: ${entry.manifest.id}`);
+				}
+				for (const entry of entries) {
+					locations.set(entry.manifest.id, entry);
+					themes.push(entry.manifest);
 				}
 			}
 			catch (error) { warnings.push(`${id}: ${String(error)}`); }
 		}
+		this.locations = locations;
 		return { themes: themes.sort((a, b) => a.name.localeCompare(b.name)), warnings };
 	}
 
@@ -129,22 +130,28 @@ export class ThemeStore {
 		return { manifest, css, overrides };
 	}
 
-	async ensureBuiltin(manifest: ThemeManifest, css: string): Promise<void> {
+	async ensureBuiltin(manifest: ThemeManifest, css: string): Promise<boolean> {
 		validateSourceMetadata(manifest);
 		const dir = this.path(manifest.id);
 		const refreshed = { ...manifest };
-		if (await this.storage.exists(`${dir}/theme.json`)) {
-			const existing = parseManifest(await this.storage.read(`${dir}/theme.json`), manifest.id);
+		const previous = await this.storage.exists(`${dir}/theme.json`) ? await this.storage.read(`${dir}/theme.json`) : null;
+		if (previous !== null) {
+			const existing = parseManifest(previous, manifest.id);
 			for (const key of ['sourceApp', 'sourcePackage', 'packageId'] as const) {
 				if (Object.hasOwn(existing, key)) Object.assign(refreshed, { [key]: existing[key] });
 			}
 		}
-		await this.mkdir(dir);
-		await this.storage.write(`${dir}/theme.css`, css);
-		await this.storage.write(`${dir}/theme.json`, JSON.stringify(refreshed, null, 2));
+		if (previous === null) await this.mkdir(dir);
+		const json = JSON.stringify(refreshed, null, 2);
+		const cssChanged = !await this.storage.exists(`${dir}/theme.css`)
+			|| (await this.storage.read(`${dir}/theme.css`)).replaceAll('\r\n', '\n') !== css.replaceAll('\r\n', '\n');
+		if (cssChanged) await this.storage.write(`${dir}/theme.css`, css);
+		if (json !== previous) await this.storage.write(`${dir}/theme.json`, json);
 		if (!await this.storage.exists(`${dir}/overrides.css`)) {
 			await this.storage.write(`${dir}/overrides.css`, '/* Local content theme overrides. */\n');
+			return true;
 		}
+		return cssChanged || json !== previous;
 	}
 
 	async updateMetadata(id: string, patch: ThemeSourceMetadata): Promise<void> {

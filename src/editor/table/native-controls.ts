@@ -71,7 +71,7 @@ export class NativeTableControls {
    if(this.hidden()){controls?.destroy();controls=null;}
    else if(!controls&&widget.querySelector('table'))controls=new TableAddControls(widget,()=>widget.querySelector('table')!,axis=>{widget.querySelector<HTMLElement>(axis==='row'?'.table-row-btn':'.table-col-btn')!.click();},this.isActive);
    this.widgets.set(widget,controls);
-   const edge=this.edges.get(widget);if(edge)edge.position();else this.edges.set(widget,new TableEdgeControls(this.root,widget,this.isActive));
+   const edge=this.edges.get(widget);if(edge)edge.refresh();else this.edges.set(widget,new TableEdgeControls(this.root,widget,this.isActive));
   }
  }
  destroy():void {this.update(false);this.document.removeEventListener('pointerdown',this.outerPointerDown,true);}

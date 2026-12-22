@@ -11,7 +11,8 @@ export function planListIndentMaintenance(state: EditorState): readonly ListMain
 		if (!syntaxTreeAvailable(state, card.to)) continue;
 		const first = card.kind === 'callout' ? card.headerTo + 1 : card.from;
 		const content = projectQuoteContent(state, first, card.to, card.depth);
-		if (!content) continue;
+		// Outlined lists have one marker per row and no continuation indentation to repair.
+		if (!content || content.outline) continue;
 		for (const change of planListContinuationMaintenance(content.state)) {
 			changes.push({ from: content.toSource(change.from), insert: change.insert });
 		}

@@ -52,6 +52,15 @@ export function calloutHeadingBodyLines(state: EditorState): readonly HeadingBod
 		if (first > state.doc.lineAt(card.to).number) continue;
 		const projection = projectQuoteContent(state, state.doc.line(first).from, card.to, card.depth);
 		if (!projection) continue;
+		const outline = projection.outline;
+		if (outline) {
+			for (const at of outline.paragraphLines) {
+				const bodyFrom = projection.toSource(at);
+				const line = state.doc.lineAt(bodyFrom);
+				lines.set(line.from, { from: line.from, to: line.to, bodyFrom });
+			}
+			continue;
+		}
 		const blocks = [];
 		for (let node = syntaxTree(projection.state).topNode.firstChild; node; node = node.nextSibling) blocks.push(node);
 		for (const line of projection.lines) {

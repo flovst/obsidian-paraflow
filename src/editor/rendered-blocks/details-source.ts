@@ -1,45 +1,27 @@
 import type { ChangeDesc, Text } from '@codemirror/state';
-import type { Input } from '@lezer/common';
 import { parser } from '@lezer/markdown';
 import { metadataGrammar } from '../markdown-grammar.js';
-import { isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
+import { createTextInput, isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
 
 export interface DetailsContainer {
 	from: number; to: number; headerTo: number; bodyFrom: number; bodyTo: number;
 	closingFrom: number; titleFrom: number; titleTo: number; open: boolean;
 }
-const grammar = parser.configure(metadataGrammar);
+
+// Comment is the only inline node consulted by this block scanner.
+const grammar = parser.configure([metadataGrammar, {
+	parseInline: [{
+		name: 'DetailsPlainText', before: 'Escape',
+		parse(context, _next, position) {
+			return position === context.offset && !context.text.includes('<!--') ? context.end : -1;
+		},
+	}],
+}]);
 const EMPTY_DETAILS: readonly DetailsContainer[] = Object.freeze([]);
 // Raw and parser-masked string sources alternate for legacy string callers; Text callers use docDetails WeakMap.
 const sources = new Map<string, readonly DetailsContainer[]>();
 const docDetails = new WeakMap<Text, readonly DetailsContainer[]>();
 const detailsLineage = new WeakMap<Text, { readonly oldDoc: Text; readonly changes: ChangeDesc }>();
-
-class DocTextInput implements Input {
-	private cursorPos = 0;
-	private chunkText = '';
-	private readonly cursor;
-	readonly lineChunks = true;
-	constructor(private readonly doc: Text) {
-		this.cursor = doc.iter();
-	}
-	get length(): number {
-		return this.doc.length;
-	}
-	chunk(from: number): string {
-		if (from !== this.cursorPos) {
-			this.chunkText = this.cursor.next(from - this.cursorPos).value;
-			this.cursorPos = from + this.chunkText.length;
-			return this.chunkText;
-		}
-		this.chunkText = this.cursor.next().value;
-		this.cursorPos += this.chunkText.length;
-		return this.chunkText;
-	}
-	read(from: number, to: number): string {
-		return this.doc.sliceString(from, to);
-	}
-}
 
 const DETAILS_TAG_RE = /<\/?(?:details|summary)\b/iu;
 
@@ -159,24 +141,40 @@ function scanDocComments(doc: Text, opaque: { from: number; to: number }[]): voi
 	if (mode !== 'none') opaque.push({ from: openAt, to: doc.length });
 }
 
-function parseDetailsContainersFromDoc(doc: Text): readonly DetailsContainer[] {
-	const tree = grammar.parse(new DocTextInput(doc));
+function opaquePositionCursor(source: string | Text): (position: number) => boolean {
+	const opaque: { from: number; to: number }[] = [];
+	if (typeof source === 'string') {
+		for (const match of source.matchAll(/<!--[\s\S]*?(?:-->|$)|%%[\s\S]*?(?:%%|$)/gu)) {
+			opaque.push({ from: match.index, to: match.index + match[0].length });
+		}
+	} else scanDocComments(source, opaque);
 
-	const result: DetailsContainer[] = [], opaque: { from: number; to: number }[] = [];
-	scanDocComments(doc, opaque);
+	const tree = grammar.parse(typeof source === 'string' ? source : createTextInput(source));
 	tree.iterate({ enter(node) {
 		if (/^(?:FencedCode|CodeBlock|CommentBlock|Comment|CalloutNativeMetadata)$/u.test(node.name)) {
 			opaque.push({ from: node.from, to: node.to }); return false;
 		}
 		return undefined;
 	} });
-	const stack: { from: number; lineFrom: number; tagTo: number; open: boolean }[] = [];
+
+	// Line starts and tag offsets are visited in order. Nested spans can end before their parent.
+	opaque.sort((a, b) => a.from - b.from);
+	let index = 0;
+	return position => {
+		while (index < opaque.length && opaque[index]!.to <= position) index++;
+		return index < opaque.length && opaque[index]!.from <= position;
+	};
+}
+
+function parseDetailsContainers(source: string | Text): readonly DetailsContainer[] {
+	const isOpaque = opaquePositionCursor(source);
+	const result: DetailsContainer[] = [];
+	const stack: { lineFrom: number; tagTo: number; open: boolean }[] = [];
 	let offset = 0, fence: { marker: string; size: number } | null = null;
-	const lineIter = doc.iterLines();
-	while (!lineIter.next().done) {
-		const line = lineIter.value;
+	const lines = typeof source === 'string' ? source.split('\n') : source.iterLines();
+	for (const line of lines) {
 		const at = offset; offset += line.length + 1;
-		if (opaque.some(range => range.from <= at && at < range.to)) continue;
+		if (isOpaque(at)) continue;
 		const content = line.replace(/^(?:[ \t]*>[ \t]?)+/u, '').trimStart();
 		const code = /^(`{3,}|~{3,})(.*)$/u.exec(content);
 		if (code) {
@@ -187,25 +185,25 @@ function parseDetailsContainersFromDoc(doc: Text): readonly DetailsContainer[] {
 		if (fence || !line.includes('<')) continue;
 		for (const token of line.matchAll(/<\/?details\b(?:"[^"]*"|'[^']*'|[^'">])*>/giu)) {
 			const from = at + token.index, to = from + token[0].length;
-			if (opaque.some(range => range.from <= from && from < range.to)) continue;
+			if (isOpaque(from)) continue;
 			if (token[0].startsWith('</')) {
 				if (!/^(?:[ \t]|>)*$/u.test(line.slice(0, token.index)) || line.slice(token.index + token[0].length).trim()) continue;
 				const opening = stack.pop();
 				if (!opening) continue;
-				const headerSlice = doc.sliceString(opening.tagTo, from);
+				const headerSlice = typeof source === 'string' ? source.slice(opening.tagTo, from) : source.sliceString(opening.tagTo, from);
 				const summary = /^(?:[ \t\r\n]|>)*<summary\b[^>]*>([\s\S]*?)<\/summary[ \t]*>/iu.exec(headerSlice);
 				if (!summary) continue;
 				const summaryTag = /<summary\b[^>]*>/iu.exec(summary[0])!;
 				const titleOffset = summaryTag.index + summaryTag[0].length;
 				const headerTo = opening.tagTo + summary[0].length;
-				const headerEndLine = doc.lineAt(headerTo);
-				if (doc.sliceString(headerTo, headerEndLine.to).trim()) continue;
+				const endOfLine = headerSlice.indexOf('\n', summary[0].length);
+				if (endOfLine < 0 || headerSlice.slice(summary[0].length, endOfLine).trim()) continue;
 				result.push({
 					from: opening.lineFrom, to, headerTo, bodyFrom: headerTo + 1, bodyTo: at,
 					closingFrom: at, titleFrom: opening.tagTo + titleOffset, titleTo: opening.tagTo + summary[0].lastIndexOf('</'), open: opening.open,
 				});
 			} else if (/^(?:[ \t]|>)*$/u.test(line.slice(0, token.index))) {
-				stack.push({ from, lineFrom: at, tagTo: to, open: /\sopen(?:\s|=|>)/iu.test(token[0]) });
+				stack.push({ lineFrom: at, tagTo: to, open: /\sopen(?:\s|=|>)/iu.test(token[0]) });
 			}
 		}
 	}
@@ -232,7 +230,7 @@ export function detailsContainersInDoc(doc: Text): readonly DetailsContainer[] {
 		docDetails.set(doc, EMPTY_DETAILS);
 		return EMPTY_DETAILS;
 	}
-	const result = parseDetailsContainersFromDoc(doc);
+	const result = parseDetailsContainers(doc);
 	docDetails.set(doc, result);
 	return result;
 }
@@ -276,50 +274,7 @@ export function detailsContainers(source: string): readonly DetailsContainer[] {
 		sources.delete(source); sources.set(source, cached);
 		return cached;
 	}
-	const result: DetailsContainer[] = [], opaque: { from: number; to: number }[] = [];
-	for (const match of source.matchAll(/<!--[\s\S]*?(?:-->|$)|%%[\s\S]*?(?:%%|$)/gu)) opaque.push({ from: match.index, to: match.index + match[0].length });
-	grammar.parse(source).iterate({ enter(node) {
-		if (/^(?:FencedCode|CodeBlock|CommentBlock|Comment|CalloutNativeMetadata)$/u.test(node.name)) {
-			opaque.push({ from: node.from, to: node.to }); return false;
-		}
-		return undefined;
-	} });
-	const stack: { from: number; tagTo: number; open: boolean }[] = [];
-	let offset = 0, fence: { marker: string; size: number } | null = null;
-	for (const line of source.split('\n')) {
-		const at = offset; offset += line.length + 1;
-		if (opaque.some(range => range.from <= at && at < range.to)) continue;
-		const content = line.replace(/^(?:[ \t]*>[ \t]?)+/u, '').trimStart();
-		const code = /^(`{3,}|~{3,})(.*)$/u.exec(content);
-		if (code) {
-			if (!fence) fence = { marker: code[1]![0]!, size: code[1]!.length };
-			else if (code[1]![0] === fence.marker && code[1]!.length >= fence.size && !code[2]!.trim()) fence = null;
-			continue;
-		}
-		if (fence) continue;
-		for (const token of line.matchAll(/<\/?details\b(?:"[^"]*"|'[^']*'|[^'">])*>/giu)) {
-			const from = at + token.index, to = from + token[0].length;
-			if (opaque.some(range => range.from <= from && from < range.to)) continue;
-			if (token[0].startsWith('</')) {
-				if (!/^(?:[ \t]|>)*$/u.test(line.slice(0, token.index)) || line.slice(token.index + token[0].length).trim()) continue;
-				const opening = stack.pop();
-				if (!opening) continue;
-				const summary = /^(?:[ \t\r\n]|>)*<summary\b[^>]*>([\s\S]*?)<\/summary[ \t]*>/iu.exec(source.slice(opening.tagTo, from));
-				if (!summary) continue;
-				const summaryTag = /<summary\b[^>]*>/iu.exec(summary[0])!;
-				const titleOffset = summaryTag.index + summaryTag[0].length;
-				const headerTo = opening.tagTo + summary[0].length, endLine = source.indexOf('\n', headerTo);
-				if (source.slice(headerTo, endLine < 0 ? source.length : endLine).trim()) continue;
-				const lineFrom = source.lastIndexOf('\n', opening.from - 1) + 1;
-				const closingFrom = source.lastIndexOf('\n', from - 1) + 1;
-				result.push({ from: lineFrom, to, headerTo, bodyFrom: headerTo + 1, bodyTo: closingFrom,
-					closingFrom, titleFrom: opening.tagTo + titleOffset, titleTo: opening.tagTo + summary[0].lastIndexOf('</'), open: opening.open });
-			} else if (/^(?:[ \t]|>)*$/u.test(source.slice(at, from))) {
-				stack.push({ from, tagTo: to, open: /\sopen(?:\s|=|>)/iu.test(token[0]) });
-			}
-		}
-	}
-	result.sort((a, b) => a.from - b.from || b.to - a.to);
+	const result = parseDetailsContainers(source);
 	sources.set(source, result);
 	if (sources.size > 4) sources.delete(sources.keys().next().value!);
 	return result;

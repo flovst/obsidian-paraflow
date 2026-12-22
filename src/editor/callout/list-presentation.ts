@@ -17,6 +17,15 @@ const cache = new WeakMap<EditorState, ListContext>();
 const sourceEntriesCache = new WeakMap<Text, { bodyCtx: ReturnType<typeof containerBodyContext>; allEntries: readonly ProjectionEntry[] }>();
 const virtualEntriesCache = new WeakMap<EditorState, { nestedKey: string; entries: readonly ProjectionEntry[] }>();
 
+export function bodyListEntries(state: EditorState, excluded?: ReadonlySet<number>): readonly ProjectionEntry[] {
+	const nestedKey = excluded ? [...excluded].join(',') : '';
+	const cached = virtualEntriesCache.get(state);
+	if (cached?.nestedKey === nestedKey) return cached.entries;
+	const entries = projectionEntries(state, undefined, excluded ? lineFrom => !excluded.has(lineFrom) : undefined);
+	virtualEntriesCache.set(state, { nestedKey, entries });
+	return entries;
+}
+
 function shiftRange(range: SourceRange, delta: number): SourceRange {
 	return delta === 0 ? range : { from: range.from + delta, to: range.to + delta };
 }
@@ -55,26 +64,16 @@ function entriesForCard(state: EditorState, card: CalloutCard, context: ListCont
 	const first = card.kind === 'callout' ? card.headerTo + 1 : card.from;
 	const content = projectQuoteContent(state, first, card.to, card.depth);
 	if (!content) return [];
-	let nestedLines: Set<number> | null = null;
-	let nestedKey = '';
-	for (const line of content.lines) {
-		if (quotePrefix(state.doc.lineAt(line.from).text, card.depth + 1) !== null) {
-			(nestedLines ??= new Set()).add(line.virtualFrom);
-			nestedKey += `${line.virtualFrom},`;
+	let entries = content.outline?.entries;
+	if (!entries) {
+		let nestedLines: Set<number> | undefined;
+		for (const line of content.lines) {
+			if (quotePrefix(state.doc.lineAt(line.from).text, card.depth + 1) !== null) {
+				(nestedLines ??= new Set()).add(line.virtualFrom);
+			}
 		}
+		entries = bodyListEntries(content.state, nestedLines);
 	}
-	let virtualCached = virtualEntriesCache.get(content.state);
-	if (!virtualCached || virtualCached.nestedKey !== nestedKey) {
-		const excluded = nestedLines;
-		const entries = projectionEntries(
-			content.state,
-			undefined,
-			excluded ? (lineFrom => !excluded.has(lineFrom)) : undefined,
-		);
-		virtualCached = { nestedKey, entries };
-		virtualEntriesCache.set(content.state, virtualCached);
-	}
-	const entries = virtualCached.entries;
 	if (!entries.length) return [];
 	const mapRange = (range: SourceRange): SourceRange => ({ from: content.toSource(range.from), to: content.toSource(range.to) });
 	const physicalRange = (range: SourceRange): SourceRange => ({ ...mapRange(range), from: state.doc.lineAt(content.toSource(range.from)).from });

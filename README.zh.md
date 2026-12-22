@@ -1,11 +1,10 @@
 # ParaFlow
 
-[English](README.md) | 中文
+[English](README.md) | 中文 · [使用指南](docs/README.zh.md)
 
-ParaFlow 是一个尝试将 Typora 中的部分功能/体验迁移到 Obsidian 中的插件，比如段落控制、list 编辑、公式编辑等。
+ParaFlow 为 Obsidian 带来类似 Typora 的段落排版、列表编辑和公式编辑体验。
 
-> 我太喜欢 Typora 那种无干扰的体验了，但 Obsidian 的 wiki link 也很香，所以我想实现一个”内置 typora 的 obsidian“。
->
+> 我太喜欢 Typora 那种无干扰的体验了，但 Obsidian 的 wiki link 也很香，所以我想实现一个“内置 Typora 的 Obsidian”。
 
 ## 主要功能
 
@@ -70,9 +69,9 @@ https://github.com/user-attachments/assets/6ba2c5a7-daff-4623-bcb0-692d9bbbee16
 + 标题、行内格式、脚注、图片等显示优化
 + [管理内容主题](docs/features/zh-CN/themes.zh.md)：搜索、主题包分组和导入导出，GitHub、Pixyll、Whitey 和 Newsprint 支持深浅配色，Night 保持深色。
 + 单击编辑链接，Ctrl/Cmd单击打开并聚焦新标签。
-+ 每个功能都可以在设置中单独开关（至少在预期中是），但目前可能仍然存在问题
++ 在 **设置 → ParaFlow** 中调整编辑功能和外观。
 
-Release 中提供了已安装 ParaFlow 的 [showcase](../../releases/tag/0.1.6) 库，可以直接试试。
+可以通过[示例库](#体验示例库)直接试用 ParaFlow。
 
 ## 更多主题
 
@@ -80,13 +79,13 @@ Release 中提供了已安装 ParaFlow 的 [showcase](../../releases/tag/0.1.6) 
 
 ## 安装
 
-#### 体验 showcase 库
+#### 体验示例库
 
-从 [Release](../../releases/tag/0.1.6) 下载 `showcase-paraflow-0.1.6.zip`，解压后在 Obsidian 中将 `showcase-paraflow` 文件夹作为笔记库打开，其中包含对应版本的 ParaFlow、示例笔记和预设配置。
+从[最新发布页](https://github.com/flovst/obsidian-paraflow/releases/latest)下载 `showcase-paraflow-<版本号>.zip`，解压后在 Obsidian 中将 `showcase-paraflow` 文件夹作为笔记库打开。库中包含对应版本的 ParaFlow、示例笔记和预设配置。
 
 #### 手动安装
 
-直接从最新 release 下载 `main.js` 、 `manifest.json`、`styles.css` 三个文件放入 Obsidian Vault 的 `.obsidian/plugins/paraflow/` 目录，然后在 Obsidian 的社区插件设置中启用 ParaFlow。
+从[最新发布页](https://github.com/flovst/obsidian-paraflow/releases/latest)下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`，放入笔记库的 `.obsidian/plugins/paraflow/` 目录，然后在社区插件设置中启用 ParaFlow。升级时只需替换这三个文件并重载插件，保留原有设置和主题目录。
 
 <details>
 <summary>从源码构建</summary>
@@ -106,8 +105,8 @@ npm run build
 
 #### 已知问题
 
-+ 目前主要在 Windows 上进行开发，MacOS / Linux 以及移动端暂时不保证支持（
-+ 目前在较长的文档中可能存在性能问题
++ 目前主要在 Windows 上进行开发，macOS、Linux 以及移动端暂时不保证支持
++ 编辑较长文档时可能出现延迟。
 
 ## 开发与贡献
 

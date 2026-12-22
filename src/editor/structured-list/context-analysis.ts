@@ -130,36 +130,37 @@ function isNonCodeStandardLeaf(name: string): boolean {
 	return name === 'Paragraph' || name === 'Table' || name === 'HTMLBlock' || name.startsWith('ATXHeading');
 }
 
+// Match Lezer's inclusive iterate({ from, to }) bounds, even for empty lines.
+// Projection windows are sorted and disjoint after mergeLineWindows.
+function overlapsWindow(windows: readonly LineWindow[], startLine: number, endLine: number): boolean {
+	let low = 0, high = windows.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (windows[mid]!.endLine < startLine) low = mid + 1;
+		else high = mid;
+	}
+	return low < windows.length && windows[low]!.startLine <= endLine;
+}
+
+function isHostCodeCandidate(name: string): boolean {
+	return name === 'FencedCode' || name === 'CodeBlock' ||
+		(name.includes('-') && (name.includes('code') || name.includes('footnote')));
+}
+
+function sourceWindowHasCode(state: EditorState, from: number, to: number): boolean {
+	// Seek directly into this window. childAfter is exclusive, so include
+	// blocks that end exactly at its start as Tree.iterate({ from, to }) does.
+	const cursor = sourceListTree(state).cursor();
+	while (cursor.from <= to) {
+		if (cursor.name === 'FencedCode' || cursor.name === 'CodeBlock') return true;
+		if (!isNonCodeStandardLeaf(cursor.name) && cursor.childAfter(from - 1)) continue;
+		if (!cursor.next(false)) break;
+	}
+	return false;
+}
+
 function windowHasCodeCandidate(state: EditorState, win: LineWindow): boolean {
-	const from = state.doc.line(win.startLine).from;
-	const to = state.doc.line(win.endLine).to;
-	let found = false;
-	sourceListTree(state).iterate({
-		from,
-		to,
-		enter(node) {
-			if (node.name === 'FencedCode' || node.name === 'CodeBlock') {
-				found = true;
-				return false;
-			}
-			return undefined;
-		},
-	});
-	if (found) return true;
-	syntaxTree(state).iterate({
-		from,
-		to,
-		enter(node) {
-			const name = node.name;
-			if (name === 'FencedCode' || name === 'CodeBlock' ||
-				(name.includes('-') && (name.includes('code') || name.includes('footnote')))) {
-				found = true;
-				return false;
-			}
-			return isNonCodeStandardLeaf(name) ? false : undefined;
-		},
-	});
-	if (found) return true;
+	if (sourceWindowHasCode(state, state.doc.line(win.startLine).from, state.doc.line(win.endLine).to)) return true;
 	for (let n = win.startLine; n <= win.endLine; n++) {
 		const text = state.doc.line(n).text;
 		if (/(?:^|[ \t>])(?:`{3,}|~{3,})/u.test(text) || /^(?: {8}|\t\t| {4}\t|\t {4})/u.test(text)) return true;
@@ -187,20 +188,29 @@ function collectWindowCodeAndMath(
 ) {
 	const allMath = discoverMath(state);
 	const math = allMath.filter(expression => expression.display && expression.to >= minFrom && expression.from <= maxTo);
-	const code: SourceRange[] = windowsMayOverlapCodeBlock(state, windows, allMath, maxTo)
-		? discoverCodeBlocks(state).filter(block => block.to >= minFrom && block.from <= maxTo)
-		: [];
+	const fences: SourceRange[] = [];
+	let hostCandidate = false;
+	// Collect every host fence in the envelope, but only request full code
+	// discovery for host candidates that intersect an actual list window.
 	syntaxTree(state).iterate({
 		from: minFrom,
 		to: maxTo,
 		enter(node) {
-			if (node.name === 'FencedCode') {
-				code.push({ from: state.doc.lineAt(node.from).from, to: node.to });
+			const name = node.name;
+			if (!hostCandidate && windows && isHostCodeCandidate(name)) {
+				hostCandidate = overlapsWindow(windows, state.doc.lineAt(node.from).number, state.doc.lineAt(node.to).number);
+			}
+			if (name === 'FencedCode') {
+				fences.push({ from: state.doc.lineAt(node.from).from, to: node.to });
 				return false;
 			}
-			return isNonCodeStandardLeaf(node.name) ? false : undefined;
+			return isNonCodeStandardLeaf(name) ? false : undefined;
 		},
 	});
+	const code: SourceRange[] = hostCandidate || windowsMayOverlapCodeBlock(state, windows, allMath, maxTo)
+		? discoverCodeBlocks(state).filter(block => block.to >= minFrom && block.from <= maxTo)
+		: [];
+	for (const fence of fences) code.push(fence);
 	code.sort((left, right) => left.from - right.from);
 	math.sort((left, right) => left.from - right.from);
 	return { code, math };
@@ -388,7 +398,7 @@ function containmentIndexes(items: readonly ListItemSyntax[], lines: readonly So
 	return { parents, owners, depths };
 }
 
-function blockFor(syntax: ListItemSyntax, line: SourceLine): ListBlockRef {
+export function blockFor(syntax: ListItemSyntax, line: Pick<SourceLine, 'from' | 'to' | 'text'>): ListBlockRef {
 	const prefixTo = syntax.prefix.taskToken?.to ?? syntax.prefix.outerMarker.to;
 	return {
 		content: sourceRange(syntax.prefix.full.to, line.to),

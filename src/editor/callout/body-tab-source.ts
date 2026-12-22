@@ -29,9 +29,12 @@ export function quotedTabStarts(source:string):{paragraphs:readonly number[];blo
   if(node.name==='HTMLBlock'){
    const from=source.lastIndexOf('\n',node.from-1)+1;
    const line=source.slice(from,source.indexOf('\n',from)<0?source.length:source.indexOf('\n',from));
-   const prefix=quotePrefix(line,depth)!;
-   const whitespace=/^[ \t]*/u.exec(line.slice(prefix.length))![0];
-   if(whitespace.includes('\t'))blocks.add(from+prefix.length+whitespace.indexOf('\t'));
+   // A list marker can interrupt the opening quote prefix. Still inspect rows after the HTML.
+   const prefix=quotePrefix(line,depth);
+   if(prefix!==null){
+    const whitespace=/^[ \t]*/u.exec(line.slice(prefix.length))![0];
+    if(whitespace.includes('\t'))blocks.add(from+prefix.length+whitespace.indexOf('\t'));
+   }
    const extent=htmlBlockExtents(source).get(node.from);
    if(extent&&extent.to<node.to){
     const next=source.indexOf('\n',extent.to);

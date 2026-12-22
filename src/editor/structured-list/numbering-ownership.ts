@@ -47,9 +47,10 @@ function changeCouldIntroduceOrderedList(transaction: Transaction): boolean {
 	return possible || (delimiterTouched && docMayContainOrderedMarker(transaction.newDoc));
 }
 
-function captureNumbers(transaction: Transaction): readonly ExpectedNumber[] {
-	const previous = getStructuredListNumberedPrefixes(transaction.startState);
-	if (previous.length === 0 && !changeCouldIntroduceOrderedList(transaction)) return [];
+function captureNumbers(
+	transaction: Transaction,
+	previous: ReturnType<typeof getStructuredListNumberedPrefixes>,
+): readonly ExpectedNumber[] {
 	if (previous.length > 0 && !docMayContainOrderedMarker(transaction.newDoc)) return [];
 	const stable = preservesNumberedOwnership(transaction, previous);
 	const prefixes = stable ? previous.map(prefix => ({
@@ -208,14 +209,25 @@ export function createNumberingOwnership(isActive: (state: EditorState) => boole
 	return [
 		Prec.lowest(EditorState.transactionFilter.of(transaction => {
 			if (!transaction.docChanged || !isActive(transaction.startState)) return transaction;
-			const numbers = captureNumbers(transaction);
-			return numbers.length ? [transaction, { effects: numberingIntent.of(numbers), sequential: true }] : transaction;
+			const previous = getStructuredListNumberedPrefixes(transaction.startState);
+			if (!previous.length && !changeCouldIntroduceOrderedList(transaction)) return transaction;
+			// Reading transaction.state here would build every projection before CM
+			// merges the intent, even when the host leaves the document untouched.
+			const intent = numberingIntent.of(filtered => {
+				// A filter can return a single replacement spec with the original
+				// effects. CM skips effect mapping in that case.
+				if (filtered && (filtered.changes === transaction.changes || filtered.newDoc.eq(transaction.newDoc))) return [];
+				return captureNumbers(transaction, previous);
+			});
+			return [transaction, { effects: intent, sequential: true }];
 		})),
 		// Filters execute in reverse precedence. Effects map through every intervening edit.
 		Prec.highest(EditorState.transactionFilter.of(transaction => {
 			const intent = transaction.effects.find(effect => effect.is(numberingIntent));
 			if (!intent) return transaction;
-			const changes = restoreNumbers(transaction, intent.value);
+			const numbers = typeof intent.value === 'function' ? intent.value(transaction) : intent.value;
+			if (!numbers.length) return transaction;
+			const changes = restoreNumbers(transaction, numbers);
 			return changes.length ? [transaction, { changes, sequential: true }] : transaction;
 		})),
 	];

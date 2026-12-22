@@ -473,7 +473,7 @@ function classifySyntaxInvalidation(
 		: { kind: 'rebuild-ranges', ranges: mergeRanges(ranges) };
 }
 
-function entryForContext(
+export function entryForContext(
 	context: ReturnType<typeof buildProjectionContexts>[number],
 ): ProjectionEntry {
 	const marker = markerForProjection(context, prefixPolicy);

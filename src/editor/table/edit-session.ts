@@ -266,8 +266,9 @@ export function findEditableTableSources(state:EditorState):TableSource[] {
 	if(hasQuoteChar){
 		for(const card of quoteContainers(state)){
 			const body=projectQuoteContent(state,card.kind==='callout'?card.headerTo+1:card.from,card.to,card.depth);if(!body)continue;
+			// Check the mapped text before asking for the body's editing state.
+			if (!body.lines.some(line => line.text.includes('|') || line.text.includes('<'))) continue;
 			const bodyText = markdownText(body.state.doc);
-			if (!bodyText.includes('|') && !bodyText.includes('<')) continue;
 			const projectedTree = syntaxTree(body.state);
 			const projectedTables = [
 				...findTableSources(bodyText, projectedTree),

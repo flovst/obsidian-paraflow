@@ -318,6 +318,7 @@ export class ThemeLibraryView extends ItemView {
 	private library: ReturnType<typeof renderThemeLibrary> | undefined;
 	constructor(leaf: WorkspaceLeaf, private readonly plugin: ParaFlowPlugin) { super(leaf); this.navigation = false; }
 	getViewType(): string { return THEME_LIBRARY_VIEW_TYPE; }
+	refreshThemes(): void { this.library?.refresh(); }
 	getDisplayText(): string { return t('themeLibrary'); }
 	getIcon(): string { return 'palette'; }
 	getState(): Record<string, unknown> { return { ...(this.library?.getState() ?? this.state) }; }

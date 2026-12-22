@@ -1,4 +1,6 @@
-import { sourceGfmTree } from '../runtime/source-markdown.js';
+import type { Text } from '@codemirror/state';
+import { markdownText, sourceGfmTree } from '../runtime/source-markdown.js';
+import { detailsGfmTree } from '../structured-list/details-gfm.js';
 import { createRangeQuery } from './range-query.js';
 import { detailsMarkdownSource } from '../rendered-blocks/details-source.js';
 
@@ -28,12 +30,18 @@ function runEnd(source: string, from: number): number {
 }
 
 /** Dollar grammar is owned here, independently of any host math parser. */
-export function scanMathRanges(source: string): MathRangeIndex {
+export function scanMathRanges(raw: string | Text): MathRangeIndex {
+	const source = typeof raw === 'string' ? raw : markdownText(raw);
 	const opaque: MathRange[] = [], containers: MathRange[] = [];
 	let opaqueQuery = createRangeQuery(opaque), containerQuery = createRangeQuery(containers);
 	function contexts(input: string): void {
 		opaque.length = containers.length = 0;
-		sourceGfmTree(detailsMarkdownSource(input)).iterate({ enter(node) {
+		// Only unmodified document text shares the list parser's details masks.
+		// Draft and formula masks must still be parsed against their own input.
+		const tree = typeof raw !== 'string' && input === source
+			? detailsGfmTree(raw)
+			: sourceGfmTree(detailsMarkdownSource(input));
+		tree.iterate({ enter(node) {
 			// Lezer also parses a one-token footnote body as a reference URL.
 			// Keep those bodies visible while excluding Markdown link destinations
 			// from both the document sequence and double-dollar placeholder order.

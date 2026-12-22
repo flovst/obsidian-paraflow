@@ -4,7 +4,7 @@ import { scanMathRanges, type MathExpression, type MathRange, type MathRangeInde
 import { codeDraft } from '../code-blocks/draft-state.js';
 import { codeDraftMask, maskCodeSource } from '../code-blocks/parser-source.js';
 import { createRangeQuery } from './range-query.js';
-import { DOC_TOKEN_DOLLAR, docTokenMask, isSingleLineBlockStructureStable, markdownText } from '../runtime/source-markdown.js';
+import { DOC_TOKEN_DOLLAR, docTokenMask, isSingleLineBlockStructureStable } from '../runtime/source-markdown.js';
 export type { MathExpression } from './range-scanner.js';
 
 const EMPTY_EXPRESSIONS: readonly MathExpression[] = [];
@@ -219,10 +219,20 @@ function createZeroDollarIndex(doc: Text): MathRangeIndex {
 		expressions: EMPTY_EXPRESSIONS,
 		candidates: EMPTY_RANGES,
 		get opaque() {
-			opaqueCache ??= scanMathRanges(markdownText(doc)).opaque;
+			opaqueCache ??= scanMathRanges(doc).opaque;
 			return opaqueCache;
 		},
 	};
+}
+
+/** A projected body needs its math grammar before its EditorState exists. */
+export function sourceMathRangeIndex(doc: Text): MathRangeIndex {
+	const cached = indices.get(doc);
+	if (cached && cached.from === undefined) return cached.index;
+	const hasDollars = (docTokenMask(doc) & DOC_TOKEN_DOLLAR) !== 0;
+	const index = hasDollars ? scanMathRanges(doc) : createZeroDollarIndex(doc);
+	indices.set(doc, { from: undefined, to: undefined, index, hasDollars });
+	return index;
 }
 
 export function mathRangeIndex(state: EditorState): MathRangeIndex {
@@ -234,16 +244,12 @@ export function mathRangeIndex(state: EditorState): MathRangeIndex {
 			indices.set(state.doc, { from: undefined, to: undefined, index: edit.index, hasDollars: true });
 			return edit.index;
 		}
-		if ((docTokenMask(state.doc) & DOC_TOKEN_DOLLAR) === 0) {
-			const index = createZeroDollarIndex(state.doc);
-			indices.set(state.doc, { from: undefined, to: undefined, index, hasDollars: false });
-			return index;
-		}
+		return sourceMathRangeIndex(state.doc);
 	}
-	const source = draft ? state.sliceDoc() : markdownText(state.doc);
-	const masked = draft ? maskCodeSource(source, codeDraftMask(source, draft)) : source;
-	const index = scanMathRanges(masked);
-	indices.set(state.doc, { from: draft?.from, to: draft?.to, index, hasDollars: masked.includes('$') });
+	const source = state.sliceDoc();
+	const input = maskCodeSource(source, codeDraftMask(source, draft));
+	const index = scanMathRanges(input);
+	indices.set(state.doc, { from: draft.from, to: draft.to, index, hasDollars: input.includes('$') });
 	return index;
 }
 

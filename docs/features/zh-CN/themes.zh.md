@@ -6,7 +6,7 @@
 
 ParaFlow 内置 11 套主题，来自 ParaFlow Classic、Typora 和 VNote，可在设置或主题管理中选择。
 
-设置页面提供了测试用的Typora主题导入。源码中的 [paraflow-theme Skill](../../../skills/public/paraflow-theme/SKILL.md)可辅助agent检查和适配Typora、MarkText、VNote、Zettlr、Joplin及其它CSS来源的主题。
+设置页面提供实验性的 Typora 主题导入。源码中的 [paraflow-theme Skill](../../../skills/public/paraflow-theme/SKILL.md) 可辅助检查和适配 Typora、MarkText、VNote、Zettlr、Joplin 及其它来源的 CSS 主题。
 
 主题选择框左侧的刷新图标会重新扫描已安装主题，并重读当前主题文件。“管理主题”在桌面打开独立窗口，移动端打开工作区标签页。列表支持搜索，以及配色方案、主题包、来源和安装类型过滤；缺少来源信息显示“-”。
 
@@ -28,11 +28,13 @@ ParaFlow 内置 11 套主题，来自 ParaFlow Classic、Typora 和 VNote，可�
 
 导入目录默认按主题名称生成，例如 `typora-github`。导入主要处理本地 CSS 和资源，不会下载远程资源。
 
-插件升级会更新未修改的随附主题文件，并保留 `overrides.css` 中的个人追加样式及直接修改的基础样式。其它主题可[下载已适配的 ZIP](../../../themes/README.zh.md)后导入；已有 ID 会追加数字后缀。也可以将完整主题或主题包目录复制到 `<vault>/.obsidian/plugins/paraflow/themes/`，保留清单、子主题与共享资源，然后刷新主题列表。
+其它主题可[下载已适配的 ZIP](../../../themes/README.zh.md)后导入。已有 ID 会追加数字后缀。也可以将完整主题或主题包目录复制到 `<vault>/.obsidian/plugins/paraflow/themes/`，保留清单、子主题与共享资源，然后刷新主题列表。
 
 转换报告用于定位具体规则和资源问题。没有可转换的正文规则、缺少必需的 CSS 导入文件或存在无效路径等情况会阻止保存；缺少可选字体或图片会在报告中说明。
 
-#### 调整主题文件
+### 调整主题文件
+
+将个人样式写入 `overrides.css`。ParaFlow Classic 在启动时会恢复内置的 `theme.css`，并保留 `overrides.css`。随附的 Typora 和 VNote 主题升级时会更新未修改的文件，保留个人追加样式和自行修改的基础样式。
 
 通过“打开主题文件夹”找到当前主题。通常位于笔记库插件目录下的 `paraflow/themes/<theme-id>/` 或 `paraflow/themes/<package-id>/<theme-id>/`：
 

@@ -76,9 +76,10 @@ function decodeBase64(base64: string): Uint8Array {
 	return bytes;
 }
 
-export async function installBundledThemes(store: ThemeStore): Promise<void> {
+export async function installBundledThemes(store: ThemeStore) {
 	const listing = await store.list();
-	await store.ensureBuiltin(classicManifest, classicCss());
+	const changed = new Set<string>();
+	if (await store.ensureBuiltin(classicManifest, classicCss())) changed.add(classicManifest.id);
 	const installed = new Set(['builtin-classic', ...listing.themes.map(theme => theme.id)]);
 	const bundles = __PARAFLOW_BUNDLED_THEMES__;
 	let archiveSource = bundles[0]?.archive;
@@ -136,14 +137,18 @@ export async function installBundledThemes(store: ThemeStore): Promise<void> {
 			for (const [path, bytes] of files) if (!path.includes('/') && /notice|license/iu.test(path)) sources.set(path, bytes);
 			await store.install({ ...theme, sources }, decodeText(files.get('overrides.css')));
 		}
-		for (const theme of missing) installed.add(theme.id);
-		await store.list();
+		for (const theme of missing) {
+			installed.add(theme.id);
+			changed.add(theme.id);
+		}
 		const packaged = 'type' in bundle.manifest && bundle.manifest.type === 'package' ? readThemePackage(files).themes : [readPackagedTheme(files)];
 		for (const [index, theme] of packaged.entries()) {
 			if (states.get(theme.manifest.id)?.revision === revision) continue;
 			const prefix = 'type' in bundle.manifest && bundle.manifest.type === 'package' ? bundle.manifest.themes[index]! + '/' : '';
 			const overrides = decodeText(files.get(prefix + 'overrides.css'));
 			await updateBundledTheme(store, theme, prefix ? resolveThemeUrls(overrides, String, true) : overrides, revision, states.get(theme.manifest.id) ?? null);
+			changed.add(theme.manifest.id);
 		}
 	}
+	return { ...(changed.size ? await store.list() : listing), changed };
 }

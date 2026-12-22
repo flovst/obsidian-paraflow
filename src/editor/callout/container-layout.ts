@@ -4,7 +4,8 @@ import { quoteContainers } from './presentation-model.js';
 import { projectQuoteContent } from './projection.js';
 import { getParagraphProjectionState } from '../paragraph/projection.js';
 import { paragraphBoundaryTag } from '../paragraph/model.js';
-import { projectionEntries, type ProjectionEntry } from '../structured-list/projection.js';
+import type { ProjectionEntry } from '../structured-list/projection.js';
+import { bodyListEntries } from './list-presentation.js';
 
 interface ContainerLayout {
 	readonly beforeRows: ReadonlySet<number>;
@@ -56,7 +57,7 @@ function virtualBoundariesFor(virtualState: EditorState): readonly VirtualBounda
 			list.push({ prevTo: precedingTo, nextFrom: child.from, before: precedingTag, after: tag });
 		}
 		precedingTo = child.name === 'BulletList' || child.name === 'OrderedList'
-			? listVisualEnd(virtualState, entries ??= projectionEntries(virtualState), child.from, child.to)
+			? listVisualEnd(virtualState, entries ??= bodyListEntries(virtualState), child.from, child.to)
 			: child.to;
 		precedingTag = tag;
 	}
@@ -73,7 +74,7 @@ export function containerLayout(state: EditorState): ContainerLayout {
 	for (const card of quoteContainers(state)) {
 		const content = projectQuoteContent(state, card.kind === 'callout' ? card.headerTo + 1 : card.from, card.to, card.depth);
 		if (!content) continue;
-		for (const vb of virtualBoundariesFor(content.state)) {
+		for (const vb of content.outline?.boundaries ?? virtualBoundariesFor(content.state)) {
 			const previousLine = state.doc.lineAt(content.toSource(vb.prevTo)).number;
 			const nextLine = state.doc.lineAt(content.toSource(vb.nextFrom)).number;
 			if (nextLine === previousLine + 1) {

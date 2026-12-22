@@ -8,7 +8,7 @@ import { createMermaidThemeRenderer } from './display/mermaid-svg.js';
 import { installBundledThemes } from './themes/builtin.js';
 import { ThemeStore, validateRelativePath } from './themes/store.js';
 import { ThemeManager } from './themes/manager.js';
-import { contentTokenBridge, resolveThemeUrls, scopeOverrides } from './themes/runtime-css.js';
+import { contentTokenBridge, resolveActiveThemeUrls, resolveThemeUrls, scopeOverrides } from './themes/runtime-css.js';
 import type { ConvertedTheme, ThemeManifest } from './themes/model.js';
 import { createThemeArchive } from './themes/import-files.js';
 import { normalizeThemeOverrides, themeOverrideCss, themePaletteCss, type ThemeOverrides } from './themes/appearance.js';
@@ -50,6 +50,7 @@ export default class ParaFlowPlugin extends Plugin {
 	private editorLifecycle: EditorExtensionLifecycle | null = null;
 	private settingsUpdate: Promise<void> = Promise.resolve();
 	private themeStore!: ThemeStore;
+	private libraryLoad?: Promise<void>;
 	private readonly themeManager = new ThemeManager();
 	private disposed = false;
 	private editorComposition!: EditorComposition;
@@ -216,7 +217,7 @@ export default class ParaFlowPlugin extends Plugin {
 			+ (theme?.css ?? '') + contentTokenBridge(themeId, overrides, theme?.manifest.origin, metadataGap) + themeOverrideCss(themeId, overrides)
 			+ localCss;
 		const assetRoot = this.themeStore.assetRoot(themeId);
-		return { id: themeId, css: resolveThemeUrls(css, path => this.app.vault.adapter.getResourcePath(assetRoot + '/' + path), assetRoot !== this.themeStore.path(themeId)) };
+		return { id: themeId, css: await resolveActiveThemeUrls(themeId, css, path => this.app.vault.adapter.getResourcePath(assetRoot + '/' + path), assetRoot !== this.themeStore.path(themeId)) };
 	}
 
 	async setContentThemeOverrides(value: ThemeOverrides): Promise<void> {
@@ -237,19 +238,63 @@ export default class ParaFlowPlugin extends Plugin {
 
 	private async initializeThemes(): Promise<void> {
 		this.themeStore = new ThemeStore(this.app.vault.adapter, normalizePath((this.manifest.dir ?? this.app.vault.configDir + '/plugins/' + this.manifest.id) + '/themes'));
-		await installBundledThemes(this.themeStore);
-		const listing = await this.themeStore.list(); this.contentThemes = listing.themes;
-		if (listing.warnings.length) new Notice('Some ParaFlow themes could not be loaded: ' + listing.warnings.join('; '));
+		// Standalone themes are addressable by ID before the package catalogue is built.
+		let theme;
 		try {
-			const theme = await this.prepareTheme(this.contentThemeId);
+			theme = await this.prepareTheme(this.contentThemeId);
+		} catch {
+			// A package member, a new installation or a damaged theme needs discovery first.
+			await this.loadThemeLibrary(false);
+			try {
+				theme = await this.prepareTheme(this.contentThemeId);
+			} catch (error) {
+				if (this.disposed) return;
+				new Notice('Content theme unavailable. Following Obsidian. ' + String(error));
+				this.settings = { ...this.settings, contentThemeId: null };
+				await this.saveData(this.settings);
+				theme = await this.prepareTheme(null);
+			}
+		}
+		if (this.disposed) return;
+		this.themeManager.setTheme(theme);
+		this.refreshCalloutIcons();
+		this.app.workspace.onLayoutReady(() => {
+			if (this.disposed || this.libraryLoad) return;
+			void this.loadThemeLibrary(true).catch(error => {
+				if (!this.disposed) new Notice('Content theme setup failed. ' + String(error));
+			});
+		});
+	}
+
+	private loadThemeLibrary(refresh: boolean): Promise<void> {
+		return this.libraryLoad ??= this.discoverThemes(refresh).catch(error => {
+			this.libraryLoad = undefined;
+			throw error;
+		});
+	}
+
+	private async discoverThemes(refresh: boolean): Promise<void> {
+		const listing = await installBundledThemes(this.themeStore);
+		if (this.disposed) return;
+		this.contentThemes = listing.themes;
+		if (listing.warnings.length) new Notice('Some ParaFlow themes could not be loaded: ' + listing.warnings.join('; '));
+		if (!refresh) return;
+		if (this.settingsTab?.containerEl?.isConnected) this.settingsTab.refreshThemeControls();
+		for (const leaf of this.app.workspace.getLeavesOfType(THEME_LIBRARY_VIEW_TYPE)) {
+			if (leaf.view instanceof ThemeLibraryView) leaf.view.refreshThemes();
+		}
+		if (!listing.changed.size) return;
+		const update = this.settingsUpdate.then(async () => {
+			const id = this.contentThemeId;
+			if (this.disposed || !id || !listing.changed.has(id)) return;
+			const theme = await this.prepareTheme(id);
 			if (this.disposed) return;
 			this.themeManager.setTheme(theme);
 			this.refreshCalloutIcons();
-		} catch (error) {
-			new Notice('Content theme unavailable. Following Obsidian. ' + String(error));
-			this.settings = { ...this.settings, contentThemeId: null };
-			await this.saveData(this.settings);
-		}
+			this.readingEnhancements?.refresh();
+		});
+		this.settingsUpdate = update.catch(() => undefined);
+		await update;
 	}
 
 	async setContentTheme(id: string | null, reload = false): Promise<void> {
@@ -270,6 +315,7 @@ export default class ParaFlowPlugin extends Plugin {
 	}
 
 	async importContentTheme(theme: ConvertedTheme, overrides?: string): Promise<void> {
+		await this.loadThemeLibrary(true);
 		resolveThemeUrls(theme.css + scopeOverrides(overrides ?? '', theme.manifest.id), path => {
 			if (!theme.assets.has(path.slice('assets/'.length))) throw new Error(`Missing theme asset: ${path}`);
 			return path;
@@ -280,6 +326,7 @@ export default class ParaFlowPlugin extends Plugin {
 	}
 
 	async refreshContentThemes(): Promise<void> {
+		await this.loadThemeLibrary(true);
 		const listing = await this.themeStore.list();
 		this.contentThemes = listing.themes;
 		if (listing.warnings.length) new Notice('Some ParaFlow themes could not be loaded: ' + listing.warnings.join('; '));
@@ -287,6 +334,7 @@ export default class ParaFlowPlugin extends Plugin {
 	}
 
 	async importContentThemePackage(files: ReadonlyMap<string, Uint8Array>): Promise<void> {
+		await this.loadThemeLibrary(true);
 		await this.themeStore.installPackage(files);
 		this.contentThemes = (await this.themeStore.list()).themes;
 		this.settingsTab?.refreshThemeControls();
@@ -297,6 +345,7 @@ export default class ParaFlowPlugin extends Plugin {
 	}
 
 	async updateContentThemeMetadata(id: string, metadata: Pick<ThemeManifest, 'sourceApp' | 'sourcePackage'>): Promise<void> {
+		await this.loadThemeLibrary(true);
 		await this.themeStore.updateMetadata(id, metadata);
 		this.contentThemes = (await this.themeStore.list()).themes;
 		this.settingsTab?.refreshThemeControls();

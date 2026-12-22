@@ -1,6 +1,6 @@
 # ParaFlow
 
-English | [中文](README.zh.md)
+English | [中文](README.zh.md) · [User guide](docs/README.md)
 
 ParaFlow is an Obsidian plugin that brings some of Typora's features and editing experience to Obsidian, including paragraph handling, list editing, and math editing.
 
@@ -69,9 +69,9 @@ Other features:
 - Improve the display of headings, inline formatting, footnotes, images, and more.
 - [Manage content themes](docs/features/EN/themes.en.md) with search, package grouping, and import/export. GitHub, Pixyll, Whitey, and Newsprint follow Obsidian’s light/dark mode; Night stays dark.
 - Edit links with a click, or Ctrl/Cmd-click to open and focus a new tab.
-- Toggle each feature individually in settings. Some issues may remain.
+- Configure editing features and appearance in **Settings → ParaFlow**.
 
-A [showcase vault](../../releases/tag/0.1.6) with ParaFlow installed is available in the release for a quick trial.
+Try ParaFlow with the [showcase vault](#try-the-showcase-vault).
 
 ## More themes
 
@@ -81,11 +81,11 @@ A [showcase vault](../../releases/tag/0.1.6) with ParaFlow installed is availabl
 
 #### Try the showcase vault
 
-Download `showcase-paraflow-0.1.6.zip` from the [release](../../releases/tag/0.1.6), extract it, and open the `showcase-paraflow` folder as a vault in Obsidian. It includes the matching ParaFlow build, example notes, and preset settings.
+Download `showcase-paraflow-<version>.zip` from the [latest release](https://github.com/flovst/obsidian-paraflow/releases/latest), extract it, and open the `showcase-paraflow` folder as a vault in Obsidian. It includes the matching ParaFlow build, example notes, and preset settings.
 
 #### Manual installation
 
-Download `main.js`, `manifest.json`, and `styles.css` from the latest release, place them in your Obsidian vault's `.obsidian/plugins/paraflow/` directory, and enable ParaFlow in Obsidian's Community plugins settings.
+Download `main.js`, `manifest.json`, and `styles.css` from the [same release](https://github.com/flovst/obsidian-paraflow/releases/latest). Place them in your vault's `.obsidian/plugins/paraflow/` directory and enable ParaFlow in Community plugins. To update, replace just these three files and reload the plugin. Keep your settings and theme folders in place.
 
 <details>
 <summary>Build from source</summary>
@@ -106,7 +106,7 @@ Copy the generated `main.js`, `manifest.json`, and `styles.css` from the project
 #### Known issues
 
 - Development is primarily on Windows. Support for macOS, Linux, and mobile is still unverified.
-- Performance issues may occur with longer documents.
+- Editing long documents may feel slower.
 
 ## Development and contributions
 

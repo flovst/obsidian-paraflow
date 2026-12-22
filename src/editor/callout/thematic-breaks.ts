@@ -45,7 +45,7 @@ export function calloutThematicBreaks(state: EditorState): readonly ThematicBrea
 	const ranges = new Map<number, ThematicBreakRange>();
 	for (const card of quoteContainers(state)) {
 		const content = projectQuoteContent(state, card.kind === 'callout' ? card.headerTo + 1 : card.from, card.to, card.depth);
-		if (!content) continue;
+		if (!content || content.outline) continue;
 		const authority = getParagraphProjectionState(content.state)?.authority ?? discoverParagraphAuthority(content.state);
 		for (const block of authority.blocks) {
 			if (block.kind !== 'thematic-break') continue;

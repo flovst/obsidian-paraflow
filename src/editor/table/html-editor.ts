@@ -78,9 +78,7 @@ export class HtmlTableController implements TableActionTarget {
 		let owners=selectionOwners.get(view);if(!owners){owners=new Set();selectionOwners.set(view,owners);}owners.add(this);
 		this.render();
 		this.refreshOptions();
-		this.edgeControls=new TableEdgeControls(this.view.dom,this.dom,()=>this.options.isActive(this.view)&&this.options.isActiveView?.(this.view)!==false,this.dom);
 		this.dom.addEventListener('pointerdown',this.pointerDown);this.dom.addEventListener('pointermove',this.pointerMove);
-		this.dom.ownerDocument.addEventListener('pointerdown',this.outerPointerDown,true);
 		this.dom.addEventListener('beforeinput',this.beforeInput);this.dom.addEventListener('input',this.input);this.dom.addEventListener('keydown',this.keyDown);
 		this.dom.addEventListener('contextmenu',this.contextMenu);this.dom.addEventListener('paste',this.paste);
 		this.dom.addEventListener('click',this.linkClick,true);
@@ -125,8 +123,18 @@ export class HtmlTableController implements TableActionTarget {
 		doc.removeEventListener('selectionchange',this.publishSourceSelection);
 	}
 	get positions():CellPosition[]{return this.session.table.cells.filter(cell=>intersects(cell,this.rectangle)).map(({row,column})=>({row,column}));}
+	private releaseDocumentControls():void {
+		this.edgeControls?.document.removeEventListener('pointerdown',this.outerPointerDown,true);
+		this.edgeControls?.destroy();
+		this.addControls?.destroy();
+		this.addControls=null;
+	}
 	refreshOptions():void {
-		this.edgeControls?.position();
+		if(this.edgeControls?.document!==this.dom.ownerDocument){
+			this.releaseDocumentControls();
+			this.edgeControls=new TableEdgeControls(this.view.dom,this.dom,()=>this.options.isActive(this.view)&&this.options.isActiveView?.(this.view)!==false,this.dom);
+			this.dom.ownerDocument.addEventListener('pointerdown',this.outerPointerDown,true);
+		}else this.edgeControls.refresh();
 		if(this.options.getHideAddControls?.()!==false){this.addControls?.destroy();this.addControls=null;return;}
 		if(!this.addControls)this.addControls=new TableAddControls(this.dom,()=>this.dom.querySelector('table')!,axis=>{
 			try{this.insert(axis,axis==='row'?this.session.table.rows:this.session.table.columns);}catch(error){this.options.notify(error instanceof Error?error.message:String(error));}
@@ -627,7 +635,7 @@ export class HtmlTableController implements TableActionTarget {
 		this.view.scrollDOM.scrollTop=scroll;
 		let active=true;const undo=()=>{if(!active)return;active=false;for(const run of restore)run();this.view.scrollDOM.scrollTop=scroll;};this.previewRestore=undo;return undo;
 	}
-	destroy():void {this.destroyed=true;unregisterHtmlTableDom(this.dom);this.releaseSelectionListeners();this.releaseGestureListeners();this.edgeControls?.destroy();selectionOwners.get(this.view)?.delete(this);this.menu?.close();this.clearPreview();this.addControls?.destroy();this.cancelDrag();this.dom.ownerDocument.removeEventListener('pointerdown',this.outerPointerDown,true);}
+	destroy():void {this.destroyed=true;unregisterHtmlTableDom(this.dom);this.releaseSelectionListeners();this.releaseGestureListeners();this.releaseDocumentControls();selectionOwners.get(this.view)?.delete(this);this.menu?.close();this.clearPreview();this.cancelDrag();}
 	unmerge():void {this.commit(unmergeCell(this.session.table,this.current));}
 	deleteCurrent(axis:'row'|'column',resetCaret=false):void {
 		const change=axis==='row'?{kind:'delete' as const,index:this.current.row,count:1}:undefined,table=deleteTrack(this.session.table,axis,this.current[axis]);

@@ -2,7 +2,7 @@ import { isSingleLineBlockStructureStable, markdownText } from '../runtime/sourc
 import { sameExitGaps } from '../structured-list/empty-exit-rhythm.js';
 import { pendingMath, pendingMathAt, pendingMathRanges, type PendingMathRange } from '../math/candidate-ranges.js';
 import { defineLanguageFacet, ensureSyntaxTree, Language, languageDataProp, syntaxTree } from '@codemirror/language';
-import { EditorSelection, EditorState, Facet, Prec, StateField, type ChangeDesc, type Extension, type Text, type Transaction } from '@codemirror/state';
+import { EditorSelection, EditorState, Facet, Prec, StateField, Text, type ChangeDesc, type Extension, type Transaction } from '@codemirror/state';
 import type { SyntaxNode, Tree } from '@lezer/common';
 import { GFM, parser } from '@lezer/markdown';
 import { paragraphProjectionField } from '../paragraph/projection.js';
@@ -10,7 +10,7 @@ import {emptyBodies,emptyBodyState,createdBodyOwnership,createdBodyOwnershipStat
 import { containerListGrammar, metadataGrammar, nativeInlineGrammarFor } from '../markdown-grammar.js';
 import { hasNativeOwnership } from './syntax.js';
 import { mathSyntaxTree } from '../math/semantic-tree.js';
-import { acceptedMath, mathRangeIndex } from '../math/syntax.js';
+import { acceptedMath, mathRangeIndex, sourceMathRangeIndex } from '../math/syntax.js';
 import { mathQuotePrefix } from '../math/quote-prefix.js';
 import { quoteDraftMasks, maskQuoteDraftSource } from './quote-draft.js';
 import { scanMathRanges } from '../math/range-scanner.js';
@@ -20,6 +20,7 @@ import {quotePrefix} from './prefix.js';
 import {quotedTabStarts} from './body-tab-source.js';
 import {bodyTabParser} from './body-tab-parser.js';
 import { containerBodyContext, sameContainerBody } from './source-context.js';
+import { bodyOutline, type BodyOutline } from './body-outline.js';
 import { detailsMarkdownSource, detailsSourceMasks } from '../rendered-blocks/details-source.js';
 export {quotePrefix} from './prefix.js';
 
@@ -122,7 +123,7 @@ const grammar = parser.configure([GFM, containerListGrammar, {
 	props: [languageDataProp.add((node) => node.isTop ? languageData : undefined)],
 }]);
 const documentGrammar = grammar.configure(metadataGrammar);
-const trees = new WeakMap<Text, { ranges: readonly PendingMathRange[]; draft: CodeDraft | null; quotes: readonly PendingMathRange[]; tree: Tree }>();
+const trees = new WeakMap<Text, { ranges: readonly PendingMathRange[]; draft: CodeDraft | null; quotes: readonly PendingMathRange[]; tree: WeakRef<Tree> }>();
 const paragraphTabs = new WeakMap<Text, readonly number[]>();
 const projectedContent=Facet.define<boolean,boolean>({combine:values=>values.some(Boolean)});
 
@@ -135,6 +136,7 @@ interface ProjectedLine {
 
 export interface CalloutProjection {
 	readonly state: EditorState;
+	readonly outline: BodyOutline | null;
 	readonly lines: readonly ProjectedLine[];
 	readonly depth: number;
 	readonly end: number;
@@ -163,7 +165,59 @@ interface BodyCandidate {
 	readonly pureFastReuse: boolean;
 	readonly hadAcceptedMath: boolean;
 	readonly inputs: BodyInputs;
-	readonly state: EditorState;
+	readonly body: QuoteBody;
+}
+
+/** Keep source mapping and layout available without creating editing state for every card. */
+class QuoteBody {
+	readonly doc: Text;
+	private parsed?: WeakRef<EditorState>;
+	private layout?: BodyOutline | null;
+
+	constructor(private readonly inputs: BodyInputs) {
+		this.doc = Text.of(inputs.source.split('\n'));
+	}
+
+	get outline(): BodyOutline | null {
+		if (this.layout !== undefined) return this.layout;
+		if (this.parsed?.deref()) return null;
+		const { draft, quotes, tabs, pending, created, empty, source } = this.inputs;
+		return this.layout = draft || quotes.length || tabs.length || pending.length || created.length || empty.length
+			? null : bodyOutline(this.doc, source, grammar);
+	}
+
+	get state(): EditorState {
+		const cached = this.parsed?.deref();
+		if (cached) return cached;
+		const { source, draft, quotes, tabs, pending, empty, created } = this.inputs;
+		const tabMasks = tabs.map(from => ({ from, to: from + 1, fill: ' ' as const }));
+		const masks = [...codeDraftMask(source, draft), ...quotes, ...tabMasks, ...detailsSourceMasks(source)].sort((a, b) => a.from - b.from);
+		const math = masks.length ? scanMathRanges(maskCodeSource(source, masks)) : sourceMathRangeIndex(this.doc);
+		const parser = grammar.configure(nativeInlineGrammarFor(math.expressions, pending));
+		const language = new Language(languageData, bodyTabParser(codeDraftParser(parser, masks), tabs), [], 'paraflow-callout-content');
+		const virtual = EditorState.create({ doc: this.doc, extensions: [
+			language, projectedContent.of(true), pendingMath.of(pending), codeDraft.of(draft), quoteDraftMasks.of(quotes),
+			emptyBodyState.init(() => empty), createdBodyOwnershipState.init(() => created), paragraphProjectionField,
+		] });
+		ensureSyntaxTree(virtual, virtual.doc.length, Infinity);
+		// Publish the completed parse context before consumers read syntaxTree(state).
+		const parsed = virtual.update({}).state;
+		this.parsed = new WeakRef(parsed);
+		return parsed;
+	}
+}
+
+function mapBody(body: QuoteBody, depth: number, end: number, lines: readonly ProjectedLine[]): CalloutProjection {
+	return {
+		depth, end, lines,
+		get state() { return body.state; },
+		get outline() { return body.outline; },
+		toSource(position) {
+			const line = body.doc.lineAt(position);
+			const projected = lines[line.number - 1]!;
+			return projected.from + projected.prefix.length + position - line.from;
+		},
+	};
 }
 const bodyKey = (from: number, to: number, depth: number): string => `${from}:${to}:${depth}`;
 
@@ -305,18 +359,7 @@ function tryFastReuseCandidate(
 	const delta = rowFrom - candidate.lines[0]!.from;
 	const lines = delta === 0 ? candidate.lines : candidate.lines.map(l => ({ ...l, from: l.from + delta }));
 	if (delta !== 0) candidates!.set(key, { ...candidate, lines });
-	const parsed = candidate.state;
-	return {
-		depth: candidate.depth,
-		end: to,
-		lines,
-		state: parsed,
-		toSource(position) {
-			const line = parsed.doc.lineAt(position);
-			const projected = lines[line.number - 1]!;
-			return projected.from + projected.prefix.length + position - line.from;
-		},
-	};
+	return mapBody(candidate.body, candidate.depth, to, lines);
 }
 
 function buildQuoteContent(state: EditorState, from: number, to: number, depth: number): CalloutProjection | null {
@@ -363,8 +406,7 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
 		const line = projectedLineAt(lines,range.from)!;
 		return range.from < line.from + line.prefix.length ? [] : [{ from: toVirtual(range.from), to: toVirtual(range.to) }];
 	});
-	const tabs = getParagraphTabs(state);
-	const tabMasks=tabs.filter(at=>from<=at&&at<=to).map(at=>({from:toVirtual(at),to:toVirtual(at)+1,fill:' ' as const}));
+	const tabs = getParagraphTabs(state).filter(at => from <= at && at <= to).map(toVirtual);
 	const byStart = new Map(lines.map(line => [line.from, line]));
 	const created = createdBodyOwnership(state).flatMap(body => {
             const line=byStart.get(body.lineFrom);
@@ -375,20 +417,9 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
                 ...(body.listExitGaps?{listExitGaps:{...body.listExitGaps,separators:body.listExitGaps.separators.filter(at=>byStart.has(at)).map(toVirtual)}}:{}),
                 ownerFrom:owner?.virtualFrom??null,ownerPrefix:owner?body.ownerPrefix.slice(owner.prefix.length):''}];
         });
-	const inputs: BodyInputs = {source, pending, draft, quotes, tabs: tabMasks.map(mask => mask.from), empty: drafts, created};
+	const inputs: BodyInputs = {source, pending, draft, quotes, tabs, empty: drafts, created};
 	const candidate = candidates?.get(key);
-	let parsed: EditorState;
-	if (candidate && sameBodyInputs(candidate.inputs, inputs)) parsed = candidate.state;
-	else {
-		const masks = [...codeDraftMask(source, draft), ...quotes,...tabMasks, ...detailsSourceMasks(source)].sort((a, b) => a.from - b.from);
-		const normalized = masks.length ? maskCodeSource(source, masks) : source;
-		const projectedLanguage = new Language(languageData, bodyTabParser(codeDraftParser(grammar.configure(nativeInlineGrammarFor(scanMathRanges(normalized).expressions, pending)), masks),inputs.tabs), [], 'paraflow-callout-content');
-		const virtual = EditorState.create({ doc: source, extensions: [projectedLanguage,projectedContent.of(true),pendingMath.of(pending),codeDraft.of(draft),quoteDraftMasks.of(quotes),
-			emptyBodyState.init(()=>drafts),createdBodyOwnershipState.init(()=>created),paragraphProjectionField] });
-		ensureSyntaxTree(virtual, virtual.doc.length, Infinity);
-		// Publish the completed parse context before consumers read syntaxTree(state).
-		parsed = virtual.update({}).state;
-	}
+	const body = candidate && sameBodyInputs(candidate.inputs, inputs) ? candidate.body : new QuoteBody(inputs);
 	const rowFrom = state.doc.line(first).from, rowTo = state.doc.line(last).to;
 	const hadAcceptedMath = state.facet(acceptedMath).some(m => m.from <= to && m.to >= from) || source.includes('$$');
 	candidates?.set(key, {
@@ -401,16 +432,9 @@ function buildQuoteContent(state: EditorState, from: number, to: number, depth: 
 		pureFastReuse: !hadLazyLine && !hadAcceptedMath,
 		hadAcceptedMath,
 		inputs,
-		state: parsed,
+		body,
 	});
-	return {
-		depth, end: to, lines, state: parsed,
-		toSource(position) {
-			const line = parsed.doc.lineAt(position);
-			const projected = lines[line.number - 1]!;
-			return projected.from + projected.prefix.length + position - line.from;
-		},
-	};
+	return mapBody(body, depth, to, lines);
 }
 
 function quoteDepth(node: SyntaxNode): number {
@@ -435,14 +459,15 @@ export function contentSyntaxTree(state: EditorState): Tree {
 /** Cards always use source math. Editing excludes pending expressions. */
 export function documentContentTree(state: EditorState, pending: readonly PendingMathRange[] = []): Tree {
 	const draft = state.facet(codeDraft), quotes = state.facet(quoteDraftMasks), cached = trees.get(state.doc);
-	if (cached && (cached.ranges === pending || !cached.ranges.length && !pending.length) && cached.draft === draft && cached.quotes === quotes) return cached.tree;
+	const cachedTree = cached?.tree.deref();
+	if (cached && cachedTree && (cached.ranges === pending || !cached.ranges.length && !pending.length) && cached.draft === draft && cached.quotes === quotes) return cachedTree;
 	const source = markdownText(state.doc);
 	const codeMasks = draft ? codeDraftMask(source, draft) : [];
 	let masked = codeMasks.length ? maskCodeSource(source, codeMasks) : source;
 	if (quotes.length) masked = maskQuoteDraftSource(masked, quotes);
 	if (/<details\b/iu.test(masked)) masked = detailsMarkdownSource(masked);
 	const tree = documentGrammar.configure(nativeInlineGrammarFor(mathRangeIndex(state).expressions, pending)).parse(masked);
-	trees.set(state.doc, { ranges: pending, draft, quotes, tree });
+	trees.set(state.doc, { ranges: pending, draft, quotes, tree: new WeakRef(tree) });
 	return tree;
 }
 

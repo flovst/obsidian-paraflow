@@ -58,7 +58,7 @@ export function calloutGapsForCards(state: EditorState, cards: readonly CalloutC
 		const prefix = quotePrefix(line.text, card.depth);
 		if (prefix === null) continue;
 		const projection = projectQuoteContent(state, line.from, state.doc.line(last).to, card.depth);
-		if (!projection || projection.depth !== card.depth) continue;
+		if (!projection || projection.depth !== card.depth || projection.outline) continue;
 		const vGaps = virtualGapsForContent(projection.state);
 		if (!vGaps.length) continue;
 		let listEntries: ReturnType<typeof calloutListEntries> | undefined;

@@ -21,6 +21,8 @@ interface FlatMask {
 	readonly fill: 'x' | ' ';
 }
 const EMPTY_FLAT_MASKS: readonly FlatMask[] = [];
+// Keep a few screens of stream tokens ready so short scrolls reuse one parsed prefix.
+const STREAM_PARSE_AHEAD = 8192;
 const MATH_CONT_QUOTE_RE = /^[ \t]*(?:>[ \t]*)*/u;
 const DETAILS_QUOTE_RE = /^(?:[ \t]*>[ \t]?)+/u;
 const DETAILS_AFFECTING_SLICE_RE = /<|`{3}|~{3}|%%|<!--|-->|---/u;
@@ -436,7 +438,9 @@ function sharedParser(): Extension {
 						return [previous.language];
 					}
 					const parser = new class extends Parser {
-						private readonly nativeTrees = new WeakMap<Tree, { tree: Tree; doc: Text; flatMasks: readonly FlatMask[] }>();
+						private readonly nativeTrees = new WeakMap<Tree, {
+							tree: Tree; doc: Text; flatMasks: readonly FlatMask[]; initialViewportTo: number;
+						}>();
 						createParse(_input: Input, fragments: readonly TreeFragment[], ranges: readonly { from: number; to: number }[]) {
 							const context = ParseContext.get();
 							if (!context) throw new Error('Shared editor parser requires a ParseContext');
@@ -446,13 +450,17 @@ function sharedParser(): Extension {
 							const parseDoc = parseState.doc;
 							const nativeTrees = this.nativeTrees;
 							const fastNewEnd = fastEdit ? fastEdit.from + fastEdit.insert.length : -1;
+							// Keep the original viewport boundary across a verified shift
+							// after it. Structural edits start at the mapped edit viewport.
+							let initialViewportTo = context.viewport.to;
 							const nativeFragments = fragments.flatMap(fragment => {
 								const saved = nativeTrees.get(fragment.tree);
 								if (!saved) return [];
+								const shifted = fastEdit && fastCleanShift && saved.doc === fastEdit.before;
+								if (saved.doc === parseDoc || (shifted && fastEdit.from >= saved.initialViewportTo))
+									initialViewportTo = saved.initialViewportTo;
 								const nativeFragment = new TreeFragment(fragment.from, fragment.to, saved.tree, fragment.offset, fragment.openStart, fragment.openEnd);
-								// Fast O(1) proof across math AND <details> masks with zero 95KB string materialization!
-								if (fastEdit && fastCleanShift && saved.doc === fastEdit.before &&
-									(fragment.to <= fastEdit.from || (fragment.from >= fastNewEnd && fragment.offset === -fastEdit.delta))) {
+								if (shifted && (fragment.to <= fastEdit.from || (fragment.from >= fastNewEnd && fragment.offset === -fastEdit.delta))) {
 									return [nativeFragment];
 								}
 								return trimFragmentForMaskedDiff(nativeFragment, saved.doc, saved.flatMasks, parseDoc, flatMasks);
@@ -472,16 +480,22 @@ function sharedParser(): Extension {
 									const activeContext = ParseContext.get(), activeViewport = activeContext?.viewport;
 									let tree: Tree | null;
 									try {
-										// CM may request the previous parsed prefix beyond a smaller viewport.
-										if (activeContext && activeViewport && parsing.stoppedAt !== null)
-											activeContext.viewport = { from: activeViewport.from, to: Math.max(activeViewport.to, parsing.stoppedAt) };
+										// Preserve CM's explicit limit, including when it asks for a prefix
+										// past a smaller viewport. Buffer unbounded work only after
+										// moving beyond the initial viewport.
+										if (activeContext && activeViewport) {
+											const to = parsing.stoppedAt ?? (activeViewport.from > initialViewportTo
+												? Math.min(parseDoc.length, activeViewport.to + STREAM_PARSE_AHEAD)
+												: activeViewport.to);
+											if (to > activeViewport.to) activeContext.viewport = { from: activeViewport.from, to };
+										}
 										tree = parsing.advance();
 									} finally {
 										if (activeContext && activeViewport) activeContext.viewport = activeViewport;
 									}
 									if (!tree) return null;
 									const projected = projectMathTree(tree, expressions.filter(math => math.to <= tree.length), code.opaque.filter(range => range.to <= tree.length));
-									nativeTrees.set(projected, { tree, doc: parseDoc, flatMasks });
+									nativeTrees.set(projected, { tree, doc: parseDoc, flatMasks, initialViewportTo });
 									return projected;
 								},
 								get parsedPos() { return parsing.parsedPos; },

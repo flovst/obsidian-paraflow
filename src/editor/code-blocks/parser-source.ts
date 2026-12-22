@@ -99,7 +99,7 @@ function scanCodeParserSourceFromDoc(doc: Text, draft: CodeDraft | null, lineage
 	return { masks: masks.length ? masks.sort((a, b) => a.from - b.from) : empty.masks, opaque: opaque.length ? opaque : empty.opaque };
 }
 
-function isInsideTopLevelClosedFencedBody(oldDoc: Text, newDoc: Text, fromA: number, toA: number, fromB: number, toB: number): boolean {
+export function isInsideTopLevelClosedFencedBody(oldDoc: Text, newDoc: Text, fromA: number, toA: number, fromB: number, toB: number): boolean {
 	const blocks = codeBlocksIn(oldDoc, false);
 	let lo = 0, hi = blocks.length;
 	while (lo < hi) {
@@ -108,7 +108,8 @@ function isInsideTopLevelClosedFencedBody(oldDoc: Text, newDoc: Text, fromA: num
 		else hi = mid;
 	}
 	const block = lo > 0 ? blocks[lo - 1] : undefined;
-	if (!block || block.indented || !block.closed || !block.lines.length) return false;
+	// List-owned fences remain container content even when an edit removes their indentation.
+	if (!block || block.indented || block.listDepth || !block.closed || !block.lines.length) return false;
 	if (fromA < block.lines[0]!.from || toA > block.lines[block.lines.length - 1]!.to) return false;
 	if (oldDoc.lineAt(block.from).text.includes('>')) return false;
 	const newEdited = newDoc.sliceString(newDoc.lineAt(fromB).from, newDoc.lineAt(toB).to);
@@ -125,8 +126,8 @@ function tryMapCodeParserSource(oldDoc: Text, newDoc: Text, changes: ChangeDesc,
 			const safeEnd = oldDoc.line(Math.min(oldDoc.lines, oldDoc.lineAt(mask.to).number + 1)).to;
 			if (fromA <= safeEnd && toA >= safeStart) return null;
 		}
-		if (isInsideTopLevelClosedFencedBody(oldDoc, newDoc, fromA, toA, fromB, toB)) continue;
-		if (!isSingleLineBlockStructureStable(oldDoc, newDoc, fromA, toA, fromB, toB)) return null;
+		if (isSingleLineBlockStructureStable(oldDoc, newDoc, fromA, toA, fromB, toB)) continue;
+		if (!isInsideTopLevelClosedFencedBody(oldDoc, newDoc, fromA, toA, fromB, toB)) return null;
 	}
 	if (!previous.masks.length && !previous.opaque.length) return empty;
 	const shiftRange = (r: CodeParserRange): CodeParserRange => {

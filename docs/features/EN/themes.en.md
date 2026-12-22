@@ -26,11 +26,13 @@ Themes with both palettes, such as Typora GitHub, Pixyll, Whitey, and Newsprint,
 
 Import directories use the theme name, such as `typora-github`. Import mainly processes local CSS and assets; remote resources are not downloaded.
 
-Plugin upgrades update unmodified bundled theme files while retaining personal additions in `overrides.css` and directly edited base styles. For other packages, [download an adapted theme ZIP](../../../themes/README.md) and import it; an existing ID receives a numeric suffix. You can also copy a complete theme or package folder into `<vault>/.obsidian/plugins/paraflow/themes/`, keeping its manifest, members, and shared assets together, then refresh the theme list.
+For other packages, [download an adapted theme ZIP](../../../themes/README.md) and import it. An existing ID receives a numeric suffix. You can also copy a complete theme or package folder into `<vault>/.obsidian/plugins/paraflow/themes/`, keeping its manifest, members, and shared assets together, then refresh the theme list.
 
 The conversion report helps locate individual rule and resource issues. No convertible body rules, missing required CSS imports, and invalid paths can block saving. Missing optional fonts or images are reported.
 
 ### Adjusting theme files
+
+Put your custom styles in `overrides.css`. ParaFlow Classic restores its bundled `theme.css` at startup and keeps your `overrides.css`. Upgrades to the bundled Typora and VNote themes update unmodified files and preserve your additions and edits to base styles.
 
 Use “Open theme folder” to locate the current theme. Its usual location is `paraflow/themes/<theme-id>/` or `paraflow/themes/<package-id>/<theme-id>/` under the vault's plugin directory:
 

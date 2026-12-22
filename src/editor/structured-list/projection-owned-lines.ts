@@ -14,8 +14,10 @@ interface IndexedItem {
 	readonly item: AnalyzedItem;
 }
 
-function intersectsLine(item: AnalyzedItem, line: SourceLine): boolean {
-	return item.block.item.from <= line.to && line.from < item.block.item.to;
+function containsLine(item: AnalyzedItem, line: SourceLine): boolean {
+	// A list may end at a quote mark before trailing whitespace. Only a
+	// container covering the entire physical row can own its line decoration.
+	return item.block.item.from <= line.from && line.to <= item.block.item.to;
 }
 
 function orderedItems(analysis: SourceAnalysis): readonly IndexedItem[] {
@@ -35,7 +37,7 @@ function deepestOwner(
 ): number | null {
 	const containing = activeIndexes.filter((index) => {
 		const item = analysis.items[index];
-		return item !== undefined && intersectsLine(item, line);
+		return item !== undefined && containsLine(item, line);
 	});
 	const deepestDepth = Math.max(...containing.map((index) => analysis.items[index]!.depth));
 	const deepest = containing.filter((index) => analysis.items[index]!.depth === deepestDepth);
