@@ -10,7 +10,7 @@ import type {CellPosition,CellRectangle} from './model';
 import {markdownCellSourceEnd} from './toolbar-source';
 
 export interface TableFocusBookmark extends TextBookmark {readonly text:string;readonly rectangle?:CellRectangle;}
-interface PendingFocus {doc:DocumentText;from:number;bookmark:TableFocusBookmark;hideOuterCaret:boolean;}
+interface PendingFocus {doc:DocumentText;from:number;bookmark:TableFocusBookmark;hideOuterCaret:boolean;redoHead?:number;}
 const pending=new WeakMap<EditorView,PendingFocus>();
 const completedHtmlActivation=new WeakMap<EditorView,PendingFocus>();
 export const tableFocusOwner=Facet.define<(view:EditorView)=>boolean>();
@@ -38,7 +38,13 @@ export function captureTableFocus(cell:HTMLElement,position:CellPosition,html:st
  if(!mapped)throw new Error('当前文字选区不能无损映射，请在单元格正文中重新选择文字。');
  return {cell:{row:position.row,column:position.column},text,...mapped};
 }
-export function requestTableFocus(view:EditorView,transaction:Transaction,from:number,bookmark:TableFocusBookmark,hideOuterCaret=false):void {pending.set(view,{doc:transaction.state.doc,from,bookmark,hideOuterCaret});if(hideOuterCaret&&!view.dom.classList.contains('paraflow-table-focus-pending'))view.dom.classList.add('paraflow-table-focus-pending');}
+export function requestTableFocus(view:EditorView,transaction:Transaction,from:number,bookmark:TableFocusBookmark,hideOuterCaret=false):void {
+ // Redo can retain the pre-drag prose position. Honor the recorded cell only
+ // while the user has not moved that selection or changed the document.
+ const redoHead=transaction.isUserEvent('redo')?transaction.newSelection.main.head:undefined;
+ pending.set(view,{doc:transaction.state.doc,from,bookmark,hideOuterCaret,redoHead});
+ if(hideOuterCaret&&!view.dom.classList.contains('paraflow-table-focus-pending'))view.dom.classList.add('paraflow-table-focus-pending');
+}
 export function clearTableFocus(view:EditorView):void {pending.delete(view);completedHtmlActivation.delete(view);if(view.dom.classList.contains('paraflow-table-focus-pending'))view.dom.classList.remove('paraflow-table-focus-pending');}
 export function clearTableActivationResume(view:EditorView):void {completedHtmlActivation.delete(view);}
 export function hasTableFocusOrActivation(view:EditorView):boolean {return pending.has(view)||completedHtmlActivation.has(view);}
@@ -71,7 +77,7 @@ export function restoreTableFocus(view:EditorView,active:boolean,restoreHtml:(fr
  const selection=view.state.selection.main;
  const source=findEditableTableSources(view.state).find(source=>source.from===request.from);if(!source){clearTableFocus(view);return false;}
  // Native LP activation maps the table boundary to its first cell's source offset.
- const ownsSelection=selection.head===request.from||selection.head===source.to||request.hideOuterCaret&&source.from<=selection.head&&selection.head<=source.to;
+ const ownsSelection=selection.head===request.from||selection.head===source.to||selection.head===request.redoHead||request.hideOuterCaret&&source.from<=selection.head&&selection.head<=source.to;
  if(!active||view.state.doc!==request.doc||!selection.empty||!ownsSelection){clearTableFocus(view);return false;}
  if(source.kind==='html'||source.container){pending.delete(view);if(restoreHtml(request.from,request.bookmark)){clearTableFocus(view);if(request.hideOuterCaret)completedHtmlActivation.set(view,request);return true;}pending.set(view,request);return false;}
  const widget=Array.from(view.dom.querySelectorAll<HTMLElement>('.cm-table-widget')).find(widget=>view.posAtDOM(widget)===source.from);if(!widget)return false;

@@ -2,7 +2,7 @@
 
 [文档索引](../../README.zh.md) · [English](../EN/tables.en.md)
 
-ParaFlow 提供类似 Typora 中的表格样式与悬浮窗，此外还添加了对 HTML 表格的支持（包括单元格合并等操作）单元格编辑、行列操作、对齐与合并功能。显示增强包括自动布局、条纹和溢出处理。
+ParaFlow 为 Markdown 和 HTML 表格提供类似 Typora 的表格样式和悬浮工具栏。你可以编辑单元格、移动行列、调整对齐方式，还可以在 HTML 表格中合并和拆分单元格。
 
 ## 使用
 
@@ -10,7 +10,13 @@ ParaFlow 提供类似 Typora 中的表格样式与悬浮窗，此外还添加了
 
 https://github.com/user-attachments/assets/44d94da5-6032-467e-87d7-92210ccba373
 
-对于 Markdown 表格，主要是做了视觉优化与顶部的快捷浮窗：
+### 拖动行和列
+
+从左边框拖动行，从上边框拖动列。插入线会标出松手后的放置位置。拖行时可以把指针移到表格左右两侧，拖列时可以移到表格上方或下方。在同一窗口内滚动时，插入线会跟随表格更新。
+
+要一次移动多行或多列，先框选完整的连续行或列，再从选中范围的边缘拖动。只选中部分单元格时，拖动会移动抓取的行或列，并保持合并格完整。按 `Esc` 取消，或在松手后按 `Ctrl+Z` 撤销。
+
+### Markdown 表格
 
 + 视觉优化：条纹样式、自动布局、宽度自动调整等
 + 快捷键：
@@ -23,9 +29,7 @@ https://github.com/user-attachments/assets/44d94da5-6032-467e-87d7-92210ccba373
   + Markdown 与 HTML 指示与转换
   + 删除与更多菜单
 
-#### HTML 表格
-
-ParaFlow 支持 HTML 表格的编辑等，尽可能让其编辑体验与 Markdown 表格一致。
+### HTML 表格
 
 <video src="../assets/videos/table/merge-cell.mp4" controls=""></video>
 

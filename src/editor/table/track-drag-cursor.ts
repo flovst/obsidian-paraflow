@@ -1,11 +1,12 @@
 import {ownsTableEdgeSurface,setTableEdgeDragAxis} from './edge-controls';
 /** The current hit element owns the drag cursor; content readers release it first. */
 export class TableTrackDragCursor {
+	private readonly doc:Document;
 	private target:EventTarget|null=null;
 	private restore:(()=>void)|null=null;
 	constructor(private readonly root:HTMLElement,private readonly axis:'row'|'column'){
 		setTableEdgeDragAxis(root,axis);
-		const doc=root.ownerDocument;doc.addEventListener('pointerover',this.over,true);
+		const doc=this.doc=root.ownerDocument;doc.addEventListener('pointerover',this.over,true);
 		for(const name of ['beforeinput','compositionstart','copy','cut','paste'])doc.addEventListener(name,this.clear,true);
 	}
 	private over=(event:PointerEvent):void=>{this.move(event.target);};
@@ -27,5 +28,5 @@ export class TableTrackDragCursor {
 	}
 	read<T>(read:()=>T):T {const target=this.target;this.clear();try{return read();}finally{this.move(target);}}
 	clear=():void=>{this.restore?.();this.restore=null;this.target=null;};
-	destroy():void {this.clear();setTableEdgeDragAxis(this.root,null);const doc=this.root.ownerDocument;doc.removeEventListener('pointerover',this.over,true);for(const name of ['beforeinput','compositionstart','copy','cut','paste'])doc.removeEventListener(name,this.clear,true);}
+	destroy():void {this.clear();setTableEdgeDragAxis(this.root,null);const doc=this.doc;doc.removeEventListener('pointerover',this.over,true);for(const name of ['beforeinput','compositionstart','copy','cut','paste'])doc.removeEventListener(name,this.clear,true);}
 }

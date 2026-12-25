@@ -441,9 +441,17 @@ function sharedParser(): Extension {
 						private readonly nativeTrees = new WeakMap<Tree, {
 							tree: Tree; doc: Text; flatMasks: readonly FlatMask[]; initialViewportTo: number;
 						}>();
-						createParse(_input: Input, fragments: readonly TreeFragment[], ranges: readonly { from: number; to: number }[]) {
+						createParse(input: Input, fragments: readonly TreeFragment[], ranges: readonly { from: number; to: number }[]) {
 							const context = ParseContext.get();
-							if (!context) throw new Error('Shared editor parser requires a ParseContext');
+							if (!context) {
+								// Obsidian can parse a pending edit before the new editor state exists.
+								// Only unchanged, unmasked native trees are valid for that raw input.
+								const reusable = fragments.filter(({ tree }) => {
+									const saved = this.nativeTrees.get(tree);
+									return saved?.tree === tree && !saved.flatMasks.length;
+								});
+								return native.parser.startParse(input, reusable, ranges);
+							}
 							const parseState = context.state;
 							const math = parserMath(parseState, previous);
 							const { expressions, code, flatMasks, fastEdit, fastCleanShift } = math;
@@ -470,10 +478,10 @@ function sharedParser(): Extension {
 							try {
 								// A far viewport must not restart stream state inside a fence. Keep
 								// saved context at construction; advance retains normal viewport/time limits.
-								if (context && viewport) context.viewport = { from: Math.min(viewport.from, ranges[0]!.from), to: viewport.to };
+								context.viewport = { from: Math.min(viewport.from, ranges[0]!.from), to: viewport.to };
 								parsing = native.parser.startParse(new MaskedTextInput(parseDoc, flatMasks), nativeFragments, ranges);
 							} finally {
-								if (context && viewport) context.viewport = viewport;
+								context.viewport = viewport;
 							}
 							return {
 								advance() {

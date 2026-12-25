@@ -24,6 +24,7 @@ import {tableSourceActions} from './source-actions';
 import {nativeSourceMenu} from './native-source-menu';
 import {NativeTableControls} from './native-controls';
 import {NativeTableDragPreview} from './native-drag-preview';
+import {trackHistory} from './track-drag';
 import {NativeTableTextSelection} from './native-text-selection';
 import {createNativeTableKeyboardExit} from './native-keyboard-exit';
 import {createNativeTableTailOwner} from './native-tail-owner';
@@ -237,7 +238,7 @@ export function createTableEditingExtension(options:TableEditingOptions):Extensi
 	return [tableSourceRevealState,tableFocusOwner.of(view=>options.isActive(view)&&options.isActiveView?.(view)!==false),EditorView.editorAttributes.of(view=>({class:hasTableActivationRequest(view)?'paraflow-table-focus-pending':''})),EditorView.baseTheme({'&.paraflow-table-focus-pending > .cm-scroller .cm-cursorLayer':{visibility:'hidden'},'&.paraflow-table-focus-pending > .cm-scroller .cm-content':{caretColor:'transparent'},':is(.paraflow-block-widget-shell, .paraflow-container-block) > .paraflow-list-table-container':{boxSizing:'border-box',
 		paddingInlineStart:'calc(var(--paraflow-live-list-base-indent, .5em) + var(--paraflow-table-list-depth) * var(--paraflow-live-list-indent, 30px) + var(--paraflow-live-list-content-offset, .75em) + var(--paraflow-table-list-hanging))'},
 		'.paraflow-list-table-container > .paraflow-html-table-editor':{marginBlock:'0'}}),
-		invertedEffects.of(transaction=>transaction.effects.filter(effect=>effect.is(insertedRowFocus))),
+		invertedEffects.of(transaction=>transaction.effects.filter(effect=>effect.is(insertedRowFocus)||effect.is(trackHistory))),
 		createNativeTableTailOwner(options),createNativeTableKeyboardExit(options),createTableKeyboardBoundaries(options,(view,cell)=>{
 			const controller=Array.from(controllers.get(view)??[]).find(candidate=>candidate.dom.contains(cell));
 			if(controller){const removed=controller.session.table.rows===1;controller.deleteCurrent('row',true);if(removed)view.focus();return true;}
@@ -353,11 +354,25 @@ export function createTableEditingExtension(options:TableEditingOptions):Extensi
 			nativeControls.repairClasses(active);
 			const languageSetState=Reflect.get(Language,'setState') as StateEffectType<unknown>;
 			if(surface!==view.dom.parentElement||active!==currentField.active||containers!==currentField.containers||hasTableFocusRequest(view)||nativeTextSelection.hasWork()||nativeControls.hasDisconnectedWidget||update.transactions.some(tr=>tr.reconfigured||tr.effects.some(e=>!e.is(compositionStarted)&&!e.is(compositionEnded)&&!e.is(setVirtualTail)&&!e.is(setEdgePointer)&&!isNumberingIntentEffect(e)&&!isLineAttributesEffect(e)&&!e.is(languageSetState))))refresh();
-			const redo=update.transactions.find(transaction=>transaction.isUserEvent('redo'));
-			const destination=redo?.effects.find(effect=>effect.is(insertedRowFocus));
-			if(redo&&destination){
-				requestTableFocus(view,redo,redo.newSelection.main.head,destination.value);
-			}else if(update.transactions.some(transaction=>transaction.docChanged&&(transaction.isUserEvent('undo')||transaction.isUserEvent('redo')))){
+			const history=update.transactions.find(tr=>tr.docChanged&&(tr.isUserEvent('undo')||tr.isUserEvent('redo')));
+			const moved=history?.effects.find(effect=>effect.is(trackHistory))?.value;
+			const inserted=history?.effects.find(effect=>effect.is(insertedRowFocus));
+			if(history&&moved){
+				const {from,before,after}=moved;
+				const selection=history.newSelection.main;
+				const target=findEditableTableSources(history.state).find(table=>table.from===from);
+				if(target&&selection.empty&&(history.isUserEvent('redo')||selection.head>=from&&selection.head<=target.to)){
+					requestTableFocus(view,history,from,history.isUserEvent('redo')?after:before,true);
+					refresh();
+				}
+				// Removing a focused cell can leave the document body handling the next shortcut.
+				queueMicrotask(()=>{
+					const doc=view.dom.ownerDocument;
+					if(!destroyed&&view.state.doc===history.newDoc&&doc.activeElement===doc.body&&options.isActive(view)&&options.isActiveView?.(view)!==false&&!sourceGesture())view.focus();
+				});
+			}else if(history?.isUserEvent('redo')&&inserted){
+				requestTableFocus(view,history,history.newSelection.main.head,inserted.value);
+			}else if(history){
 				const state=view.state;
 				// Host display effects may create another state before the restored widget receives focus.
 				queueMicrotask(()=>{if(!destroyed&&view.state.doc===state.doc&&view.state.selection.eq(state.selection)&&options.isActive(view)&&options.isActiveView?.(view)!==false&&!sourceGesture())restoreSourceSelection();});

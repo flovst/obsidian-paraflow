@@ -26,9 +26,11 @@ export class NativeTableControls {
    // The outer border and collapsed cell borders belong to contiguous tracks.
    const handles=Array.from(widget.querySelectorAll<HTMLElement>(axis==='row'?'.table-row-drag-handle':'.table-col-drag-handle'));
    const coordinate=axis==='row'?event.clientY:event.clientX;
+   const rtl=axis==='column'&&win.getComputedStyle(table).direction==='rtl';
    const handle=handles.find((element,index)=>{
     if(index===handles.length-1)return true;
     const cell=element.closest('td,th')!.getBoundingClientRect(),next=handles[index+1]!.closest('td,th')!.getBoundingClientRect();
+    if(rtl)return coordinate>(cell.left+next.right)/2;
     return coordinate<(axis==='row'?(cell.bottom+next.top)/2:(cell.right+next.left)/2);
    });
    if(!handle)continue;

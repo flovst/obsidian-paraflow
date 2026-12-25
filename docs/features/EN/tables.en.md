@@ -10,7 +10,13 @@ ParaFlow provides Typora-like table styling and a floating toolbar, along with H
 
 https://github.com/user-attachments/assets/44d94da5-6032-467e-87d7-92210ccba373
 
-For Markdown tables, the main additions are visual improvements and a toolbar above the table:
+### Drag rows and columns
+
+Drag the left border to move a row or the top border to move a column. An insertion line shows where the selection will land. You can move the pointer past either side of the table while dragging a row, or above or below it while dragging a column. The line follows the table as you scroll in the same window.
+
+To move several rows or columns together, select them in full and drag the edge of the selected range. With a partial selection, only the row or column you grab moves, keeping merged cells intact. Press `Esc` to cancel or `Ctrl+Z` to undo a move.
+
+### Markdown tables
 
 - **Display:** alternating rows, automatic layout, and automatic width adjustments.
 - **Keyboard shortcuts:**

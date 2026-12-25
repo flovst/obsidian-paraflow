@@ -31,13 +31,16 @@ export function markdownCellContents(source:string):readonly (readonly string[])
 }
 /** Source selection must name the same native cell as the semantic focus bookmark. */
 export function markdownCellSourceEnd(source:string,rowIndex:number,column:number):number {
+	return markdownCellBoundary(source,rowIndex,column,'end');
+}
+export function markdownCellBoundary(source:string,rowIndex:number,column:number,side:'start'|'end'):number {
 	const row=readMarkdown(source).rows[rowIndex]!,delimiters:number[]=[];
 	for(let child=row.firstChild;child;child=child.nextSibling)if(child.name==='TableDelimiter')delimiters.push(child.from);
 	const boundaries=[row.from,...delimiters,row.to],ends:number[]=[];
 	for(let index=0;index<boundaries.length-1;index++){
 		const from=boundaries[index]!+(index?1:0),to=boundaries[index+1]!,text=source.slice(from,to);
 		if((index===0||index===boundaries.length-2)&&!text.trim()&&delimiters.length)continue;
-		ends.push(to-(text.match(/[ \t]+$/u)?.[0].length??0));
+		ends.push(side==='start'?from+(text.match(/^[ \t]+/u)?.[0].length??0):to-(text.match(/[ \t]+$/u)?.[0].length??0));
 	}
 	return ends[column]??row.to;
 }

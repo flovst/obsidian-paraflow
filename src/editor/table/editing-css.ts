@@ -34,8 +34,8 @@ export const TABLE_EDITING_CSS=`
 .cm-table-widget.paraflow-table-controls.is-selected table::after,
 .markdown-source-view.mod-cm6 .cm-table-widget.paraflow-table-controls .is-selected::after,
 .markdown-source-view.mod-cm6 .cm-table-widget.paraflow-table-controls.is-selected table::after { inset:0; }
-.cm-table-widget.paraflow-table-controls .table-drag-target.mod-col::after { right:0; }
-.cm-table-widget.paraflow-table-controls .table-drag-target.mod-row::after { bottom:0; }
+.markdown-source-view.mod-cm6 .cm-table-widget[data-pf-track-drag] .is-selected::after,
+.markdown-source-view.mod-cm6 .cm-table-widget[data-pf-track-drag].is-selected table::after { display:none; }
 .paraflow-table-drag-preview-layer { position:fixed; overflow:hidden; pointer-events:none; contain:strict; z-index:calc(var(--layer-menu,1000) - 3); }
 .paraflow-table-drag-preview { position:absolute; left:0; top:0; opacity:.55; background:var(--background-primary); }
 .paraflow-table-drag-preview-table { display:block; position:relative; margin:0; padding:0; border:0; border-collapse:collapse; }
